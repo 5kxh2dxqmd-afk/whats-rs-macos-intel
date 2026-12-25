@@ -62,9 +62,14 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'send': return wa.send(params);
     case 'sendFile': return wa.sendFile(params);
     case 'react': return wa.react(params);
+    case 'forward': return wa.forward(params);
+    case 'star': return wa.star(params);
+    case 'pin': return wa.pin(params);
+    case 'remove': return wa.remove(params);
     case 'read': return wa.read(params);
     case 'typing': return wa.typing(params);
     case 'download': return wa.download(params);
+    case 'profilePhoto': return wa.profilePhoto(params);
     case 'modify': return wa.modify(params);
     case 'logout': return wa.logout();
     case 'shutdown': setImmediate(() => void shutdown()); return null;

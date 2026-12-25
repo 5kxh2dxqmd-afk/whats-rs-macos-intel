@@ -1,0 +1,2232 @@
+//! The window: state and what each action does. Drawing is in `view`.
+mod theme;
+#[cfg(test)]
+mod bench;
+mod bubble;
+mod frame;
+mod view;
+mod widgets;
+
+use crate::engine::{self, Command, Update};
+use crate::platform;
+use crate::protocol::Link;
+use crate::store::{ChatRow, Flag, MessageRow, Store};
+use iced::widget::operation::AbsoluteOffset;
+use iced::widget::{image, operation, text_editor};
+use iced::{Point, Subscription, Task, keyboard, window};
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use theme::{DARK, LIGHT, Palette};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+pub type Element<'a> = iced::Element<'a, Message>;
+
+pub const SEARCH: &str = "search";
+pub const COMPOSER: &str = "composer";
+pub const FORWARD: &str = "forward";
+pub const ROW: f32 = 76.0;
+const PAGE: usize = 60;
+/// Within this many pixels of the newest message the thread follows arrivals.
+const NEAR_BOTTOM: f32 = 120.0;
+/// Physical distance from the oldest loaded message that asks for an earlier page.
+const LOAD_OLDER: f32 = 200.0;
+/// Thumbnail edge for avatars: enough for the 48 px list at 2x, and the same
+/// decoded image serves the smaller thread header.
+const AVATAR_PX: u32 = 96;
+/// Decoded avatars kept in memory (oldest unused ones are dropped).
+const AVATAR_CACHE: usize = 96;
+/// Bridge lookups allowed to wait at once; scrolling never queues more.
+const AVATAR_REQUESTS: usize = 4;
+/// Concurrent blocking decodes; decode is bounded work, not done in `view`.
+const AVATAR_DECODES: usize = 2;
+/// Read/decode guard rails for a file picked by the bridge.
+const AVATAR_BYTES: u64 = 12 * 1024 * 1024;
+const AVATAR_SIDE: u32 = 4096;
+const AVATAR_ALLOC: u64 = 64 * 1024 * 1024;
+/// Height reserved by an item (offline banner / new-number row) in the list.
+const ITEM_H: f32 = 36.0;
+/// Height reserved by the offline notice above the list.
+const NOTICE_H: f32 = 68.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen { Chats, Settings }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter { All, Unread, Groups, Archived }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice { None, Connecting, Offline }
+
+/// What the title bar and the window's edges do.
+#[derive(Debug, Clone, Copy)]
+pub enum Chrome { Drag, Resize(window::Direction), Minimize, Maximize, Maximized(bool), Menu, Close }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look { System, Dark, Light }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Menu { App, Chat { id: String, y: f32 }, Message(String), React(String), Delete(String), Forward(String), Emoji, LogOut }
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Engine(Update),
+    Go(Screen),
+    Open(String),
+    Close,
+    Search(String),
+    Filter(Filter),
+    ListScrolled(f32),
+    ThreadScrolled { from_top: f32, overflow: f32 },
+    ThreadScrollInput { from_top: f32, overflow: f32 },
+    JumpLatest,
+    Edit(text_editor::Action),
+    Submit,
+    Attach,
+    Attached(Option<PathBuf>),
+    Menu(Option<Menu>),
+    ChatMenu(usize),
+    Reply(String),
+    Unreply,
+    React(String, &'static str),
+    MoreReactions,
+    Emoji(&'static str),
+    Star(String),
+    PinMessage(String),
+    Remove { id: String, everyone: bool },
+    ForwardQuery(String),
+    ForwardTo(String),
+    Copy(String),
+    Retry(String),
+    File(String),
+    Decoded(String, Vec<(String, Option<image::Handle>)>),
+    AvatarDecoded { epoch: u64, path: String, handle: Option<image::Handle> },
+    Flag(String, Flag),
+    MarkAllRead,
+    MarkRead(String),
+    Phone(String),
+    Pair,
+    ByPhone(bool),
+    Look(Look),
+    System(iced::theme::Mode),
+    Pattern(bool),
+    LogOut,
+    Reconnect,
+    /// The connection has been down for a while, counted per outage.
+    StillDown { outage: u32, notice: Notice },
+    Dismiss,
+    Focus(bool),
+    Resized(f32, f32),
+    Key(Shortcut),
+    CloseWindow(window::Id),
+    Window(Chrome),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Shortcut { Search, Escape }
+
+pub struct Reply { pub id: String, pub sender: String, pub name: String, pub text: String }
+
+pub struct Thread {
+    pub chat: String,
+    pub messages: Vec<MessageRow>,
+    pub limit: usize,
+    pub reply: Option<Reply>,
+    pub typing: bool,
+    pub pictures: HashMap<String, image::Handle>,
+    decoding: HashSet<String>,
+    /// The thread is scrolled up far enough that jumping to the newest message
+    /// should be offered.
+    pub show_jump: bool,
+    scroll: Scroll,
+}
+
+/// What the renderer last told us about the history viewport. `from_top` and
+/// `overflow` are physical top coordinates (`Anchor::End` in `view`): `from_top`
+/// is 0 at the oldest loaded message and `overflow` at the newest, so
+/// `overflow - from_top` is the distance in pixels above the newest message.
+#[derive(Debug, Clone, Copy)]
+struct Scroll {
+    from_top: f32,
+    overflow: f32,
+    known: bool,
+    /// Near the bottom: new messages should keep the newest one in view.
+    following: bool,
+    /// We asked to go to the bottom and have not seen any report since. One
+    /// report from far above may be a stale layout; it is corrected once, then
+    /// the flag clears even without a bottom report so scrolling cannot be
+    /// trapped by repeated restores.
+    settling: bool,
+    /// After new messages arrive below a reader, put the top edge back here on
+    /// the first layout report in which content has grown.
+    hold_top: Option<f32>,
+}
+
+impl Default for Scroll {
+    fn default() -> Self {
+        Self { from_top: 0.0, overflow: 0.0, known: false, following: true, settling: true, hold_top: None }
+    }
+}
+
+/// How loading messages found the window changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change { Unchanged, Fresh, Updated, Prepended, Appended, Both, Slid, Replaced }
+
+/// Scroll work a load asks for: nothing, pin to the newest message, restore a
+/// distance from the bottom, or hold the top edge until the next layout report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScrollEffect { None, Latest, Offset(f32), HoldTop }
+
+/// Scroll work a viewport report asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScrollOutcome { None, Paginate, Restore(f32) }
+
+/// In `view`, the history uses iced 0.14's `anchor_bottom()` (`Anchor::End`).
+/// With that anchor an absolute scroll offset is measured from the newest
+/// message, so 0 is the bottom. (`operation::snap_to_end` is
+/// `RelativeOffset(1.0)`, which under `Anchor::End` lands at the *oldest*
+/// message — the bug this replaces.)
+fn offset_from_bottom(pixels: f32) -> Task<Message> {
+    let offset: AbsoluteOffset<Option<f32>> = AbsoluteOffset { x: None, y: Some(pixels.max(0.0)) };
+    operation::scroll_to(view::THREAD, offset)
+}
+
+fn latest() -> Task<Message> { offset_from_bottom(0.0) }
+
+impl Thread {
+    fn new(chat: String) -> Self {
+        Self {
+            chat,
+            messages: vec![],
+            limit: PAGE,
+            reply: None,
+            typing: false,
+            pictures: HashMap::new(),
+            decoding: HashSet::new(),
+            show_jump: false,
+            scroll: Scroll::default(),
+        }
+    }
+
+    /// Marks the thread as pinned to the newest message.
+    fn at_latest(&mut self) {
+        self.show_jump = false;
+        self.scroll.following = true;
+        self.scroll.settling = true;
+        self.scroll.hold_top = None;
+    }
+
+    fn jump_latest(&mut self) { self.at_latest(); }
+
+    fn gap(&self) -> f32 { (self.scroll.overflow - self.scroll.from_top).max(0.0) }
+
+    /// Takes the renderer's latest physical coordinates without running the
+    /// settling/pagination decisions (those reports are forwarded immediately).
+    fn sync_viewport(&mut self, from_top: f32, overflow: f32) {
+        if !from_top.is_finite() || !overflow.is_finite() {
+            return;
+        }
+        let overflow = overflow.max(0.0);
+        let reported = from_top.clamp(0.0, overflow);
+        self.note(reported, overflow);
+    }
+
+    /// Puts freshly loaded messages into the thread and says what the viewport
+    /// should do so reading is not disturbed by older pages or new arrivals.
+    fn absorb(&mut self, messages: Vec<MessageRow>) -> ScrollEffect {
+        let change = classify(&self.messages, &messages);
+        self.messages = messages;
+        let following = self.scroll.following;
+        let known = self.scroll.known;
+        let gap = self.gap();
+        let top = self.scroll.from_top;
+        match change {
+            Change::Unchanged => ScrollEffect::None,
+            Change::Fresh => {
+                self.at_latest();
+                ScrollEffect::Latest
+            }
+            Change::Updated => {
+                if following { self.at_latest(); ScrollEffect::Latest } else { ScrollEffect::None }
+            }
+            // An anchor-bottom viewport keeps its distance from the newest
+            // message, so older messages added above it leave the reader in
+            // place once the offset is absolute. Restoring it explicitly also
+            // covers scrollbar drags, which use relative offsets.
+            Change::Prepended | Change::Both => {
+                if following {
+                    self.at_latest();
+                    ScrollEffect::Latest
+                } else if known {
+                    self.scroll.hold_top = None;
+                    ScrollEffect::Offset(gap)
+                } else {
+                    ScrollEffect::None
+                }
+            }
+            // New messages below the reader would push an anchor-bottom
+            // viewport down with them. Remember the physical top edge and
+            // restore it once the renderer reports the new overflow.
+            Change::Appended => {
+                if following {
+                    self.at_latest();
+                    ScrollEffect::Latest
+                } else if known {
+                    self.scroll.hold_top = Some(top);
+                    ScrollEffect::HoldTop
+                } else {
+                    ScrollEffect::None
+                }
+            }
+            Change::Slid | Change::Replaced => {
+                if following {
+                    self.at_latest();
+                    ScrollEffect::Latest
+                } else if known {
+                    self.scroll.hold_top = None;
+                    ScrollEffect::Offset(gap)
+                } else {
+                    ScrollEffect::None
+                }
+            }
+        }
+    }
+
+    fn note(&mut self, from_top: f32, overflow: f32) {
+        self.scroll.known = true;
+        self.scroll.from_top = from_top;
+        self.scroll.overflow = overflow;
+        let near = overflow - from_top <= NEAR_BOTTOM;
+        self.scroll.following = near;
+        self.show_jump = !near;
+    }
+
+    /// Handles the renderer's physical viewport coordinates.
+    fn scrolled(&mut self, from_top: f32, overflow: f32) -> ScrollOutcome {
+        if !from_top.is_finite() || !overflow.is_finite() {
+            return ScrollOutcome::None;
+        }
+        let overflow = overflow.max(0.0);
+        let reported = from_top.clamp(0.0, overflow);
+
+        // Until the newest message is reached, a report from far above it may
+        // be a stale layout left over from the previous chat/position, not a
+        // reader. Correct at most one such report: clear the flag before
+        // returning, so the next report is accepted as real input even if iced
+        // never reports the bottom landing.
+        if self.scroll.settling {
+            self.scroll.settling = false;
+            if overflow - reported > NEAR_BOTTOM {
+                return ScrollOutcome::Restore(0.0);
+            }
+        }
+
+        if let Some(top) = self.scroll.hold_top.take() {
+            let top = top.clamp(0.0, overflow);
+            if (reported - top).abs() > 0.5 {
+                self.note(top, overflow);
+                return ScrollOutcome::Restore(overflow - top);
+            }
+        }
+
+        self.note(reported, overflow);
+        self.maybe_paginate()
+    }
+
+    fn maybe_paginate(&mut self) -> ScrollOutcome {
+        let near_or_pinned = self.scroll.following;
+        if !near_or_pinned
+            && self.scroll.from_top < LOAD_OLDER
+            && self.scroll.overflow > 0.0
+            && self.limit > 0
+            && self.messages.len() == self.limit
+        {
+            self.limit += PAGE;
+            self.scroll.hold_top = None;
+            return ScrollOutcome::Paginate;
+        }
+        ScrollOutcome::None
+    }
+}
+
+/// For a reader whose loaded window is full, how many extra messages to fetch
+/// when new arrivals pushed the oldest loaded message out of the window.
+fn widen(old: &[MessageRow], fetched: &[MessageRow], limit: usize) -> Option<usize> {
+    let first = old.first()?;
+    let last = old.last()?;
+    if fetched.len() < limit || fetched.last().map(|m| m.n) == Some(last.n) {
+        return None;
+    }
+    if fetched.iter().any(|m| m.n == first.n) {
+        return None;
+    }
+    let missing = old.iter().filter(|o| !fetched.iter().any(|m| m.n == o.n)).count();
+    (missing > 0).then_some(missing)
+}
+
+fn classify(old: &[MessageRow], new: &[MessageRow]) -> Change {
+    if old.is_empty() {
+        return if new.is_empty() { Change::Unchanged } else { Change::Fresh };
+    }
+    if new.is_empty() {
+        return Change::Replaced;
+    }
+    let first = new.iter().position(|m| m.n == old[0].n);
+    let last = new.iter().position(|m| m.n == old[old.len() - 1].n);
+    match (first, last) {
+        (Some(first), Some(last)) if first <= last => {
+            let prepended = first > 0;
+            let appended = last + 1 < new.len();
+            let same_window = last - first + 1 == old.len();
+            let same = same_window && old.iter().zip(&new[first..=last]).all(|(a, b)| a == b);
+            match (prepended, appended) {
+                (false, false) if same => Change::Unchanged,
+                (false, false) => Change::Updated,
+                (true, false) => Change::Prepended,
+                (false, true) => Change::Appended,
+                (true, true) => Change::Both,
+            }
+        }
+        (None, Some(_)) => Change::Slid,
+        _ => Change::Replaced,
+    }
+}
+
+/// The chat rows `view::list` builds for a scroll offset and viewport height.
+/// Rows outside the viewport are kept as overscan so small scrolls need no
+/// widget rebuild; the scroll gate forwards only when this window must move.
+fn rendered_rows(list_y: f32, height: f32, total: usize) -> Range<usize> {
+    let start = ((list_y.max(0.0) / ROW) as usize).saturating_sub(3).min(total);
+    let end = (start + (height.max(0.0) / ROW).ceil() as usize + 7).min(total);
+    start..end
+}
+
+/// The latest physical thread viewport seen by the renderer. Scrolling is
+/// handled natively by the scrollable; this lets the app read exact coordinates
+/// when it needs them for anchoring even when intermediate reports were gated.
+#[derive(Clone)]
+struct ScrollMeter {
+    from_top: Arc<AtomicU32>,
+    overflow: Arc<AtomicU32>,
+}
+
+impl Default for ScrollMeter {
+    fn default() -> Self {
+        let nan = f32::NAN.to_bits();
+        Self { from_top: Arc::new(AtomicU32::new(nan)), overflow: Arc::new(AtomicU32::new(nan)) }
+    }
+}
+
+impl ScrollMeter {
+    fn set(&self, from_top: f32, overflow: f32) {
+        self.from_top.store(from_top.to_bits(), Ordering::Relaxed);
+        self.overflow.store(overflow.to_bits(), Ordering::Relaxed);
+    }
+
+    fn latest(&self) -> Option<(f32, f32)> {
+        let from_top = f32::from_bits(self.from_top.load(Ordering::Relaxed));
+        let overflow = f32::from_bits(self.overflow.load(Ordering::Relaxed));
+        (from_top.is_finite() && overflow.is_finite()).then_some((from_top, overflow))
+    }
+
+    fn reset(&self) {
+        let nan = f32::NAN.to_bits();
+        self.from_top.store(nan, Ordering::Relaxed);
+        self.overflow.store(nan, Ordering::Relaxed);
+    }
+}
+
+/// Profile-photo state for chats we have actually shown. The bridge lookup is
+/// remembered per chat (`known` or `missing`), failures are retryable, and the
+/// decoded-thumbnail cache is bounded separately from that tiny metadata.
+#[derive(Default)]
+struct Avatars {
+    epoch: u64,
+    inflight: HashSet<String>,
+    known: HashMap<String, String>,
+    missing: HashSet<String>,
+    failed: HashSet<String>,
+    bad: HashSet<String>,
+    decoding: HashSet<String>,
+    handles: HashMap<String, CachedAvatar>,
+    clock: u64,
+}
+
+struct CachedAvatar {
+    handle: image::Handle,
+    used: u64,
+}
+
+impl Avatars {
+    /// Forgets everything from the previous account/session. Tasks already
+    /// running finish under the old epoch and their results are ignored.
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.inflight.clear();
+        self.known.clear();
+        self.missing.clear();
+        self.failed.clear();
+        self.bad.clear();
+        self.decoding.clear();
+        self.handles.clear();
+        self.clock = 0;
+    }
+
+    fn photo(&self, chat: &str) -> Option<&image::Handle> {
+        let path = self.known.get(chat)?;
+        self.handles.get(path).map(|cached| &cached.handle)
+    }
+
+    fn touch(&mut self, path: &str) {
+        if let Some(cached) = self.handles.get_mut(path) {
+            self.clock = self.clock.wrapping_add(1);
+            cached.used = self.clock;
+        }
+    }
+
+    fn cache(&mut self, path: String, handle: image::Handle) {
+        self.clock = self.clock.wrapping_add(1);
+        self.handles.insert(path, CachedAvatar { handle, used: self.clock });
+        while self.handles.len() > AVATAR_CACHE {
+            let Some(oldest) = self.handles.iter().min_by_key(|(_, cached)| cached.used).map(|(path, _)| path.clone()) else { break };
+            self.handles.remove(&oldest);
+        }
+    }
+
+    /// A merge renames `from` to `to`; carry what we learned so a photo lookup,
+    /// a miss, or an in-flight answer follows the chat's new id.
+    fn alias(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let path = self.known.remove(from);
+        let missing = self.missing.remove(from);
+        let failed = self.failed.remove(from);
+        let inflight = self.inflight.remove(from);
+        if let Some(path) = path {
+            self.missing.remove(to);
+            self.failed.remove(to);
+            self.known.entry(to.to_owned()).or_insert(path);
+        } else if !self.known.contains_key(to) {
+            if missing {
+                self.missing.insert(to.to_owned());
+            } else if failed {
+                self.failed.insert(to.to_owned());
+            }
+        }
+        if inflight {
+            self.inflight.insert(to.to_owned());
+        }
+    }
+}
+
+pub struct App {
+    store: Store,
+    commands: UnboundedSender<Command>,
+    pub p: &'static Palette,
+    look: Look,
+    system_dark: bool,
+    pub pattern: bool,
+    pub link: Link,
+    pub linked: bool,
+    /// The code to scan, and how wide to draw it.
+    pub qr: Option<(image::Handle, f32)>,
+    pub by_phone: bool,
+    pub phone: String,
+    pub code: Option<Result<String, String>>,
+    pub history: Option<f64>,
+    pub baileys: String,
+    pub screen: Screen,
+    pub chats: Vec<ChatRow>,
+    pub shown: Vec<usize>,
+    pub filter: Filter,
+    pub search: String,
+    pub list_y: f32,
+    pub thread: Option<Thread>,
+    pub draft: text_editor::Content,
+    pub menu: Option<Menu>,
+    /// Where a message menu was opened, and whether its emoji are expanded.
+    menu_at: Point,
+    menu_more: bool,
+    forward_query: String,
+    pub problem: Option<String>,
+    pub fetching: HashSet<String>,
+    unavailable: HashSet<String>,
+    avatars: Avatars,
+    /// Latest offset reported by the list scrollable, updated even when the
+    /// scroll gate drops the app message, so chat menus anchor correctly.
+    list_y_live: Arc<AtomicU32>,
+    /// Latest physical coordinates reported by the thread scrollable.
+    thread_scroll: ScrollMeter,
+    list_glide: view::Glide,
+    thread_glide: view::Glide,
+    /// What the list says about the connection, and which outage it is about.
+    notice: Notice,
+    outage: u32,
+    focused: bool,
+    composing: bool,
+    maximized: bool,
+    /// Room for everything below the title bar.
+    pub size: (f32, f32),
+}
+
+static UPDATES: Mutex<Option<UnboundedReceiver<Update>>> = Mutex::new(None);
+
+/// Two worker threads are plenty for file dialogs and picture decoding.
+struct Small(tokio::runtime::Runtime);
+impl iced::Executor for Small {
+    fn new() -> Result<Self, std::io::Error> {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(4).thread_stack_size(1 << 20).enable_all().build().map(Self)
+    }
+    fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) { drop(self.0.spawn(f)) }
+    fn block_on<T>(&self, f: impl Future<Output = T>) -> T { self.0.block_on(f) }
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R { let _g = self.0.enter(); f() }
+}
+
+pub fn run(store: Store, commands: UnboundedSender<Command>, updates: UnboundedReceiver<Update>) -> iced::Result {
+    *UPDATES.lock().unwrap() = Some(updates);
+    let boot = Mutex::new(Some((store, commands)));
+    let icon = ::image::load_from_memory(include_bytes!("../../../assets/icon-64.png")).ok().and_then(|i| window::icon::from_rgba(i.to_rgba8().into_raw(), 64, 64).ok());
+    iced::application(
+        move || {
+            let (store, commands) = boot.lock().unwrap().take().expect("one window");
+            let mut app = App::new(store, commands);
+            let watch = app.watch_outage();
+            (app, Task::batch([iced::system::theme().map(Message::System), watch]))
+        },
+        App::update,
+        view::view,
+    )
+    .title(App::title)
+    .theme(App::theme)
+    .subscription(App::subscription)
+    .executor::<Small>()
+    .font(include_bytes!("../../../assets/fonts/Roboto-Regular.ttf").as_slice())
+    .font(include_bytes!("../../../assets/fonts/Roboto-Medium.ttf").as_slice())
+    .default_font(widgets::REGULAR)
+    .window(window::Settings { size: iced::Size::new(1180.0, 760.0), min_size: Some(iced::Size::new(420.0, 480.0)), position: window::Position::Centered, icon, exit_on_close_request: false, decorations: !cfg!(windows), platform_specific: borderless(), ..Default::default() })
+    .run()
+}
+
+/// Keeps the system's shadow and rounded corners around our own title bar.
+fn borderless() -> window::settings::PlatformSpecific {
+    #[cfg(windows)]
+    return window::settings::PlatformSpecific { undecorated_shadow: true, ..Default::default() };
+    #[cfg(not(windows))]
+    Default::default()
+}
+
+fn updates() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(64, async |mut out| {
+        use iced::futures::SinkExt;
+        let Some(mut rx) = UPDATES.lock().unwrap().take() else { return };
+        while let Some(u) = rx.recv().await {
+            if out.send(Message::Engine(u)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+impl App {
+    fn new(store: Store, commands: UnboundedSender<Command>) -> Self {
+        let meta = |k| store.meta(k).ok().flatten();
+        let look = match meta("look").as_deref() { Some("dark") => Look::Dark, Some("light") => Look::Light, _ => Look::System };
+        let (pattern, linked) = (meta("pattern").as_deref() != Some("off"), meta("me").is_some());
+        let mut app = Self {
+            store, commands, p: &DARK, look, system_dark: true, pattern, link: Link::Connecting, linked, qr: None, by_phone: false, phone: String::new(), code: None, history: None,
+            baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, thread: None,
+            draft: text_editor::Content::new(), menu: None, menu_at: Point::ORIGIN, menu_more: false, forward_query: String::new(), problem: None, fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
+        };
+        app.repaint();
+        app.load_chats();
+        app
+    }
+
+    fn title(&self) -> String {
+        match self.chats.iter().filter(|c| c.unread > 0 && !c.archived).count() { 0 => "Dak".into(), n => format!("({n}) Dak") }
+    }
+
+    fn theme(&self) -> iced::Theme {
+        let p = self.p;
+        iced::Theme::custom("Dak", iced::theme::Palette { background: p.surface, text: p.ink, primary: p.accent, success: p.accent, warning: p.danger, danger: p.danger })
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            Subscription::run(updates),
+            iced::system::theme_changes().map(Message::System),
+            iced::event::listen_with(|event, _, id| match event {
+                iced::Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
+                iced::Event::Window(window::Event::Resized(s)) => Some(Message::Resized(s.width, s.height)),
+                iced::Event::Window(window::Event::CloseRequested) => Some(Message::CloseWindow(id)),
+                iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Attached(Some(path))),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
+                    keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::Key(Shortcut::Escape)),
+                    keyboard::Key::Character("k" | "n") if modifiers.command() => Some(Message::Key(Shortcut::Search)),
+                    _ => None,
+                },
+                _ => None,
+            }),
+        ])
+    }
+
+    fn tell(&self, c: Command) { let _ = self.commands.send(c); }
+
+    /// Connecting takes a moment at every start and after short drops, so say
+    /// nothing at first, then a word, and only then that something is wrong.
+    fn watch_outage(&mut self) -> Task<Message> {
+        self.outage += 1;
+        let outage = self.outage;
+        let after = |seconds, notice| Task::perform(async move { tokio::time::sleep(std::time::Duration::from_secs(seconds)).await }, move |()| Message::StillDown { outage, notice });
+        Task::batch([after(2, Notice::Connecting), after(12, Notice::Offline)])
+    }
+
+    fn repaint(&mut self) {
+        self.p = match self.look { Look::Dark => &DARK, Look::Light => &LIGHT, Look::System if self.system_dark => &DARK, Look::System => &LIGHT };
+    }
+
+    pub fn look(&self) -> Look { self.look }
+
+    fn load_chats(&mut self) {
+        match self.store.chats(engine::now()) {
+            Ok(c) => self.chats = c,
+            Err(e) => self.problem = Some(format!("Dak could not read its files: {e}")),
+        }
+        self.sift();
+    }
+
+    fn sift(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+        let fits = |c: &ChatRow| {
+            let kind = match self.filter {
+                Filter::All => !c.archived,
+                Filter::Unread => c.unread > 0 && !c.archived,
+                Filter::Groups => c.is_group() && !c.archived,
+                Filter::Archived => c.archived,
+            };
+            if q.is_empty() { kind } else { c.name.to_lowercase().contains(&q) || (digits.len() > 3 && c.id.contains(&digits)) }
+        };
+        self.shown = self.chats.iter().enumerate().filter(|(_, c)| fits(c)).map(|(i, _)| i).collect();
+    }
+
+    /// A phone number typed into search that is not a chat yet.
+    pub fn new_number(&self) -> Option<String> {
+        let q = self.search.trim();
+        let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+        let phone = q.chars().all(|c| c.is_ascii_digit() || " +-()".contains(c)) && (8..=15).contains(&digits.len());
+        (phone && self.shown.is_empty()).then_some(digits)
+    }
+
+    pub fn chat(&self, id: &str) -> Option<&ChatRow> { self.chats.iter().find(|c| c.id == id) }
+
+    /// The decoded avatar ready for `chat`, if any. `view` only reads this; all
+    /// I/O and decoding happens in tasks started by `pump_avatars`.
+    pub fn avatar(&self, chat: &str) -> Option<&image::Handle> {
+        self.avatars.photo(chat)
+    }
+
+    /// Chat rows whose avatars are actually inside the list viewport, in
+    /// on-screen order. `view::list` lays rows out with this same geometry, so
+    /// overscan rows are rendered with initials but are not requested.
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        if self.screen != Screen::Chats || !self.linked {
+            return 0..0;
+        }
+        // Narrow layout shows either the list or the open thread, never both.
+        if self.size.0 < 800.0 && self.thread.is_some() {
+            return 0..0;
+        }
+        let total = self.shown.len();
+        if total == 0 {
+            return 0..0;
+        }
+        let chrome = view::LIST_TOP + if self.notice == Notice::Offline { NOTICE_H } else { 0.0 };
+        let viewport = (self.size.1 - chrome).max(0.0);
+        if viewport <= 0.0 {
+            return 0..0;
+        }
+        let lead = if self.new_number().is_some() { ITEM_H } else { 0.0 };
+        let top = self.live_list_y();
+        let first = (((top - lead).max(0.0) / ROW).floor() as usize).min(total);
+        let last = (((top + viewport - lead).max(0.0) / ROW).ceil() as usize).max(first).min(total);
+        first..last
+    }
+
+    /// Avatars worth loading right now: visible chat rows first (viewport
+    /// priority), then the active thread's header. Nothing off-screen.
+    fn avatar_targets(&self) -> Vec<String> {
+        if self.screen != Screen::Chats || !self.linked {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        for row in self.visible_rows() {
+            if let Some(&index) = self.shown.get(row)
+                && let Some(chat) = self.chats.get(index)
+                && !targets.contains(&chat.id)
+            {
+                targets.push(chat.id.clone());
+            }
+        }
+        if let Some(thread) = &self.thread
+            && !targets.contains(&thread.chat)
+        {
+            targets.push(thread.chat.clone());
+        }
+        targets
+    }
+
+    /// Starts only the work the current viewport needs: at most
+    /// `AVATAR_REQUESTS` bridge lookups and `AVATAR_DECODES` image decodes.
+    /// Recomputing targets on every call means a scroll immediately gives the
+    /// remaining slots to rows now on screen instead of an old queue.
+    fn pump_avatars(&mut self) -> Task<Message> {
+        if self.screen != Screen::Chats || !self.linked {
+            return Task::none();
+        }
+        let targets = self.avatar_targets();
+        let mut want_paths: Vec<String> = Vec::new();
+        for chat in &targets {
+            let Some(path) = self.avatars.known.get(chat).cloned() else { continue };
+            if self.avatars.handles.contains_key(&path) {
+                self.avatars.touch(&path);
+            } else if !self.avatars.bad.contains(&path) && !want_paths.contains(&path) {
+                want_paths.push(path);
+            }
+        }
+        let mut tasks = Vec::new();
+        let epoch = self.avatars.epoch;
+        for path in want_paths {
+            if self.avatars.decoding.len() >= AVATAR_DECODES {
+                break;
+            }
+            if self.avatars.decoding.contains(&path) || self.avatars.handles.contains_key(&path) || self.avatars.bad.contains(&path) {
+                continue;
+            }
+            self.avatars.decoding.insert(path.clone());
+            let file = path.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let decoded = tokio::task::spawn_blocking(move || decode_avatar(Path::new(&file))).await.ok().flatten();
+                    (epoch, path, decoded)
+                },
+                |(epoch, path, handle)| Message::AvatarDecoded { epoch, path, handle },
+            ));
+        }
+        if self.link == Link::Open {
+            let mut asks = Vec::new();
+            for chat in &targets {
+                if self.avatars.inflight.len() + asks.len() >= AVATAR_REQUESTS {
+                    break;
+                }
+                if self.avatars.inflight.contains(chat)
+                    || self.avatars.known.contains_key(chat)
+                    || self.avatars.missing.contains(chat)
+                    || self.avatars.failed.contains(chat)
+                {
+                    continue;
+                }
+                asks.push(chat.clone());
+            }
+            for chat in asks {
+                self.avatars.inflight.insert(chat.clone());
+                let _ = self.commands.send(Command::ProfilePhoto { chat });
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn live_list_y(&self) -> f32 {
+        let live = f32::from_bits(self.list_y_live.load(Ordering::Relaxed));
+        if live.is_finite() { live.max(0.0) } else { self.list_y }
+    }
+
+    /// Refreshes the thread's exact physical scroll coordinates from the last
+    /// renderer report before work that depends on them (anchoring on new or
+    /// older pages, or holding the top edge when an image changes height).
+    /// Settling/hold-top reports are never gated, so those states are left to
+    /// `Thread::scrolled` where their one-shot rules live.
+    fn sync_thread_viewport(&mut self) {
+        let Some((from_top, overflow)) = self.thread_scroll.latest() else { return };
+        if let Some(t) = &mut self.thread
+            && t.scroll.known
+            && !t.scroll.settling
+            && t.scroll.hold_top.is_none()
+        {
+            t.sync_viewport(from_top, overflow);
+        }
+    }
+
+    fn load_thread(&mut self) -> Task<Message> {
+        self.sync_thread_viewport();
+        let Some(t) = &mut self.thread else { return Task::none() };
+        let mut fetched = match self.store.messages(&t.chat, t.limit) {
+            Ok(m) => m,
+            Err(e) => {
+                self.problem = Some(format!("Dak could not read its files: {e}"));
+                return Task::none();
+            }
+        };
+        // While the user is reading older messages, keep the window they already
+        // have: if arrivals pushed its oldest message out, ask for a wider one.
+        if !t.scroll.following && !t.messages.is_empty() {
+            for _ in 0..4 {
+                let Some(missing) = widen(&t.messages, &fetched, t.limit) else { break };
+                t.limit += missing;
+                match self.store.messages(&t.chat, t.limit) {
+                    Ok(m) => fetched = m,
+                    Err(e) => {
+                        self.problem = Some(format!("Dak could not read its files: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        let effect = t.absorb(fetched);
+        let chat = t.chat.clone();
+        let mut pictures = Vec::new();
+        // Prefetch only the photos most likely to be visible on opening. The
+        // remaining media can still be opened from its message.
+        let recent = t.messages.iter().rev().take(20).filter(|m| m.kind == "image").take(4);
+        for m in recent {
+            if t.pictures.contains_key(&m.id) || self.unavailable.contains(&m.id) {
+                continue;
+            }
+            match &m.path {
+                Some(path) if t.decoding.insert(m.id.clone()) => {
+                    pictures.push((m.id.clone(), path.clone()));
+                }
+                None if self.link == Link::Open && self.fetching.insert(m.id.clone()) => {
+                    let _ = self.commands.send(Command::Download { chat: chat.clone(), id: m.id.clone() });
+                }
+                _ => {}
+            }
+        }
+        let decode = if pictures.is_empty() { Task::none() } else { decode(chat.clone(), pictures) };
+        if self.focused {
+            self.tell(Command::Read { chat });
+        }
+        let scroll = match effect {
+            ScrollEffect::Latest => latest(),
+            ScrollEffect::Offset(offset) => offset_from_bottom(offset),
+            ScrollEffect::None | ScrollEffect::HoldTop => Task::none(),
+        };
+        Task::batch([scroll, decode])
+    }
+
+    fn save_draft(&mut self) {
+        if let Some(t) = &self.thread {
+            let text = self.draft.text();
+            let text = text.trim_end();
+            if let Some(c) = self.chats.iter_mut().find(|c| c.id == t.chat) {
+                if c.draft != text && self.store.set_draft(&t.chat, text).is_ok() {
+                    c.draft = text.to_owned();
+                }
+            } else if !text.is_empty() {
+                let _ = self.store.set_draft(&t.chat, text);
+            }
+            if self.composing {
+                self.composing = false;
+                self.tell(Command::Typing { chat: t.chat.clone(), active: false });
+            }
+        }
+    }
+
+    fn open(&mut self, id: String) -> Task<Message> {
+        self.save_draft();
+        let draft = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
+        self.draft = text_editor::Content::with_text(&draft);
+        self.thread = Some(Thread::new(id));
+        self.thread_scroll.reset(); self.thread_glide.stop();
+        self.fetching.clear();
+        self.unavailable.clear();
+        self.menu = None;
+        self.screen = Screen::Chats;
+        Task::batch([self.load_thread(), latest(), operation::focus(COMPOSER), self.pump_avatars()])
+    }
+
+    fn message(&self, id: &str) -> Option<&MessageRow> { self.thread.as_ref()?.messages.iter().find(|m| m.id == id) }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Engine(u) => return self.engine(u),
+            Message::Go(s) => { self.screen = s; self.menu = None; return self.pump_avatars(); }
+            Message::Open(id) => return self.open(id),
+            Message::Close => { self.save_draft(); self.thread = None; self.thread_scroll.reset(); self.thread_glide.stop(); self.draft = text_editor::Content::new(); self.menu = None; return self.pump_avatars(); }
+            Message::Search(q) => { self.search = q; self.sift(); return self.pump_avatars(); }
+            Message::Filter(f) => { self.list_glide.stop(); self.filter = f; self.menu = None; self.search.clear(); self.sift(); return self.pump_avatars(); }
+            Message::ListScrolled(y) => {
+                self.list_y = y;
+                self.list_y_live.store(y.to_bits(), Ordering::Relaxed);
+                return self.pump_avatars();
+            }
+            Message::ThreadScrolled { from_top, overflow } | Message::ThreadScrollInput { from_top, overflow } => {
+                if matches!(message, Message::ThreadScrollInput { .. }) && let Some(t) = &mut self.thread {
+                    t.scroll.settling = false;
+                }
+                let outcome = self.thread.as_mut().map(|t| t.scrolled(from_top, overflow)).unwrap_or(ScrollOutcome::None);
+                match outcome {
+                    ScrollOutcome::Restore(offset) => return offset_from_bottom(offset),
+                    ScrollOutcome::Paginate => return self.load_thread(),
+                    ScrollOutcome::None => {}
+                }
+            }
+            Message::JumpLatest => {
+                self.thread_glide.stop();
+                if let Some(t) = &mut self.thread {
+                    t.jump_latest();
+                    return latest();
+                }
+            }
+            Message::Edit(a) => {
+                let edits = a.is_edit();
+                self.draft.perform(a);
+                if edits && let Some(t) = &self.thread {
+                    let active = !self.draft.text().trim().is_empty();
+                    if active != self.composing {
+                        self.composing = active;
+                        self.tell(Command::Typing { chat: t.chat.clone(), active });
+                    }
+                }
+            }
+            Message::Submit => {
+                let text = self.draft.text().trim().to_owned();
+                if !text.is_empty() && self.thread.is_some() {
+                    let (quote, chat) = {
+                        let t = self.thread.as_mut().unwrap();
+                        let quote = t.reply.take().map(|r| r.id);
+                        t.jump_latest();
+                        (quote, t.chat.clone())
+                    };
+                    self.draft = text_editor::Content::new();
+                    self.composing = false;
+                    self.tell(Command::Send { chat, text, quote });
+                    return Task::batch([latest(), operation::focus(COMPOSER)]);
+                }
+            }
+            Message::Attach => return Task::perform(async { rfd::AsyncFileDialog::new().set_title("Send a file").pick_file().await.map(|f| f.path().to_owned()) }, Message::Attached),
+            Message::Attached(Some(path)) => {
+                if path.is_file() {
+                    let chat = self.thread.as_mut().map(|t| {
+                        t.jump_latest();
+                        t.chat.clone()
+                    });
+                    if let Some(chat) = chat {
+                        self.tell(Command::SendFile { chat, path });
+                        return latest();
+                    }
+                }
+            }
+            Message::Attached(None) => {}
+            Message::Menu(m) => {
+                self.menu = if self.menu == m { None } else { m };
+                self.menu_more = false;
+                match &self.menu {
+                    // These open where the pointer is.
+                    Some(Menu::Message(_) | Menu::React(_)) => {
+                        let at = self.thread_glide.pressed();
+                        self.menu_at = Point::new(at.x, at.y - frame::BAR_H);
+                    }
+                    Some(Menu::Forward(_)) => { self.forward_query.clear(); return operation::focus(FORWARD); }
+                    _ => {}
+                }
+            }
+            Message::MoreReactions => self.menu_more = true,
+            Message::Emoji(e) => {
+                self.menu = None;
+                return Task::batch([self.update(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(e.to_owned()))))), operation::focus(COMPOSER)]);
+            }
+            Message::Star(id) => {
+                self.menu = None;
+                if let (Some(t), Some(m)) = (&self.thread, self.message(&id)) { self.tell(Command::Star { chat: t.chat.clone(), starred: !m.starred, id }); }
+            }
+            Message::PinMessage(id) => {
+                self.menu = None;
+                if let (Some(t), Some(m)) = (&self.thread, self.message(&id)) { self.tell(Command::Pin { chat: t.chat.clone(), pinned: !m.pinned, id }); }
+            }
+            Message::Remove { id, everyone } => {
+                self.menu = None;
+                if let Some(t) = &self.thread { self.tell(Command::Remove { chat: t.chat.clone(), id, everyone }); }
+            }
+            Message::ForwardQuery(q) => self.forward_query = q,
+            Message::ForwardTo(to) => {
+                if let (Some(Menu::Forward(id)), Some(t)) = (self.menu.take(), &self.thread) {
+                    self.tell(Command::Forward { chat: t.chat.clone(), id, to: to.clone() });
+                    return self.open(to);
+                }
+            }
+            Message::ChatMenu(i) => {
+                if let Some(&c) = self.shown.get(i) {
+                    let top = view::LIST_TOP + i as f32 * ROW - self.live_list_y() + ROW * 0.6;
+                    self.menu = Some(Menu::Chat { id: self.chats[c].id.clone(), y: top.min(self.size.1 - 200.0).max(0.0) });
+                }
+            }
+            Message::Reply(id) => {
+                let reply = self.message(&id).map(|m| Reply {
+                    id: m.id.clone(),
+                    sender: m.sender.clone().unwrap_or_default(),
+                    name: if m.from_me { "You".into() } else { m.sender_name.clone() },
+                    text: if m.text.is_empty() { crate::store::label(&m.kind).into() } else { m.text.clone() },
+                });
+                if let Some(t) = &mut self.thread { t.reply = reply; }
+                self.menu = None;
+                return operation::focus(COMPOSER);
+            }
+            Message::Unreply => if let Some(t) = &mut self.thread { t.reply = None },
+            Message::React(id, emoji) => {
+                self.menu = None;
+                // An empty emoji is deliberate: it removes our reaction.
+                if let Some(t) = &self.thread { self.tell(Command::React { chat: t.chat.clone(), id, emoji: emoji.to_owned() }); }
+            }
+            Message::Copy(id) => {
+                self.menu = None;
+                if let Some(m) = self.message(&id) { return iced::clipboard::write(m.text.clone()); }
+            }
+            Message::Retry(id) => if let Some(t) = &self.thread { self.tell(Command::Retry { chat: t.chat.clone(), id }) },
+            Message::File(id) => {
+                self.menu = None;
+                let (Some(t), Some(m)) = (&self.thread, self.message(&id)) else { return Task::none() };
+                match &m.path {
+                    Some(path) if std::path::Path::new(path).exists() => {
+                        if let Err(e) = platform::open(path) { self.problem = Some(format!("Could not open the file: {e}")); }
+                    }
+                    _ => {
+                        self.tell(Command::Download { chat: t.chat.clone(), id: id.clone() });
+                        self.unavailable.remove(&id);
+                        self.fetching.insert(id);
+                    }
+                }
+            }
+            Message::Decoded(chat, pictures) => {
+                // A decoded photo can change bubble heights; use the renderer's
+                // exact top edge rather than an older gated report.
+                self.sync_thread_viewport();
+                if let Some(t) = &mut self.thread && t.chat == chat {
+                    let mut resized = false;
+                    for (id, handle) in pictures {
+                        if !t.decoding.remove(&id) { continue; }
+                        self.fetching.remove(&id);
+                        if let Some(handle) = handle {
+                            t.pictures.insert(id, handle);
+                            resized = true;
+                        } else {
+                            self.unavailable.insert(id);
+                        }
+                    }
+                    if resized && t.scroll.following {
+                        t.jump_latest();
+                        return latest();
+                    } else if resized && t.scroll.known {
+                        t.scroll.hold_top = Some(t.scroll.from_top);
+                    }
+                }
+            }
+            Message::AvatarDecoded { epoch, path, handle } => {
+                if epoch == self.avatars.epoch {
+                    self.avatars.decoding.remove(&path);
+                    if let Some(handle) = handle {
+                        self.avatars.cache(path, handle);
+                    } else {
+                        self.avatars.bad.insert(path);
+                    }
+                    return self.pump_avatars();
+                }
+            }
+            Message::Flag(chat, flag) => { self.menu = None; self.tell(Command::Flag { chat, flag }); }
+            Message::MarkAllRead => {
+                self.menu = None;
+                for c in self.chats.iter().filter(|c| c.unread > 0) { self.tell(Command::Read { chat: c.id.clone() }); }
+            }
+            Message::MarkRead(chat) => { self.menu = None; self.tell(Command::Read { chat }); }
+            Message::ByPhone(on) => { self.by_phone = on; self.code = None; }
+            Message::Phone(s) => { self.phone = s.chars().filter(|c| c.is_ascii_digit() || " +".contains(*c)).collect(); self.code = None; }
+            Message::Pair => { self.code = Some(Ok(String::new())); self.tell(Command::Pair { phone: self.phone.clone() }); }
+            Message::Look(l) => {
+                self.look = l;
+                let _ = self.store.set_meta("look", match l { Look::System => "system", Look::Dark => "dark", Look::Light => "light" });
+                self.repaint();
+            }
+            Message::System(m) => { self.system_dark = m != iced::theme::Mode::Light; self.repaint(); }
+            Message::Pattern(on) => { self.pattern = on; let _ = self.store.set_meta("pattern", if on { "on" } else { "off" }); }
+            Message::LogOut => { self.menu = None; self.tell(Command::Logout); }
+            Message::Reconnect => {
+                self.tell(Command::Connect);
+                self.notice = Notice::Connecting;
+                return self.watch_outage();
+            }
+            Message::StillDown { outage, notice } => {
+                if outage == self.outage && self.link != Link::Open { self.notice = notice; }
+            }
+            Message::Dismiss => self.problem = None,
+            Message::Focus(on) => {
+                self.focused = on;
+                if on { return Task::batch([self.load_thread(), self.pump_avatars()]); }
+                self.save_draft();
+            }
+            Message::Resized(w, h) => {
+                self.size = (w, (h - frame::BAR_H).max(0.0));
+                self.menu = None;
+                let state = window::latest().and_then(window::is_maximized).map(|on| Message::Window(Chrome::Maximized(on)));
+                return Task::batch([self.pump_avatars(), state]);
+            }
+            Message::Window(Chrome::Maximized(on)) => self.maximized = on,
+            Message::Window(act) => return window::latest().and_then(move |id| match act {
+                Chrome::Drag => window::drag(id),
+                Chrome::Resize(edge) => window::drag_resize(id, edge),
+                Chrome::Minimize => window::minimize(id, true),
+                Chrome::Maximize => window::toggle_maximize(id),
+                Chrome::Menu => window::show_system_menu(id),
+                Chrome::Close => Task::done(Message::CloseWindow(id)),
+                Chrome::Maximized(_) => Task::none(),
+            }),
+            Message::Key(Shortcut::Search) => { self.screen = Screen::Chats; return Task::batch([operation::focus(SEARCH), operation::select_all(SEARCH), self.pump_avatars()]); }
+            Message::Key(Shortcut::Escape) => {
+                if self.menu.take().is_some() {
+                } else if self.thread.as_mut().is_some_and(|t| t.reply.take().is_some()) {
+                } else if !self.search.is_empty() { self.search.clear(); self.sift(); return self.pump_avatars(); }
+                else if self.screen == Screen::Settings { self.screen = Screen::Chats; return self.pump_avatars(); }
+                else { return self.update(Message::Close); }
+            }
+            Message::CloseWindow(id) => { self.save_draft(); return window::close(id); }
+        }
+        Task::none()
+    }
+
+    fn engine(&mut self, u: Update) -> Task<Message> {
+        match u {
+            Update::Link { state, qr } => {
+                let dropped = self.link == Link::Open && state != Link::Open;
+                self.link = state;
+                if state == Link::Open { self.notice = Notice::None; }
+                let watch = if dropped { self.watch_outage() } else { Task::none() };
+                self.qr = qr.and_then(|q| qr_image(&q));
+                if state == Link::Open {
+                    self.linked = true;
+                    self.problem = None;
+                    self.code = None;
+                    // Lookups that failed while the connection was down can be
+                    // tried again now; confirmed "no photo" answers stay cached.
+                    self.avatars.failed.clear();
+                    return Task::batch([self.load_thread(), self.pump_avatars()]);
+                }
+                if state == Link::Pairing { self.linked = false; }
+                if matches!(state, Link::Unlinked | Link::Pairing | Link::Replaced) {
+                    self.avatars.clear();
+                    self.thread_scroll.reset(); self.thread_glide.stop();
+                } else if state == Link::Offline {
+                    // A lost bridge will not answer these; remember them as
+                    // retryable (not misses) so the next Open asks for them again.
+                    for chat in self.avatars.inflight.drain() {
+                        if !self.avatars.known.contains_key(&chat) && !self.avatars.missing.contains(&chat) {
+                            self.avatars.failed.insert(chat);
+                        }
+                    }
+                }
+                return Task::batch([watch, self.pump_avatars()]);
+            }
+            Update::Changed { chats, in_chats, merged } => {
+                for (from, to) in merged {
+                    if let Some(t) = &mut self.thread { if t.chat == from { t.chat = to.clone(); } }
+                    self.avatars.alias(&from, &to);
+                }
+                if chats { self.load_chats(); }
+                let load = if self.thread.as_ref().is_some_and(|t| in_chats.contains(&t.chat)) { self.load_thread() } else { Task::none() };
+                return Task::batch([load, self.pump_avatars()]);
+            }
+            Update::Notify { chat, id } => {
+                let watching = self.focused && self.thread.as_ref().is_some_and(|t| t.chat == chat);
+                if !watching && let Ok(Some((kind, text, name))) = self.store.message_text(&chat, &id) {
+                    let name = if name.is_empty() { crate::store::number(&chat) } else { name };
+                    platform::notify(name, if text.is_empty() { crate::store::label(&kind).into() } else { text });
+                }
+            }
+            Update::History(p) => self.history = (p < 100.0).then_some(p),
+            Update::Typing { chat, active } => if let Some(t) = &mut self.thread && t.chat == chat { t.typing = active },
+            Update::PairCode(c) => self.code = Some(c),
+            Update::DownloadFailed { id } => { self.fetching.remove(&id); self.unavailable.insert(id); }
+            Update::ProfilePhoto { chat, path } => {
+                // Only answers we are still waiting for in this session count;
+                // anything from before logout/restart has already left `inflight`.
+                if self.avatars.inflight.remove(&chat) {
+                    if let Some(path) = path {
+                        self.avatars.missing.remove(&chat);
+                        self.avatars.failed.remove(&chat);
+                        self.avatars.known.entry(chat).or_insert(path);
+                    } else if !self.avatars.known.contains_key(&chat) {
+                        self.avatars.missing.insert(chat);
+                    }
+                }
+                return self.pump_avatars();
+            }
+            Update::ProfilePhotoFailed { chat } => {
+                if self.avatars.inflight.remove(&chat)
+                    && !self.avatars.known.contains_key(&chat)
+                    && !self.avatars.missing.contains(&chat)
+                {
+                    // Retryable: cleared on the next Link::Open, but do not
+                    // immediately ask again in a loop while the link is open.
+                    self.avatars.failed.insert(chat);
+                }
+                return self.pump_avatars();
+            }
+            Update::Problem(s) => self.problem = Some(s),
+            Update::Versions { baileys } => self.baileys = baileys,
+            Update::Wiped => {
+                self.linked = false;
+                self.avatars.clear();
+                self.thread_scroll.reset(); self.thread_glide.stop();
+                self.thread = None;
+                self.draft = text_editor::Content::new();
+                self.screen = Screen::Chats;
+                self.filter = Filter::All;
+                self.search.clear();
+                self.load_chats();
+                return self.pump_avatars();
+            }
+        }
+        Task::none()
+    }
+
+    pub fn failed_to_load(&self, id: &str) -> bool { self.unavailable.contains(id) }
+}
+
+/// Decodes at display size, so a 12-megapixel photo costs what it shows.
+fn decode(chat: String, pictures: Vec<(String, String)>) -> Task<Message> {
+    Task::perform(
+        async move {
+            let decode = tokio::task::spawn_blocking(move || pictures.into_iter().map(|(id, path)| {
+                let handle = (|| {
+                    let i = ::image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+                    let i = i.thumbnail(440, 540).into_rgba8();
+                    Some(image::Handle::from_rgba(i.width(), i.height(), i.into_raw()))
+                })();
+                (id, handle)
+            }).collect());
+            (chat, decode.await.unwrap_or_default())
+        },
+        |(chat, pictures)| Message::Decoded(chat, pictures),
+    )
+}
+
+/// Loads one profile photo off the UI thread: size/dimension/alloc limits,
+/// centre-square crop, downscale to the avatar size, and a soft circular mask.
+/// Returns `None` for missing or unreadable files so the caller can remember
+/// the bad path instead of retrying it on every frame.
+fn decode_avatar(path: &Path) -> Option<image::Handle> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > AVATAR_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.by_ref().take(AVATAR_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > AVATAR_BYTES {
+        return None;
+    }
+    let mut reader = ::image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(AVATAR_SIDE);
+    limits.max_image_height = Some(AVATAR_SIDE);
+    limits.max_alloc = Some(AVATAR_ALLOC);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let side = width.min(height);
+    let square = image
+        .crop_imm((width - side) / 2, (height - side) / 2, side, side)
+        .resize_exact(AVATAR_PX, AVATAR_PX, ::image::imageops::FilterType::Triangle);
+    let mut rgba = square.into_rgba8();
+    circular_mask(&mut rgba);
+    Some(image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// Anti-aliased alpha mask: opaque inside the inscribed circle, transparent
+/// in the corners, one-pixel soft edge.
+fn circular_mask(rgba: &mut ::image::RgbaImage) {
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return;
+    }
+    let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
+    let radius = cx.min(cy);
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let coverage = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            if coverage < 1.0 {
+                let pixel = rgba.get_pixel_mut(x, y);
+                pixel[3] = (pixel[3] as f32 * coverage).round() as u8;
+            }
+        }
+    }
+}
+
+/// Always dark on white, inside the four blank modules that scanners need to
+/// find the edges, so that it reads the same on a dark window.
+fn qr_image(data: &str) -> Option<(image::Handle, f32)> {
+    const QUIET: usize = 4;
+    const K: usize = 5;
+    let code = qrcode::QrCode::with_error_correction_level(data, qrcode::EcLevel::L).ok()?;
+    let (w, dark) = (code.width(), code.to_colors());
+    let side = w + 2 * QUIET;
+    let mut px = Vec::with_capacity(side * side * K * K * 4);
+    for y in 0..side * K {
+        for x in 0..side * K {
+            let (row, col) = ((y / K).wrapping_sub(QUIET), (x / K).wrapping_sub(QUIET));
+            let on = row < w && col < w && dark[row * w + col] == qrcode::Color::Dark;
+            let v = if on { 0x0f } else { 0xff };
+            px.extend([v, v, v, 255]);
+        }
+    }
+    let n = (side * K) as u32;
+    Some((image::Handle::from_rgba(n, n, px), side as f32 * 4.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_viewport_updates_do_not_dismiss_an_open_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("dak.db")).unwrap();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(store, commands);
+
+        for menu in [Menu::App, Menu::Chat { id: "chat".into(), y: 60.0 }, Menu::Message("msg".into())] {
+            let _ = app.update(Message::Menu(Some(menu.clone())));
+            let _ = app.update(Message::ListScrolled(76.0));
+            assert_eq!(app.menu, Some(menu));
+            assert_eq!(app.list_y, 76.0);
+
+            let _ = app.update(Message::Menu(None));
+            assert_eq!(app.menu, None);
+        }
+    }
+
+    fn row(n: i64, text: &str) -> MessageRow {
+        MessageRow {
+            n,
+            id: format!("m{n}"),
+            sender: None,
+            sender_name: String::new(),
+            from_me: false,
+            ts: n,
+            kind: "text".into(),
+            text: text.into(),
+            status: 0,
+            quote: None,
+            mime: None,
+            file_name: None,
+            size: None,
+            width: None,
+            height: None,
+            seconds: None,
+            path: None,
+            edited: false,
+            starred: false, pinned: false,
+            reactions: String::new(),
+        }
+    }
+
+    fn rows(range: std::ops::RangeInclusive<i64>) -> Vec<MessageRow> {
+        range.map(|n| row(n, &format!("message {n}"))).collect()
+    }
+
+    /// A thread with messages loaded and its viewport settled at the bottom,
+    /// then moved `gap` pixels above the newest message (out of `overflow`
+    /// pixels of scrollable history).
+    fn reading(messages: Vec<MessageRow>, gap: f32, overflow: f32) -> Thread {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(messages), ScrollEffect::Latest);
+        assert_eq!(t.scrolled(overflow, overflow), ScrollOutcome::None);
+        assert!(!t.scroll.settling);
+        assert_eq!(t.scrolled(overflow - gap, overflow), ScrollOutcome::None);
+        assert!(!t.scroll.settling);
+        assert_eq!(t.gap(), gap);
+        t
+    }
+
+    #[test]
+    fn new_thread_starts_at_latest_and_hides_jump() {
+        let mut t = Thread::new("chat".into());
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+        assert!(t.scroll.settling);
+
+        assert_eq!(t.absorb(rows(1..=3)), ScrollEffect::Latest);
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+
+        assert_eq!(t.scrolled(300.0, 300.0), ScrollOutcome::None);
+        assert!(!t.scroll.settling);
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+        assert_eq!((t.scroll.from_top, t.scroll.overflow), (300.0, 300.0));
+    }
+
+    #[test]
+    fn stale_report_before_bottom_arrives_is_sent_back_to_latest() {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(1..=PAGE as i64)), ScrollEffect::Latest);
+
+        // A report from the old scroll position arrives before our jump lands.
+        assert_eq!(t.scrolled(0.0, 4000.0), ScrollOutcome::Restore(0.0));
+        assert_eq!(t.limit, PAGE, "a stale report must not paginate");
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+
+        // Once the jump lands, the thread is settled at the newest message.
+        assert_eq!(t.scrolled(4000.0, 4000.0), ScrollOutcome::None);
+        assert!(!t.scroll.settling);
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+    }
+
+    #[test]
+    fn first_drag_after_stale_report_works_without_a_bottom_callback() {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(100..=159)), ScrollEffect::Latest);
+
+        // A stale report from the previous position is corrected once.
+        assert_eq!(t.scrolled(0.0, 4000.0), ScrollOutcome::Restore(0.0));
+        assert!(!t.scroll.settling);
+        assert!(!t.show_jump);
+        assert_eq!(t.limit, PAGE);
+
+        // iced never reports the jump landing; the user's first real drag must
+        // still be accepted, not answered with another Restore(0).
+        assert_eq!(t.scrolled(1200.0, 4000.0), ScrollOutcome::None);
+        assert!(!t.scroll.following);
+        assert!(t.show_jump);
+        assert_eq!((t.scroll.from_top, t.scroll.overflow), (1200.0, 4000.0));
+
+        // And that drag can carry on to load the earlier page.
+        assert_eq!(t.scrolled(100.0, 4000.0), ScrollOutcome::Paginate);
+        assert_eq!(t.limit, PAGE * 2);
+        assert!(t.show_jump);
+    }
+
+    #[test]
+    fn drag_without_any_initial_callback_is_corrected_at_most_once() {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(100..=159)), ScrollEffect::Latest);
+
+        // No ThreadScrolled has ever arrived (iced may skip reporting the
+        // bottom). The first far report gets the single stale correction...
+        assert_eq!(t.scrolled(3000.0, 4000.0), ScrollOutcome::Restore(0.0));
+        assert!(!t.scroll.settling);
+        assert!(!t.show_jump);
+
+        // ...and the continuing drag is real input immediately, even though a
+        // bottom callback still never arrives.
+        assert_eq!(t.scrolled(2800.0, 4000.0), ScrollOutcome::None);
+        assert!(!t.scroll.following);
+        assert!(t.show_jump);
+        assert_eq!((t.scroll.from_top, t.scroll.overflow), (2800.0, 4000.0));
+    }
+
+    #[test]
+    fn jump_latest_clears_button_and_stays_pinned() {
+        let mut t = reading(rows(1..=4), 600.0, 2000.0);
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+        t.scroll.hold_top = Some(1400.0);
+
+        t.jump_latest();
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+        assert!(t.scroll.hold_top.is_none());
+        assert!(t.scroll.settling);
+
+        // A report from the old reading position is overridden once, never
+        // shown as a user scroll and never reopening the button on its own.
+        assert_eq!(t.scrolled(1400.0, 2000.0), ScrollOutcome::Restore(0.0));
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+        assert!(!t.scroll.settling, "one stale correction only");
+
+        assert_eq!(t.scrolled(2000.0, 2000.0), ScrollOutcome::None);
+        assert!(!t.scroll.settling);
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+    }
+
+    #[test]
+    fn scrolling_up_shows_jump_and_near_bottom_hides_it() {
+        let mut t = reading(rows(1..=4), 500.0, 2000.0);
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+
+        assert_eq!(t.scrolled(1450.0, 2000.0), ScrollOutcome::None); // gap 550
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+
+        assert_eq!(t.scrolled(1881.0, 2000.0), ScrollOutcome::None); // gap 119
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+
+        assert_eq!(t.scrolled(1879.0, 2000.0), ScrollOutcome::None); // gap 121
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+
+        assert_eq!(t.scrolled(1920.0, 2000.0), ScrollOutcome::None); // gap 80
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+    }
+
+    #[test]
+    fn nearing_the_top_asks_for_an_earlier_page_only_when_there_is_more() {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(100..=159)), ScrollEffect::Latest);
+        assert_eq!(t.scrolled(5000.0, 5000.0), ScrollOutcome::None); // settle at bottom
+        assert_eq!(t.scrolled(150.0, 5000.0), ScrollOutcome::Paginate); // top 150, gap 4850
+        assert_eq!(t.limit, PAGE * 2);
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+
+        // Not near the top yet: no request.
+        let mut t = reading(rows(100..=159), 4700.0, 5000.0); // top 300
+        assert_eq!(t.scrolled(300.0, 5000.0), ScrollOutcome::None);
+        assert_eq!(t.limit, PAGE);
+
+        // Whole history already loaded: no request even at the very top.
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(1..=20)), ScrollEffect::Latest);
+        assert_eq!(t.scrolled(5000.0, 5000.0), ScrollOutcome::None); // settle at bottom
+        assert_eq!(t.scrolled(0.0, 5000.0), ScrollOutcome::None);
+        assert_eq!(t.limit, PAGE);
+        assert!(t.show_jump);
+
+        // At the bottom of a short thread the top coordinate is also < 200;
+        // that must never be mistaken for reaching the top.
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(1..=PAGE as i64)), ScrollEffect::Latest);
+        assert_eq!(t.scrolled(100.0, 100.0), ScrollOutcome::None); // gap 0, settles
+        assert_eq!(t.scrolled(10.0, 100.0), ScrollOutcome::None); // gap 90, still near bottom
+        assert_eq!(t.limit, PAGE);
+        assert!(!t.show_jump);
+    }
+
+    #[test]
+    fn loading_an_earlier_page_keeps_the_reader_in_place() {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(100..=159)), ScrollEffect::Latest);
+        assert_eq!(t.scrolled(5000.0, 5000.0), ScrollOutcome::None);
+        assert_eq!(t.scrolled(150.0, 5000.0), ScrollOutcome::Paginate);
+        assert_eq!(t.limit, PAGE * 2);
+        assert_eq!(t.gap(), 4850.0);
+
+        // 60 older messages add 2500px above the window that was on screen.
+        let mut older = rows(40..=99);
+        older.extend(rows(100..=159));
+        assert_eq!(t.absorb(older), ScrollEffect::Offset(4850.0));
+        assert_eq!(t.limit, PAGE * 2);
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+
+        // With offset 4850 under anchor_bottom, overflow 7500 puts the
+        // physical top at 2650: the same visible messages, 2500px further in.
+        assert_eq!(t.scrolled(2650.0, 7500.0), ScrollOutcome::None);
+        assert_eq!((t.scroll.from_top, t.scroll.overflow), (2650.0, 7500.0));
+        assert_eq!(t.gap(), 4850.0);
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+    }
+
+    #[test]
+    fn arrival_while_reading_holds_the_top_edge_and_restores_it() {
+        let mut t = reading(rows(1..=4), 1000.0, 2000.0); // top 1000
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+
+        let mut with_new = rows(1..=4);
+        with_new.push(row(5, "new"));
+        assert_eq!(t.absorb(with_new), ScrollEffect::HoldTop);
+        assert_eq!(t.scroll.hold_top, Some(1000.0));
+        assert_eq!(t.limit, PAGE, "window stays intact, so no pagination");
+        assert!(!t.scroll.following);
+        assert!(t.show_jump);
+
+        // The new message is 70px tall: an anchor-bottom viewport with its
+        // offset untouched now reports top 1070, overflow 2070. The reader
+        // must stay at 1000, which is absolute offset 2070 - 1000 = 1070.
+        assert_eq!(t.scrolled(1070.0, 2070.0), ScrollOutcome::Restore(1070.0));
+        assert_eq!(t.scroll.hold_top, None);
+        assert_eq!((t.scroll.from_top, t.scroll.overflow), (1000.0, 2070.0));
+        assert!(!t.scroll.following);
+        assert!(t.show_jump);
+
+        // Confirmation after scroll_to(1070).
+        assert_eq!(t.scrolled(1000.0, 2070.0), ScrollOutcome::None);
+        assert_eq!((t.scroll.from_top, t.scroll.overflow), (1000.0, 2070.0));
+        assert_eq!(t.gap(), 1070.0);
+        assert!(!t.scroll.following);
+        assert!(t.show_jump);
+    }
+
+    #[test]
+    fn arrival_near_bottom_snaps_to_newest_and_keeps_following() {
+        let mut t = reading(rows(1..=4), 80.0, 2000.0);
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+
+        let mut with_new = rows(1..=4);
+        with_new.push(row(5, "new"));
+        assert_eq!(t.absorb(with_new), ScrollEffect::Latest);
+        assert_eq!(t.scroll.hold_top, None);
+        assert!(t.scroll.following);
+        assert!(t.scroll.settling);
+        assert!(!t.show_jump);
+
+        // Pinned at offset 0, the grown content reports its new bottom.
+        assert_eq!(t.scrolled(2080.0, 2080.0), ScrollOutcome::None);
+        assert!(!t.scroll.settling);
+        assert!(t.scroll.following);
+        assert!(!t.show_jump);
+    }
+
+    #[test]
+    fn same_window_updates_keep_a_reader_but_follow_a_follower() {
+        let mut t = reading(rows(1..=4), 600.0, 2000.0);
+        let mut edited = rows(1..=4);
+        edited[1].text = "edited".into();
+        assert_eq!(t.absorb(edited), ScrollEffect::None);
+        assert_eq!(t.scroll.from_top, 1400.0);
+        assert_eq!(t.scroll.hold_top, None);
+        assert!(t.show_jump);
+        assert!(!t.scroll.following);
+
+        let mut t = reading(rows(1..=4), 0.0, 2000.0);
+        let mut edited = rows(1..=4);
+        edited[1].text = "edited".into();
+        assert_eq!(t.absorb(edited), ScrollEffect::Latest);
+        assert!(!t.show_jump);
+        assert!(t.scroll.following);
+    }
+
+    #[test]
+    fn slid_or_replaced_windows_keep_distance_from_bottom_when_reading() {
+        let mut t = reading(rows(10..=13), 600.0, 2000.0);
+        let slid = rows(11..=14);
+        assert_eq!(t.absorb(slid.clone()), ScrollEffect::Offset(600.0));
+        assert_eq!(t.absorb(rows(50..=53)), ScrollEffect::Offset(600.0));
+        assert!(!t.scroll.following);
+        assert!(t.show_jump);
+
+        let mut t = reading(rows(10..=13), 50.0, 2000.0);
+        assert_eq!(t.absorb(slid), ScrollEffect::Latest);
+        assert!(t.scroll.following);
+        assert!(!t.show_jump);
+    }
+
+    #[test]
+    fn earlier_page_with_a_new_arrival_keeps_the_reading_offset() {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(100..=159)), ScrollEffect::Latest);
+        assert_eq!(t.scrolled(5000.0, 5000.0), ScrollOutcome::None);
+        assert_eq!(t.scrolled(150.0, 5000.0), ScrollOutcome::Paginate);
+
+        let mut next = rows(40..=99);
+        next.extend(rows(100..=159));
+        next.push(row(160, "new"));
+        assert_eq!(t.absorb(next), ScrollEffect::Offset(4850.0));
+        assert_eq!(t.limit, PAGE * 2);
+        assert!(t.show_jump);
+    }
+
+    #[test]
+    fn classifies_how_the_message_window_changed() {
+        let base = rows(10..=13);
+        assert_eq!(classify(&[], &[]), Change::Unchanged);
+        assert_eq!(classify(&[], &base), Change::Fresh);
+        assert_eq!(classify(&base, &[]), Change::Replaced);
+        assert_eq!(classify(&base, &base), Change::Unchanged);
+
+        let mut older = rows(8..=9);
+        older.extend(base.clone());
+        assert_eq!(classify(&base, &older), Change::Prepended);
+
+        let mut newer = base.clone();
+        newer.push(row(14, "new"));
+        assert_eq!(classify(&base, &newer), Change::Appended);
+
+        let mut both = rows(8..=9);
+        both.extend(base.clone());
+        both.push(row(14, "new"));
+        assert_eq!(classify(&base, &both), Change::Both);
+
+        let mut slid = base[1..].to_vec();
+        slid.push(row(14, "new"));
+        assert_eq!(classify(&base, &slid), Change::Slid);
+
+        let mut edited = base.clone();
+        edited[2].text = "changed".into();
+        assert_eq!(classify(&base, &edited), Change::Updated);
+    }
+
+    #[test]
+    fn reading_window_widens_only_when_arrivals_push_old_messages_out() {
+        let old = rows(100..=159); // full PAGE-sized window
+        let slid = rows(101..=160); // one arrival pushed 100 out
+        assert_eq!(widen(&old, &slid, PAGE), Some(1));
+        let two = rows(102..=161); // two arrivals pushed 100 and 101 out
+        assert_eq!(widen(&old, &two, PAGE), Some(2));
+
+        // Nothing new after the window: no need to fetch more.
+        assert_eq!(widen(&old, &old, PAGE), None);
+        // Store had fewer than `limit` messages: everything is already there.
+        let short_old = rows(1..=4);
+        let mut short_new = rows(1..=4);
+        short_new.push(row(5, "new"));
+        assert_eq!(widen(&short_old, &short_new, PAGE), None);
+        // Oldest is still there, so the window did not slide.
+        let mut kept = rows(100..=158);
+        kept.push(row(160, "new"));
+        assert_eq!(widen(&rows(100..=158), &kept, 59), None);
+    }
+
+    #[test]
+    fn odd_viewport_reports_do_not_break_state() {
+        let mut t = Thread::new("chat".into());
+        assert_eq!(t.absorb(rows(1..=2)), ScrollEffect::Latest);
+        assert_eq!(t.scrolled(f32::NAN, 500.0), ScrollOutcome::None);
+        assert_eq!(t.scrolled(0.0, f32::INFINITY), ScrollOutcome::None);
+        assert!(t.scroll.settling);
+
+        // Content shorter than the viewport can report a negative overflow;
+        // everything is visible, so the thread is at the newest message.
+        assert_eq!(t.scrolled(-40.0, -40.0), ScrollOutcome::None);
+        assert!(!t.scroll.settling);
+        assert_eq!((t.scroll.from_top, t.scroll.overflow), (0.0, 0.0));
+        assert!(t.scroll.following);
+        assert!(!t.show_jump);
+    }
+
+    // --- synthetic avatar/sidebar tests -------------------------------------
+
+    fn avatar_store(count: usize) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("dak.db")).unwrap();
+        let chats: Vec<crate::protocol::Chat> = (0..count).map(|i| crate::protocol::Chat {
+            id: format!("{}@s.whatsapp.net", 1000 + i),
+            name: Some(format!("Person {i}")),
+            ts: Some(1000 + i as i64),
+            unread: None,
+            pinned: None,
+            muted_until: None,
+            archived: None,
+        }).collect();
+        store.apply(1, &crate::protocol::Event::Chats { chats }, 0).unwrap();
+        (dir, store)
+    }
+
+    /// An app with synthetic chats, still `Connecting` so no lookup has gone
+    /// out yet. Tests choose the viewport, then send `Link::Open` to start work.
+    fn avatar_app_idle(count: usize) -> (tempfile::TempDir, App, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+        let (dir, store) = avatar_store(count);
+        let (commands, rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = App::new(store, commands);
+        (dir, app, rx)
+    }
+
+    fn open(app: &mut App) -> Task<Message> {
+        app.update(Message::Engine(Update::Link { state: Link::Open, qr: None }))
+    }
+
+    fn photo_asks(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            if let Command::ProfilePhoto { chat } = command {
+                out.push(chat);
+            }
+        }
+        out
+    }
+
+    fn swatch(value: u8) -> image::Handle {
+        image::Handle::from_rgba(1, 1, vec![value, value, value, 255])
+    }
+
+    #[test]
+    fn avatars_request_only_visible_rows_bounded_and_remember_misses() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(30);
+        let _ = open(&mut app);
+        let targets = app.avatar_targets();
+        let visible = app.visible_rows();
+        assert!(!visible.is_empty() && visible.len() <= 9, "{visible:?}");
+        assert!(visible.len() < 30);
+        assert_eq!(targets.len(), visible.len(), "no header, no off-screen chats");
+        let sent = photo_asks(&mut rx);
+        assert_eq!(sent.len(), AVATAR_REQUESTS, "bounded by in-flight cap");
+        assert_eq!(sent, targets[..AVATAR_REQUESTS].to_vec(), "viewport rows in order");
+
+        // Re-rendering/scroll events while a row is in flight do not ask again.
+        let _ = app.update(Message::ListScrolled(0.0));
+        let _ = app.update(Message::Resized(1180.0, 760.0));
+        assert!(photo_asks(&mut rx).is_empty(), "no duplicate in-flight requests");
+
+        // A null answer is remembered as a miss; its slot goes to the next
+        // visible row, never back to the missed chat.
+        let _ = app.update(Message::Engine(Update::ProfilePhoto { chat: targets[0].clone(), path: None }));
+        assert_eq!(photo_asks(&mut rx), vec![targets[AVATAR_REQUESTS].clone()]);
+        assert!(app.avatars.missing.contains(&targets[0]));
+        for _ in 0..3 {
+            let _ = app.update(Message::ListScrolled(0.0));
+        }
+        assert!(photo_asks(&mut rx).is_empty());
+        assert_eq!(app.avatars.inflight.len(), AVATAR_REQUESTS);
+    }
+
+    #[test]
+    fn avatar_requests_follow_the_viewport_after_scrolling() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(40);
+        app.size = (1180.0, 156.0 + ROW * 3.0); // exactly three rows visible
+        let _ = app.update(Message::ListScrolled(0.0));
+        assert!(photo_asks(&mut rx).is_empty(), "nothing is asked while offline/connecting");
+        let _ = app.update(Message::ListScrolled(ROW * 30.0));
+        let _ = open(&mut app);
+        let targets = app.avatar_targets();
+        assert_eq!(app.visible_rows().len(), 3);
+        assert_eq!(photo_asks(&mut rx), targets);
+        assert_ne!(targets[0], app.chats.last().unwrap().id, "not the top of the list");
+    }
+
+    #[test]
+    fn avatars_prioritise_viewport_rows_over_a_queued_header() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(20);
+        let _ = open(&mut app);
+        let _ = photo_asks(&mut rx);
+        app.avatars.inflight.clear(); // isolate the priority decision below
+        app.size = (1180.0, 156.0 + ROW * 2.0);
+        let header = app.chats[10].id.clone(); // not in the top two visible rows
+        let _ = app.update(Message::Open(header.clone()));
+        let targets = app.avatar_targets();
+        assert_eq!(targets.len(), 3, "two visible rows + active header");
+        assert_eq!(targets.last(), Some(&header));
+        assert!(targets[..2].iter().all(|id| id != &header));
+        let sent = photo_asks(&mut rx);
+        assert_eq!(sent, targets, "visible rows precede the header request");
+    }
+
+    #[test]
+    fn avatar_decodes_are_bounded_cached_and_skip_bad_paths() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(4);
+        app.size = (1180.0, 156.0 + ROW * 4.0);
+        let _ = open(&mut app);
+        let chats: Vec<String> = app.chats.iter().map(|c| c.id.clone()).collect();
+        let asked = photo_asks(&mut rx);
+        assert_eq!(asked, chats, "store order is newest first");
+        let paths: Vec<String> = (0..4).map(|i| format!("synthetic-avatar-{i}.jpg")).collect();
+        for (chat, path) in chats.iter().zip(&paths) {
+            let _ = app.update(Message::Engine(Update::ProfilePhoto { chat: chat.clone(), path: Some(path.clone()) }));
+        }
+        assert_eq!(app.avatars.decoding.len(), AVATAR_DECODES, "only two decodes run at once");
+        assert!(app.avatars.decoding.contains(&paths[0]) && app.avatars.decoding.contains(&paths[1]));
+        assert!(!app.avatars.decoding.contains(&paths[2]));
+        assert!(photo_asks(&mut rx).is_empty(), "known paths need no second bridge lookup");
+
+        let epoch = app.avatars.epoch;
+        let first = swatch(10);
+        let _ = app.update(Message::AvatarDecoded { epoch, path: paths[0].clone(), handle: Some(first.clone()) });
+        assert_eq!(app.avatar(&chats[0]), Some(&first));
+        assert!(!app.avatars.decoding.contains(&paths[0]));
+        assert!(app.avatars.decoding.contains(&paths[2]), "next decode starts when a slot frees");
+        assert!(!app.avatars.decoding.contains(&paths[3]));
+        let _ = app.update(Message::AvatarDecoded { epoch, path: paths[1].clone(), handle: Some(swatch(20)) });
+        assert!(app.avatars.decoding.contains(&paths[3]));
+        let _ = app.update(Message::AvatarDecoded { epoch, path: paths[2].clone(), handle: Some(swatch(30)) });
+        let _ = app.update(Message::AvatarDecoded { epoch, path: paths[3].clone(), handle: None });
+        assert!(app.avatars.bad.contains(&paths[3]));
+        assert!(app.avatar(&chats[3]).is_none(), "bad file falls back to initials");
+        assert!(app.avatars.decoding.is_empty());
+        let _ = app.update(Message::Resized(1180.0, frame::BAR_H + 156.0 + ROW * 4.0));
+        assert!(app.avatars.decoding.is_empty(), "a bad path is not decoded again");
+
+        // A completion from before a reset is ignored.
+        let _ = app.update(Message::AvatarDecoded { epoch: epoch.wrapping_sub(1), path: "stale.jpg".into(), handle: Some(swatch(99)) });
+        assert_eq!(app.avatars.handles.len(), 3);
+    }
+
+    #[test]
+    fn avatar_cache_is_bounded_lru() {
+        let mut avatars = Avatars::default();
+        for i in 0..(AVATAR_CACHE + 7) {
+            avatars.cache(format!("p{i}"), swatch(i as u8));
+        }
+        assert_eq!(avatars.handles.len(), AVATAR_CACHE);
+        assert!(!avatars.handles.contains_key("p0"));
+        assert!(avatars.handles.contains_key(&format!("p{}", AVATAR_CACHE + 6)));
+        avatars.touch(&format!("p{}", AVATAR_CACHE + 6));
+        avatars.cache("new".into(), swatch(1));
+        assert_eq!(avatars.handles.len(), AVATAR_CACHE);
+        assert!(avatars.handles.contains_key(&format!("p{}", AVATAR_CACHE + 6)), "recently touched stays");
+    }
+
+    #[test]
+    fn avatar_lookup_failures_retry_on_reconnect_but_misses_do_not() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(1);
+        app.size = (1180.0, 156.0 + ROW);
+        let chat = app.chats[0].id.clone();
+        let _ = open(&mut app);
+        assert_eq!(photo_asks(&mut rx), vec![chat.clone()]);
+        let _ = app.update(Message::Engine(Update::ProfilePhotoFailed { chat: chat.clone() }));
+        assert!(app.avatars.failed.contains(&chat) && app.avatars.inflight.is_empty());
+        assert!(photo_asks(&mut rx).is_empty(), "a failure while open does not loop");
+        let _ = open(&mut app);
+        assert_eq!(photo_asks(&mut rx), vec![chat.clone()], "reconnect retries transient failures");
+        let _ = app.update(Message::Engine(Update::ProfilePhoto { chat: chat.clone(), path: None }));
+        assert!(app.avatars.missing.contains(&chat));
+        let _ = open(&mut app);
+        assert!(photo_asks(&mut rx).is_empty(), "a confirmed miss is not asked again after reconnect");
+
+        // A bridge drop without a per-request failure message still clears the
+        // in-flight slot and retries once the link opens again.
+        let (_dir2, mut app2, mut rx2) = avatar_app_idle(1);
+        app2.size = (1180.0, 156.0 + ROW);
+        let chat2 = app2.chats[0].id.clone();
+        let _ = open(&mut app2);
+        assert_eq!(photo_asks(&mut rx2), vec![chat2.clone()]);
+        let _ = app2.update(Message::Engine(Update::Link { state: Link::Offline, qr: None }));
+        assert!(app2.avatars.inflight.is_empty() && app2.avatars.failed.contains(&chat2));
+        assert!(photo_asks(&mut rx2).is_empty());
+        let _ = open(&mut app2);
+        assert_eq!(photo_asks(&mut rx2), vec![chat2]);
+    }
+
+    #[test]
+    fn logout_clears_avatars_and_ignores_late_answers() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(2);
+        app.size = (1180.0, 156.0 + ROW * 2.0);
+        let _ = open(&mut app);
+        let chats: Vec<String> = app.chats.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(photo_asks(&mut rx), chats);
+        let epoch = app.avatars.epoch;
+        let _ = app.update(Message::Engine(Update::ProfilePhoto { chat: chats[0].clone(), path: Some("a.jpg".into()) }));
+        let _ = app.update(Message::AvatarDecoded { epoch, path: "a.jpg".into(), handle: Some(swatch(7)) });
+        assert!(app.avatar(&chats[0]).is_some());
+
+        let _ = app.update(Message::Engine(Update::Wiped));
+        assert!(app.avatars.handles.is_empty() && app.avatars.known.is_empty() && app.avatars.inflight.is_empty());
+        assert!(app.avatar(&chats[0]).is_none());
+        assert!(app.avatars.epoch > epoch);
+        // Late reply for the old session (even for a still-pending chat) is ignored.
+        let _ = app.update(Message::Engine(Update::ProfilePhoto { chat: chats[1].clone(), path: Some("old.jpg".into()) }));
+        let _ = app.update(Message::AvatarDecoded { epoch, path: "a.jpg".into(), handle: Some(swatch(8)) });
+        assert!(app.avatars.known.is_empty() && app.avatars.handles.is_empty());
+        assert!(photo_asks(&mut rx).is_empty());
+
+        // Unlink/re-pair also clears without needing Wiped.
+        let _ = open(&mut app);
+        let _ = photo_asks(&mut rx);
+        let _ = app.update(Message::Engine(Update::Link { state: Link::Unlinked, qr: None }));
+        assert!(app.avatars.known.is_empty() && app.avatars.inflight.is_empty());
+        let _ = app.update(Message::Engine(Update::Link { state: Link::Pairing, qr: None }));
+        assert!(app.avatars.handles.is_empty());
+    }
+
+    #[test]
+    fn avatar_alias_moves_known_photo_miss_and_inflight_lookup() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(1);
+        app.size = (1180.0, 156.0 + ROW);
+        let lid = app.chats[0].id.clone();
+        let pn = "2000@s.whatsapp.net".to_owned();
+        let _ = open(&mut app);
+        assert_eq!(photo_asks(&mut rx), vec![lid.clone()]);
+
+        // Merge arrives while the lookup for the LID is still in flight.
+        app.store.apply(2, &crate::protocol::Event::Merge { from: lid.clone(), to: pn.clone() }, 0).unwrap();
+        let _ = app.update(Message::Engine(Update::Changed {
+            chats: true,
+            in_chats: vec![pn.clone()],
+            merged: vec![(lid.clone(), pn.clone())],
+        }));
+        assert!(photo_asks(&mut rx).is_empty(), "the aliased chat is not looked up twice");
+        assert!(app.avatars.inflight.contains(&pn) && !app.avatars.inflight.contains(&lid));
+        // Engine answers with the retargeted canonical id.
+        let _ = app.update(Message::Engine(Update::ProfilePhoto { chat: pn.clone(), path: Some("canonical.jpg".into()) }));
+        assert!(app.avatars.known.contains_key(&pn) && !app.avatars.known.contains_key(&lid));
+        assert_eq!(app.avatars.decoding.len(), 1);
+        let epoch = app.avatars.epoch;
+        let decoded = swatch(42);
+        let _ = app.update(Message::AvatarDecoded { epoch, path: "canonical.jpg".into(), handle: Some(decoded.clone()) });
+        assert_eq!(app.avatar(&pn), Some(&decoded));
+
+        // A confirmed miss also follows the alias and prevents a new lookup.
+        let (_dir2, mut app2, mut rx2) = avatar_app_idle(1);
+        app2.size = (1180.0, 156.0 + ROW);
+        let lid2 = app2.chats[0].id.clone();
+        let pn2 = "3000@s.whatsapp.net".to_owned();
+        let _ = open(&mut app2);
+        let _ = photo_asks(&mut rx2);
+        let _ = app2.update(Message::Engine(Update::ProfilePhoto { chat: lid2.clone(), path: None }));
+        app2.store.apply(2, &crate::protocol::Event::Merge { from: lid2.clone(), to: pn2.clone() }, 0).unwrap();
+        let _ = app2.update(Message::Engine(Update::Changed {
+            chats: true,
+            in_chats: vec![pn2.clone()],
+            merged: vec![(lid2.clone(), pn2.clone())],
+        }));
+        assert!(app2.avatars.missing.contains(&pn2) && !app2.avatars.missing.contains(&lid2));
+        assert!(photo_asks(&mut rx2).is_empty(), "aliased miss is not re-requested");
+    }
+
+    #[test]
+    fn avatars_stop_when_the_list_or_header_is_not_visible() {
+        let (_dir, mut app, mut rx) = avatar_app_idle(10);
+        app.size = (1180.0, 156.0 + ROW);
+        let _ = open(&mut app);
+        let first = photo_asks(&mut rx);
+        assert_eq!(first.len(), 1);
+
+        // Settings hides both the list and the thread.
+        let _ = app.update(Message::Go(Screen::Settings));
+        assert!(app.avatar_targets().is_empty());
+        let _ = app.update(Message::Resized(1180.0, frame::BAR_H + 156.0 + ROW));
+        assert!(photo_asks(&mut rx).is_empty());
+        let _ = app.update(Message::Go(Screen::Chats));
+
+        // Narrow layout: with a thread open the list is hidden, header remains.
+        let header = app.chats[3].id.clone();
+        let _ = app.update(Message::Open(header.clone()));
+        let _ = app.update(Message::Resized(500.0, 700.0));
+        assert!(app.visible_rows().is_empty());
+        assert_eq!(app.avatar_targets(), vec![header.clone()]);
+    }
+
+    #[test]
+    fn synthetic_scroll_gate_drops_only_redundant_reports() {
+        use view::GatePolicy;
+        let list = GatePolicy::List { row: 5 };
+        assert!(!list.allows(&Message::ListScrolled(ROW * 5.0)));
+        assert!(!list.allows(&Message::ListScrolled(ROW * 5.0 + ROW - 0.1)), "inside the same row");
+        assert!(list.allows(&Message::ListScrolled(ROW * 6.0)), "next row down");
+        assert!(list.allows(&Message::ListScrolled(ROW * 5.0 - 0.1)), "previous row up");
+        assert!(!list.allows(&Message::ListScrolled(f32::NAN)));
+        assert!(list.allows(&Message::Open("chat".into())), "non-scroll messages always pass");
+
+        let thread = GatePolicy::Thread { settling: false, hold_top: false, known: true, near: true, full: true };
+        assert!(!thread.allows(&Message::ThreadScrolled { from_top: 1920.0, overflow: 2000.0 }), "gap 80 stays near");
+        assert!(thread.allows(&Message::ThreadScrolled { from_top: 1879.0, overflow: 2000.0 }), "gap 121 shows jump");
+        assert!(thread.allows(&Message::ThreadScrolled { from_top: 0.0, overflow: 5000.0 }), "far reading can paginate");
+        let far_no_more = GatePolicy::Thread { settling: false, hold_top: false, known: true, near: false, full: false };
+        assert!(!far_no_more.allows(&Message::ThreadScrolled { from_top: 0.0, overflow: 5000.0 }), "no pagination when the page is not full");
+        assert!(!far_no_more.allows(&Message::ThreadScrolled { from_top: 1500.0, overflow: 5000.0 }), "far scroll within one zone");
+        let settling = GatePolicy::Thread { settling: true, hold_top: false, known: true, near: true, full: true };
+        assert!(settling.allows(&Message::ThreadScrolled { from_top: 1900.0, overflow: 2000.0 }));
+        let holding = GatePolicy::Thread { settling: false, hold_top: true, known: true, near: false, full: true };
+        assert!(holding.allows(&Message::ThreadScrolled { from_top: 1500.0, overflow: 5000.0 }));
+        let unknown = GatePolicy::Thread { settling: false, hold_top: false, known: false, near: false, full: true };
+        assert!(unknown.allows(&Message::ThreadScrolled { from_top: 1500.0, overflow: 5000.0 }));
+    }
+
+    #[test]
+    fn gated_scroll_sync_keeps_exact_old_message_anchor() {
+        let mut t = reading(rows(1..=4), 1000.0, 2000.0);
+        // Reports were dropped while the reader moved within the far zone;
+        // the meter still holds the true top edge (600) for the next arrival.
+        t.sync_viewport(600.0, 2000.0);
+        assert_eq!(t.gap(), 1400.0);
+        assert!(t.show_jump && !t.scroll.following);
+        let mut with_new = rows(1..=4);
+        with_new.push(row(5, "new"));
+        assert_eq!(t.absorb(with_new), ScrollEffect::HoldTop);
+        assert_eq!(t.scroll.hold_top, Some(600.0), "restores the real top edge, not a stale one");
+
+        // Near-bottom state also follows the exact latest coordinates.
+        t.sync_viewport(1920.0, 2000.0);
+        assert!(t.scroll.following && !t.show_jump);
+        let meter = ScrollMeter::default();
+        assert!(meter.latest().is_none());
+        meter.set(10.0, 20.0);
+        assert_eq!(meter.latest(), Some((10.0, 20.0)));
+        meter.reset();
+        assert!(meter.latest().is_none());
+    }
+
+    #[test]
+    fn gated_arrival_uses_latest_meter_coordinates_for_anchoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("dak.db")).unwrap();
+        let chat = "1@s.whatsapp.net".to_owned();
+        let messages = |range: std::ops::RangeInclusive<i64>| -> Vec<crate::protocol::Message> {
+            range.map(|n| crate::protocol::Message {
+                id: format!("m{n}"), chat: chat.clone(), sender: None, sender_name: None, from_me: false, ts: n, kind: "text".into(), text: format!("t{n}"), status: 3, quote: None, media: None,
+            }).collect()
+        };
+        store.apply(1, &crate::protocol::Event::Messages { messages: messages(1..=4), origin: crate::protocol::Origin::History }, 0).unwrap();
+        let (commands, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(store, commands);
+        let _ = app.update(Message::Open(chat.clone()));
+        // First report is the stale-position correction, then settle far from bottom.
+        let _ = app.update(Message::ThreadScrolled { from_top: 500.0, overflow: 2000.0 });
+        let _ = app.update(Message::ThreadScrolled { from_top: 1900.0, overflow: 2000.0 });
+        let _ = app.update(Message::ThreadScrolled { from_top: 500.0, overflow: 2000.0 });
+        assert!(app.thread.as_ref().unwrap().show_jump && !app.thread.as_ref().unwrap().scroll.following);
+        assert_eq!(app.thread.as_ref().unwrap().scroll.from_top, 500.0);
+
+        // Scroll reports from a reading position now move 200 px down within
+        // the same far zone; the gate would drop them, but the meter has them.
+        app.thread_scroll.set(700.0, 2000.0);
+        app.store.apply(2, &crate::protocol::Event::Messages { messages: messages(5..=5), origin: crate::protocol::Origin::Live }, 0).unwrap();
+        let _ = app.update(Message::Engine(Update::Changed { chats: false, in_chats: vec![chat], merged: vec![] }));
+        let t = app.thread.as_ref().unwrap();
+        assert_eq!(t.messages.len(), 5);
+        assert_eq!(t.scroll.hold_top, Some(700.0), "anchors at the true top edge, not the stale 500");
+        assert!(t.show_jump && !t.scroll.following);
+    }
+
+    #[test]
+    fn chat_menu_uses_live_scroll_offset_when_reports_are_gated() {
+        let (dir, store) = avatar_store(20);
+        let _ = dir;
+        let (commands, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(store, commands);
+        assert_eq!(app.list_y, 0.0);
+        // The renderer reported row 1, but the app-level report was gated.
+        app.list_y_live.store((ROW + 20.0).to_bits(), Ordering::Relaxed);
+        let _ = app.update(Message::ChatMenu(3));
+        let expected = (view::LIST_TOP + 3.0 * ROW - (ROW + 20.0) + ROW * 0.6).min(app.size.1 - 200.0).max(0.0);
+        match app.menu {
+            Some(Menu::Chat { y, .. }) => assert!((y - expected).abs() < 0.01, "{y} vs {expected}"),
+            ref other => panic!("unexpected menu {other:?}"),
+        }
+    }
+
+    #[test]
+    fn avatar_decode_makes_a_square_circular_thumbnail_with_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.png");
+        // 80x40 synthetic image: blue left tenth, orange elsewhere. The centre
+        // square crop drops the blue strip entirely.
+        let mut source = ::image::RgbaImage::from_pixel(80, 40, ::image::Rgba([200, 100, 50, 255]));
+        for y in 0..40 {
+            for x in 0..10 {
+                source.put_pixel(x, y, ::image::Rgba([0, 0, 255, 255]));
+            }
+        }
+        ::image::DynamicImage::ImageRgba8(source).save(&path).unwrap();
+        let handle = decode_avatar(&path).expect("synthetic png decodes");
+        let image::Handle::Rgba { width, height, pixels, .. } = handle else { panic!("expected RGBA handle") };
+        assert_eq!((width, height), (AVATAR_PX, AVATAR_PX));
+        assert_eq!(pixels.len(), (AVATAR_PX * AVATAR_PX * 4) as usize);
+        let pixel = |x: u32, y: u32| {
+            let at = ((y * AVATAR_PX + x) * 4) as usize;
+            [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+        };
+        assert_eq!(pixel(0, 0)[3], 0, "corner clipped");
+        assert_eq!(pixel(AVATAR_PX - 1, AVATAR_PX - 1)[3], 0);
+        assert_eq!(pixel(AVATAR_PX / 2, AVATAR_PX / 2), [200, 100, 50, 255]);
+        let edge = pixel(0, AVATAR_PX / 2)[3];
+        assert!(edge > 0 && edge < 255, "soft circular edge, got {edge}");
+        assert!(decode_avatar(&dir.path().join("missing.png")).is_none());
+        let junk = dir.path().join("junk.png");
+        std::fs::write(&junk, b"not an image").unwrap();
+        assert!(decode_avatar(&junk).is_none());
+    }
+}

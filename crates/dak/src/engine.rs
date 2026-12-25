@@ -20,8 +20,13 @@ pub enum Command {
     Retry { chat: String, id: String },
     Read { chat: String },
     React { chat: String, id: String, emoji: String },
+    Forward { chat: String, id: String, to: String },
+    Star { chat: String, id: String, starred: bool },
+    Pin { chat: String, id: String, pinned: bool },
+    Remove { chat: String, id: String, everyone: bool },
     Typing { chat: String, active: bool },
     Download { chat: String, id: String },
+    ProfilePhoto { chat: String },
     Flag { chat: String, flag: Flag },
     Pair { phone: String },
     Connect,
@@ -38,6 +43,12 @@ pub enum Update {
     Typing { chat: String, active: bool },
     PairCode(Result<String, String>),
     DownloadFailed { id: String },
+    /// The bridge answered a profile photo lookup. `path` is `None` when the
+    /// chat has no photo; the interface remembers that so it is not asked again.
+    ProfilePhoto { chat: String, path: Option<String> },
+    /// A lookup could not be answered (offline, bridge restart, timeout). Unlike
+    /// `ProfilePhoto { path: None }` this is retryable once the bridge is back.
+    ProfilePhotoFailed { chat: String },
     Problem(String),
     Versions { baileys: String },
     Wiped,
@@ -78,6 +89,7 @@ enum Asked {
     Send { chat: String, id: String },
     Read { chat: String, ids: Vec<String> },
     Download { chat: String, id: String },
+    Photo { chat: String },
     Action(&'static str),
     Quiet,
 }
@@ -119,6 +131,28 @@ fn message_id() -> String {
 /// Problems that pass on their own once the connection is back.
 fn temporary(e: &str) -> bool {
     ["offline", "Connection", "Timed Out", "timed out"].iter().any(|t| e.contains(t))
+}
+
+/// The bridge's `profilePhoto` result is `{ "path": string | null }`.
+fn photo_path(v: &Value) -> Option<String> {
+    let path = v.get("path")?.as_str()?.trim();
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+/// Moves in-flight photo lookups across a chat alias and keeps one per chat.
+fn retarget_photo_asks(asked: &mut HashMap<u64, (Asked, Instant)>, merged: &[(String, String)]) {
+    for (from, to) in merged {
+        for (question, _) in asked.values_mut() {
+            if let Asked::Photo { chat } = question && chat == from {
+                *chat = to.clone();
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    asked.retain(|_, (question, _)| match question {
+        Asked::Photo { chat } => seen.insert(chat.clone()),
+        _ => true,
+    });
 }
 
 /// Blocks until `Shutdown`, or until the interface is gone.
@@ -225,10 +259,12 @@ impl Engine {
                 self.backoff = self.config.first_backoff;
             }
         }
+        // Put the interface offline first so a failed photo lookup cannot
+        // immediately start a replacement request while the bridge is down.
+        self.set_link(Link::Offline, None);
         for (_, (asked, _)) in std::mem::take(&mut self.asked) {
             self.failed(asked, "offline");
         }
-        self.set_link(Link::Offline, None);
         self.again();
     }
 
@@ -284,9 +320,20 @@ impl Engine {
                 let applied = self.store.apply(seq, &event, now());
                 if let Some(changes) = self.stored(applied) {
                     self.ask("ack", json!({ "seq": seq }), Asked::Quiet, self.config.patience * 4);
+                    // A merge renames a chat while photo lookups may be in
+                    // flight: retarget them and publish the alias before any
+                    // later answer can arrive under the new id.
+                    let merged = !changes.merged.is_empty();
+                    if merged {
+                        self.retarget_photos(&changes.merged);
+                    }
                     self.changes.absorb(changes);
-                    // Gather a burst into one redraw.
-                    self.flush_at.get_or_insert(Instant::now() + Duration::from_millis(40));
+                    if merged {
+                        self.flush();
+                    } else {
+                        // Gather a burst into one redraw.
+                        self.flush_at.get_or_insert(Instant::now() + Duration::from_millis(40));
+                    }
                 }
             }
             Ok(Line::Event { seq: None, event }) => self.live(event),
@@ -302,8 +349,17 @@ impl Engine {
                     if let Some(n) = u.name {
                         let _ = self.store.set_meta("me_name", &n);
                     }
+                    if let Some(n) = u.username {
+                        let _ = self.store.set_meta("me_username", &n);
+                    }
+                    // Our own chat's title depends on these.
+                    self.changes.chats = true;
+                    self.flush_at.get_or_insert(Instant::now());
                 }
                 if state == Link::Unlinked {
+                    // Answers still owed to the old session must not arrive
+                    // after the account's avatars have been cleared.
+                    self.cancel_photos();
                     self.changes = Changes::default();
                     let wiped = self.store.wipe();
                     self.stored(wiped);
@@ -360,6 +416,7 @@ impl Engine {
                 }
             }
             Asked::Pair => self.tell(Update::PairCode(Ok(v["code"].as_str().unwrap_or_default().to_owned()))),
+            Asked::Photo { chat } => self.tell(Update::ProfilePhoto { chat, path: photo_path(&v) }),
             Asked::Ping | Asked::Action(_) | Asked::Quiet => {}
         }
     }
@@ -380,6 +437,7 @@ impl Engine {
                 self.reading.remove(&chat);
             }
             Asked::Download { id, .. } => self.tell(Update::DownloadFailed { id }),
+            Asked::Photo { chat } => self.tell(Update::ProfilePhotoFailed { chat }),
             Asked::Pair => self.tell(Update::PairCode(Err(e.to_owned()))),
             Asked::Action(what) => self.tell(Update::Problem(format!("Could not {what}. {}", if temporary(e) { "Check your connection and try again." } else { e }))),
             Asked::Hello if !temporary(e) => self.tell(Update::Problem(format!("The app and its connection service do not match: {e}. Reinstall Dak."))),
@@ -470,6 +528,10 @@ impl Engine {
             Command::React { chat, id, emoji } => {
                 self.ask("react", json!({ "chat": chat, "id": id, "emoji": emoji }), Asked::Action("add the reaction"), minute);
             }
+            Command::Forward { chat, id, to } => self.ask("forward", json!({ "chat": chat, "id": id, "to": to }), Asked::Action("forward the message"), minute),
+            Command::Star { chat, id, starred } => self.ask("star", json!({ "chat": chat, "id": id, "starred": starred }), Asked::Action("change the star"), minute),
+            Command::Pin { chat, id, pinned } => self.ask("pin", json!({ "chat": chat, "id": id, "pinned": pinned }), Asked::Action("change the pin"), minute),
+            Command::Remove { chat, id, everyone } => self.ask("remove", json!({ "chat": chat, "id": id, "everyone": everyone }), Asked::Action("delete the message"), minute),
             Command::Typing { chat, active } => {
                 if self.link == Link::Open {
                     self.ask("typing", json!({ "chat": chat, "active": active }), Asked::Quiet, minute);
@@ -478,6 +540,16 @@ impl Engine {
             Command::Download { chat, id } => {
                 let dir = self.config.data.join("media");
                 self.ask("download", json!({ "chat": chat, "id": id, "dir": dir }), Asked::Download { chat, id }, Duration::from_secs(900));
+            }
+            Command::ProfilePhoto { chat } => {
+                if self.link != Link::Open {
+                    self.tell(Update::ProfilePhotoFailed { chat });
+                    return;
+                }
+                if self.asked.values().any(|(asked, _)| matches!(asked, Asked::Photo { chat: c } if c == &chat)) {
+                    return;
+                }
+                self.ask("profilePhoto", json!({ "chat": chat }), Asked::Photo { chat }, Duration::from_secs(60));
             }
             Command::Flag { chat, flag } => {
                 if self.link != Link::Open {
@@ -503,10 +575,55 @@ impl Engine {
         }
     }
 
+    fn cancel_photos(&mut self) {
+        // The interface clears its own state on Wiped; dropping the questions
+        // here makes sure late answers for the old account are ignored.
+        self.asked.retain(|_, (asked, _)| !matches!(asked, Asked::Photo { .. }));
+    }
+
+    fn retarget_photos(&mut self, merged: &[(String, String)]) {
+        retarget_photo_asks(&mut self.asked, merged);
+    }
+
     fn queue(&mut self, w: Waiting, kind: &str) {
         let queued = self.store.queue(&w, kind, now());
         self.stored(queued);
         self.touch(&w.chat);
         self.pump();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_photo_results_accept_a_path_or_no_photo() {
+        assert_eq!(photo_path(&json!({ "path": "C:/data/profile/a.jpg" })).as_deref(), Some("C:/data/profile/a.jpg"));
+        assert_eq!(photo_path(&json!({ "path": "  /tmp/a.png  " })).as_deref(), Some("/tmp/a.png"));
+        assert_eq!(photo_path(&json!({ "path": null })), None);
+        assert_eq!(photo_path(&json!({ "path": "   " })), None);
+        assert_eq!(photo_path(&json!({})), None);
+        assert_eq!(photo_path(&Value::Null), None);
+    }
+
+    fn photo_ask(chat: &str) -> (Asked, Instant) {
+        (Asked::Photo { chat: chat.into() }, Instant::now() + Duration::from_secs(30))
+    }
+
+    #[test]
+    fn aliases_retarget_in_flight_photo_lookups_without_duplicates() {
+        let mut asked = HashMap::new();
+        asked.insert(1, photo_ask("9@lid"));
+        asked.insert(2, photo_ask("10@s.whatsapp.net"));
+        asked.insert(3, (Asked::Ping, Instant::now()));
+        retarget_photo_asks(&mut asked, &[("9@lid".into(), "10@s.whatsapp.net".into())]);
+        let photos: Vec<String> = asked.values().filter_map(|(a, _)| match a {
+            Asked::Photo { chat } => Some(chat.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(photos, ["10@s.whatsapp.net"], "one canonical lookup, unrelated asks untouched");
+        assert_eq!(asked.len(), 2);
+        assert!(asked.values().any(|(a, _)| matches!(a, Asked::Ping)));
     }
 }

@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 description = "A small, fast desktop client for WhatsApp"
 
+[features]
+preview = []
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "svg", "advanced", "advanced-shaping", "crisp", "linux-theme-detection", "x11", "wayland"] }
@@ -24,4 +27,7 @@ windows-registry = "0.6"
 winresource = "0.1"
 
 [dev-dependencies]
+iced_runtime = "0.14"
+iced_tiny_skia = { version = "0.14", default-features = false, features = ["image","svg"] }
+tiny-skia = "0.11"
 tempfile = "3"

@@ -57,10 +57,12 @@ export type DurableEvent =
   | { event: 'delete'; chat: string; id: string }
   | { event: 'reaction'; chat: string; id: string; sender: string; emoji: string }
   | { event: 'chatGone'; chat: string }
+  /** Absent means unchanged. `gone` removes the message from this account only. */
+  | { event: 'mark'; chat: string; id: string; starred?: boolean; pinned?: boolean; gone?: boolean }
   | { event: 'merge'; from: string; to: string };
 
 export type LiveEvent =
-  | { event: 'connection'; state: ConnectionState; qr?: string; user?: { id: string; name?: string }; detail?: string }
+  | { event: 'connection'; state: ConnectionState; qr?: string; user?: { id: string; name?: string; username?: string }; detail?: string }
   | { event: 'history'; progress: number }
   | { event: 'typing'; chat: string; active: boolean };
 
@@ -81,9 +83,16 @@ export interface Methods {
   send: { params: { chat: string; id: string; text: string; quote?: string; at?: number }; result: { ts: number } };
   sendFile: { params: { chat: string; id: string; path: string; caption?: string }; result: { ts: number } };
   react: { params: { chat: string; id: string; emoji: string }; result: null };
+  forward: { params: { chat: string; id: string; to: string }; result: null };
+  star: { params: { chat: string; id: string; starred: boolean }; result: null };
+  /** Pins last 30 days, WhatsApp's longest choice. */
+  pin: { params: { chat: string; id: string; pinned: boolean }; result: null };
+  /** `everyone` takes the message back; otherwise it is only removed from this account. */
+  remove: { params: { chat: string; id: string; everyone: boolean }; result: null };
   read: { params: { chat: string; ids: string[] }; result: null };
   typing: { params: { chat: string; active: boolean }; result: null };
   download: { params: { chat: string; id: string; dir: string }; result: { path: string } };
+  profilePhoto: { params: { chat: string }; result: { path: string | null } };
   modify: { params: { chat: string; pinned?: boolean; archived?: boolean; mutedUntil?: number }; result: null };
   logout: { params: Record<string, never>; result: null };
   shutdown: { params: Record<string, never>; result: null };

@@ -17,7 +17,7 @@ CREATE TABLE messages (
   n INTEGER PRIMARY KEY, chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT, from_me INTEGER NOT NULL, ts INTEGER NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL, status INTEGER NOT NULL, quote_id TEXT, quote_sender TEXT, quote_text TEXT,
   mime TEXT, file_name TEXT, size INTEGER, width INTEGER, height INTEGER, seconds INTEGER,
-  path TEXT, edited INTEGER NOT NULL DEFAULT 0, UNIQUE (chat, id)
+  path TEXT, edited INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, UNIQUE (chat, id)
 );
 CREATE INDEX messages_time ON messages (chat, ts, n);
 CREATE INDEX messages_waiting ON messages (status) WHERE status = 1;
@@ -78,6 +78,8 @@ pub struct MessageRow {
     pub seconds: Option<i64>,
     pub path: Option<String>,
     pub edited: bool,
+    pub starred: bool,
+    pub pinned: bool,
     pub reactions: String,
 }
 
@@ -128,7 +130,42 @@ pub fn number(id: &str) -> String {
     }
 }
 
-const NAME: &str = "coalesce(k.name, c.name, k.notify)";
+/// A non-blank name, without surrounding whitespace.
+fn named(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A person's name in messages and previews: "You", the saved name, a business
+/// name, then the name they chose themselves, marked "~" as WhatsApp does.
+/// Groups never resolve to a personal name.
+fn person(id: &str, contact: Option<&str>, chat: Option<&str>, notify: Option<&str>, me: Option<&str>) -> String {
+    if me.is_some_and(|me| me == id) {
+        return "You".into();
+    }
+    if id.is_empty() || id.ends_with("@g.us") {
+        return if id.is_empty() { String::new() } else { number(id) };
+    }
+    named(contact).or(named(chat)).map(str::to_owned).or_else(|| named(notify).map(|n| format!("~{n}"))).unwrap_or_else(|| number(id))
+}
+
+/// Nobody else reads our own chat, so what was sent there is read.
+fn seen(own: bool, status: u8) -> u8 {
+    if own && status >= 2 { 4 } else { status }
+}
+
+/// Chat-list title. Groups are titled only by their subject, never by a
+/// member's name or by our own name. A person who is not saved is titled by
+/// number; the name they chose themselves stands in only when it is hidden.
+fn title(id: &str, contact: Option<&str>, chat: Option<&str>, notify: Option<&str>, me: Option<&str>, handle: Option<&str>) -> String {
+    if id.ends_with("@g.us") {
+        return named(chat).map(str::to_owned).unwrap_or_else(|| number(id));
+    }
+    if me.is_some_and(|me| me == id) {
+        return format!("{} (You)", named(handle).map_or_else(|| number(id), |h| format!("@{h}")));
+    }
+    let known = named(contact).or(named(chat)).map(str::to_owned);
+    known.or_else(|| if id.ends_with("@s.whatsapp.net") { None } else { named(notify).map(|n| format!("~{n}")) }).unwrap_or_else(|| number(id))
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -139,7 +176,18 @@ impl Store {
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
-            tx.execute_batch("PRAGMA user_version = 1")?;
+            tx.execute_batch("PRAGMA user_version = 2")?;
+        }
+        if version == 1 {
+            // Also drops masked numbers (+91∙∙∙∙∙∙∙∙18) that were saved as names;
+            // the bridge then fetches the real names again.
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+                 UPDATE contacts SET name = NULL WHERE name LIKE '%∙∙∙%';
+                 UPDATE contacts SET notify = NULL WHERE notify LIKE '%∙∙∙%';
+                 PRAGMA user_version = 2;",
+            )?;
         }
         tx.commit()?;
         Ok(store)
@@ -177,29 +225,49 @@ impl Store {
     }
 
     pub fn chats(&self, now: i64) -> Result<Vec<ChatRow>> {
-        let mut q = self.db.prepare_cached(&format!(
-            "SELECT c.id, {NAME}, c.ts, c.unread, c.pinned, c.muted_until > ?1, c.archived, c.draft,
-                    m.from_me, m.kind, substr(m.text, 1, 160), m.status, coalesce(s.name, s.notify), m.sender
+        // One query for the whole list: names and the latest sender are joined,
+        // never looked up per chat.
+        let mut q = self.db.prepare_cached(
+            "SELECT c.id, k.name, c.name, k.notify, c.ts, c.unread, c.pinned, c.muted_until > ?1, c.archived, c.draft,
+                    m.from_me, m.kind, substr(m.text, 1, 160), m.status,
+                    s.name, s.notify, m.sender, (SELECT value FROM meta WHERE key = 'me'), sc.name, (SELECT value FROM meta WHERE key = 'me_username')
              FROM chats c LEFT JOIN contacts k ON k.id = c.id
              LEFT JOIN messages m ON m.n = (SELECT n FROM messages WHERE chat = c.id ORDER BY ts DESC, n DESC LIMIT 1)
              LEFT JOIN contacts s ON s.id = m.sender
+             LEFT JOIN chats sc ON sc.id = m.sender
              WHERE c.ts > 0 OR m.n IS NOT NULL OR c.pinned
-             ORDER BY c.pinned DESC, max(c.ts, coalesce(m.ts, 0)) DESC, c.id"
-        ))?;
+             ORDER BY c.pinned DESC, max(c.ts, coalesce(m.ts, 0)) DESC, c.id",
+        )?;
         q.query_map([now], |r| {
             let id: String = r.get(0)?;
             let group = id.ends_with("@g.us");
-            let last = match r.get::<_, Option<bool>>(8)? {
-                Some(from_me) => Some(Last {
-                    from_me,
-                    kind: r.get(9)?,
-                    text: r.get(10)?,
-                    status: r.get(11)?,
-                    sender: if group && !from_me { r.get::<_, Option<String>>(12)?.or(r.get::<_, Option<String>>(13)?.map(|s| number(&s))) } else { None },
-                }),
+            let contact: Option<String> = r.get(1)?;
+            let chat: Option<String> = r.get(2)?;
+            let notify: Option<String> = r.get(3)?;
+            let me: Option<String> = r.get(17)?;
+            let handle: Option<String> = r.get(19)?;
+            let own = me.as_deref() == Some(id.as_str());
+            let name = title(&id, contact.as_deref(), chat.as_deref(), notify.as_deref(), me.as_deref(), handle.as_deref());
+            let last = match r.get::<_, Option<bool>>(10)? {
+                Some(from_me) => {
+                    let sender = if group && !from_me {
+                        match r.get::<_, Option<String>>(16)? {
+                            Some(sender) if Some(sender.as_str()) != me.as_deref() && !sender.ends_with("@g.us") => {
+                                let saved: Option<String> = r.get(14)?;
+                                let pushed: Option<String> = r.get(15)?;
+                                let available: Option<String> = r.get(18)?;
+                                Some(person(&sender, saved.as_deref(), available.as_deref(), pushed.as_deref(), me.as_deref()))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Some(Last { from_me, kind: r.get(11)?, text: r.get(12)?, status: seen(own, r.get(13)?), sender })
+                }
                 None => None,
             };
-            Ok(ChatRow { name: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| number(&id)), id, ts: r.get(2)?, unread: r.get(3)?, pinned: r.get(4)?, muted: r.get(5)?, archived: r.get(6)?, draft: r.get(7)?, last })
+            Ok(ChatRow { id, name, ts: r.get(4)?, unread: r.get(5)?, pinned: r.get(6)?, muted: r.get(7)?, archived: r.get(8)?, draft: r.get(9)?, last })
         })?
         .collect()
     }
@@ -207,24 +275,46 @@ impl Store {
     /// The newest `limit` messages, oldest first.
     pub fn messages(&self, chat: &str, limit: usize) -> Result<Vec<MessageRow>> {
         let mut q = self.db.prepare_cached(
-            "SELECT m.n, m.id, m.sender, coalesce(k.name, k.notify), m.from_me, m.ts, m.kind, m.text, m.status,
-                    m.quote_id, m.quote_sender, coalesce(q.name, q.notify), m.quote_text,
+            "SELECT m.n, m.id, m.sender, k.name, k.notify, sc.name, m.from_me, m.ts, m.kind, m.text, m.status,
+                    m.quote_id, m.quote_sender, q.name, q.notify, qc.name, m.quote_text,
                     m.mime, m.file_name, m.size, m.width, m.height, m.seconds, m.path, m.edited,
-                    (SELECT group_concat(emoji, '') FROM (SELECT DISTINCT emoji FROM reactions r WHERE r.chat = m.chat AND r.id = m.id LIMIT 4))
-             FROM messages m LEFT JOIN contacts k ON k.id = m.sender LEFT JOIN contacts q ON q.id = m.quote_sender
+                    (SELECT group_concat(emoji || CASE WHEN n > 1 THEN ' ' || n ELSE '' END, ' ' ORDER BY n DESC, emoji)
+                     FROM (SELECT emoji, count(*) AS n FROM reactions r WHERE r.chat = m.chat AND r.id = m.id GROUP BY emoji ORDER BY n DESC, emoji LIMIT 4)),
+                    (SELECT value FROM meta WHERE key = 'me'), m.starred, m.pinned
+             FROM messages m
+             LEFT JOIN contacts k ON k.id = m.sender
+             LEFT JOIN chats sc ON sc.id = m.sender
+             LEFT JOIN contacts q ON q.id = m.quote_sender
+             LEFT JOIN chats qc ON qc.id = m.quote_sender
              WHERE m.chat = ? ORDER BY m.ts DESC, m.n DESC LIMIT ?",
         )?;
         let mut rows: Vec<MessageRow> = q.query_map(params![chat, limit as i64], message_row)?.collect::<Result<_>>()?;
         rows.reverse();
+        if self.meta("me")?.as_deref() == Some(chat) {
+            rows.iter_mut().filter(|m| m.from_me).for_each(|m| m.status = seen(true, m.status));
+        }
         Ok(rows)
     }
 
     pub fn message_text(&self, chat: &str, id: &str) -> Result<Option<(String, String, String)>> {
         self.db
             .query_row(
-                &format!("SELECT m.kind, m.text, coalesce({NAME}, '') FROM messages m JOIN chats c ON c.id = m.chat LEFT JOIN contacts k ON k.id = c.id WHERE m.chat = ? AND m.id = ?"),
+                "SELECT m.kind, m.text, c.id, k.name, c.name, k.notify, (SELECT value FROM meta WHERE key = 'me'), (SELECT value FROM meta WHERE key = 'me_username')
+                 FROM messages m JOIN chats c ON c.id = m.chat LEFT JOIN contacts k ON k.id = c.id
+                 WHERE m.chat = ? AND m.id = ?",
                 [chat, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    let kind: String = r.get(0)?;
+                    let text: String = r.get(1)?;
+                    let id: String = r.get(2)?;
+                    let contact: Option<String> = r.get(3)?;
+                    let chat: Option<String> = r.get(4)?;
+                    let notify: Option<String> = r.get(5)?;
+                    let me: Option<String> = r.get(6)?;
+                    let handle: Option<String> = r.get(7)?;
+                    let name = title(&id, contact.as_deref(), chat.as_deref(), notify.as_deref(), me.as_deref(), handle.as_deref());
+                    Ok((kind, text, name))
+                },
             )
             .optional()
     }
@@ -314,7 +404,7 @@ impl Store {
 
     /// After unlinking: the account's data goes, preferences stay.
     pub fn wipe(&self) -> Result<()> {
-        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM meta WHERE key IN ('me', 'me_name'); COMMIT; VACUUM;")
+        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM meta WHERE key IN ('me', 'me_name', 'me_username'); COMMIT; VACUUM;")
     }
 }
 
@@ -327,34 +417,56 @@ pub enum Flag {
 
 fn message_row(r: &Row) -> Result<MessageRow> {
     let sender: Option<String> = r.get(2)?;
-    let quote_sender: Option<String> = r.get(10)?;
-    let quote = match r.get::<_, Option<String>>(9)? {
+    let contact: Option<String> = r.get(3)?;
+    let notify: Option<String> = r.get(4)?;
+    let sender_chat: Option<String> = r.get(5)?;
+    let me: Option<String> = r.get(26)?;
+    let quote_sender: Option<String> = r.get(12)?;
+    let quote_contact: Option<String> = r.get(13)?;
+    let quote_notify: Option<String> = r.get(14)?;
+    let quote_chat: Option<String> = r.get(15)?;
+    let quote = match r.get::<_, Option<String>>(11)? {
         Some(id) => {
-            let name = r.get::<_, Option<String>>(11)?.or(quote_sender.as_deref().map(number)).unwrap_or_default();
-            Some((id, quote_sender, name, r.get::<_, Option<String>>(12)?.unwrap_or_default()))
+            let name = person(
+                quote_sender.as_deref().unwrap_or(""),
+                quote_contact.as_deref(),
+                quote_chat.as_deref(),
+                quote_notify.as_deref(),
+                me.as_deref(),
+            );
+            Some((id, quote_sender, name, r.get::<_, Option<String>>(16)?.unwrap_or_default()))
         }
         None => None,
     };
+    let sender_name = person(
+        sender.as_deref().unwrap_or(""),
+        contact.as_deref(),
+        sender_chat.as_deref(),
+        notify.as_deref(),
+        me.as_deref(),
+    );
     Ok(MessageRow {
         n: r.get(0)?,
         id: r.get(1)?,
-        sender_name: r.get::<_, Option<String>>(3)?.or(sender.as_deref().map(number)).unwrap_or_default(),
+        sender_name,
         sender,
-        from_me: r.get(4)?,
-        ts: r.get(5)?,
-        kind: r.get(6)?,
-        text: r.get(7)?,
-        status: r.get(8)?,
+        from_me: r.get(6)?,
+        ts: r.get(7)?,
+        kind: r.get(8)?,
+        text: r.get(9)?,
+        status: r.get(10)?,
         quote,
-        mime: r.get(13)?,
-        file_name: r.get(14)?,
-        size: r.get(15)?,
-        width: r.get(16)?,
-        height: r.get(17)?,
-        seconds: r.get(18)?,
-        path: r.get(19)?,
-        edited: r.get(20)?,
-        reactions: r.get::<_, Option<String>>(21)?.unwrap_or_default(),
+        mime: r.get(17)?,
+        file_name: r.get(18)?,
+        size: r.get(19)?,
+        width: r.get(20)?,
+        height: r.get(21)?,
+        seconds: r.get(22)?,
+        path: r.get(23)?,
+        edited: r.get(24)?,
+        starred: r.get(27)?,
+        pinned: r.get(28)?,
+        reactions: r.get::<_, Option<String>>(25)?.unwrap_or_default(),
     })
 }
 
@@ -378,8 +490,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
     match event {
         Event::Chats { chats } => {
             let mut q = tx.prepare_cached(
-                "INSERT INTO chats (id, name, ts, unread, pinned, muted_until, archived) VALUES (?1, ?2, coalesce(?3, 0), coalesce(?4, 0), coalesce(?5, 0), coalesce(?6, 0), coalesce(?7, 0))
-                 ON CONFLICT DO UPDATE SET name = coalesce(?2, name), ts = max(ts, coalesce(?3, 0)), unread = coalesce(?4, unread),
+                "INSERT INTO chats (id, name, ts, unread, pinned, muted_until, archived) VALUES (?1, nullif(trim(?2), ''), coalesce(?3, 0), coalesce(?4, 0), coalesce(?5, 0), coalesce(?6, 0), coalesce(?7, 0))
+                 ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(?2), ''), name), ts = max(ts, coalesce(?3, 0)), unread = coalesce(?4, unread),
                    pinned = coalesce(?5, pinned), muted_until = coalesce(?6, muted_until), archived = coalesce(?7, archived)",
             )?;
             for c in chats {
@@ -388,8 +500,15 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             out.chats = true;
         }
         Event::Contacts { contacts } => {
-            let mut q = tx.prepare_cached("INSERT INTO contacts VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET name = coalesce(?2, name), notify = coalesce(?3, notify)")?;
+            let mut q = tx.prepare_cached(
+                "INSERT INTO contacts (id, name, notify) VALUES (?1, nullif(trim(?2), ''), nullif(trim(?3), ''))
+                 ON CONFLICT(id) DO UPDATE SET name = coalesce(excluded.name, name), notify = coalesce(excluded.notify, notify)",
+            )?;
             for c in contacts {
+                // Groups are titled by their subject in `chats`, never by a contact row.
+                if c.id.ends_with("@g.us") {
+                    continue;
+                }
                 q.execute([Some(&c.id), c.name.as_ref(), c.notify.as_ref()])?;
             }
             out.chats = true;
@@ -403,8 +522,21 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                 "UPDATE messages SET status = max(status, ?3), mime = coalesce(mime, ?4), width = coalesce(width, ?5), height = coalesce(height, ?6), size = coalesce(size, ?7),
                    kind = iif(kind = 'unsupported', ?8, kind), text = iif(kind = 'unsupported', ?9, text) WHERE chat = ?1 AND id = ?2 AND kind <> 'deleted'",
             )?;
-            let mut chat = tx.prepare_cached("INSERT INTO chats (id, ts, unread) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET ts = max(ts, ?2), unread = unread + ?3")?;
-            let mut notify = tx.prepare_cached("INSERT INTO contacts (id, notify) VALUES (?, ?) ON CONFLICT DO UPDATE SET notify = excluded.notify")?;
+            let mut chat = tx.prepare_cached(
+                "INSERT INTO chats (id, ts, unread) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO UPDATE SET ts = max(ts, ?2), unread = unread + ?3
+                 RETURNING (muted_until > ?4 OR archived) != 0",
+            )?;
+            let mut notify = tx.prepare_cached(
+                "INSERT INTO contacts (id, notify) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET notify = excluded.notify",
+            )?;
+            // Older history messages arrive in reverse chronological chunks, so
+            // they may only fill a missing push name, never replace a fresher one.
+            let mut fill_notify = tx.prepare_cached(
+                "INSERT INTO contacts (id, notify) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET notify = excluded.notify
+                 WHERE contacts.notify IS NULL OR trim(contacts.notify) = ''",
+            )?;
+            let me: Option<String> = tx.query_row("SELECT value FROM meta WHERE key = 'me'", [], |r| r.get(0)).optional()?;
             for m in messages {
                 let q = m.quote.as_ref();
                 let f = m.media.clone().unwrap_or_default();
@@ -416,16 +548,24 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                     refresh.execute(params![m.chat, m.id, m.status, f.mime, f.width, f.height, f.size, m.kind, m.text])?;
                 }
                 let counts = new && !m.from_me && *origin != Origin::History && m.kind != "deleted";
-                chat.execute(params![m.chat, m.ts, counts as i64])?;
-                if let (Some(sender), Some(name)) = (&m.sender, &m.sender_name) {
-                    notify.execute([sender, name])?;
+                let muted: bool = chat.query_row(params![m.chat, m.ts, counts as i64, now], |r| r.get(0))?;
+                // Only a direct/group peer's incoming push name is learned. Our own
+                // name and group ids never become a title.
+                if !m.from_me
+                    && let (Some(sender), Some(name)) = (&m.sender, &m.sender_name)
+                {
+                    let name = name.trim();
+                    if !name.is_empty() && !sender.ends_with("@g.us") && me.as_deref() != Some(sender.as_str()) {
+                        if *origin == Origin::History {
+                            fill_notify.execute(params![sender, name])?;
+                        } else {
+                            notify.execute(params![sender, name])?;
+                        }
+                    }
                 }
                 out.touch(&m.chat);
-                if counts && *origin == Origin::Live {
-                    let muted: bool = tx.query_row("SELECT muted_until > ? OR archived FROM chats WHERE id = ?", params![now, m.chat], |r| r.get(0))?;
-                    if !muted {
-                        out.notify.push((m.chat.clone(), m.id.clone()));
-                    }
+                if counts && *origin == Origin::Live && !muted {
+                    out.notify.push((m.chat.clone(), m.id.clone()));
                 }
             }
         }
@@ -448,10 +588,27 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             out.touch(chat);
         }
         Event::Reaction { chat, id, sender, emoji } => {
+            let emoji = emoji.trim();
             if emoji.is_empty() {
                 tx.execute("DELETE FROM reactions WHERE chat = ? AND id = ? AND sender = ?", [chat, id, sender])?;
             } else {
-                tx.execute("INSERT INTO reactions VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET emoji = excluded.emoji", [chat, id, sender, emoji])?;
+                tx.execute(
+                    "INSERT INTO reactions (chat, id, sender, emoji)
+                     SELECT ?1, ?2, ?3, ?4
+                     WHERE NOT EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND kind = 'deleted')
+                     ON CONFLICT DO UPDATE SET emoji = excluded.emoji",
+                    params![chat, id, sender, emoji],
+                )?;
+            }
+            out.touch(chat);
+        }
+        Event::Mark { chat, id, starred, pinned, gone } => {
+            if *gone {
+                for table in ["messages", "reactions", "receipts"] {
+                    tx.execute(&format!("DELETE FROM {table} WHERE chat = ? AND id = ?"), [chat, id])?;
+                }
+            } else {
+                tx.execute("UPDATE messages SET starred = coalesce(?3, starred), pinned = coalesce(?4, pinned) WHERE chat = ?1 AND id = ?2", params![chat, id, starred, pinned])?;
             }
             out.touch(chat);
         }
@@ -464,14 +621,14 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
         }
         Event::Merge { from, to } => {
             tx.execute(
-                "INSERT INTO chats SELECT ?2, name, ts, unread, pinned, muted_until, archived, draft FROM chats WHERE id = ?1
-                 ON CONFLICT DO UPDATE SET name = coalesce(name, excluded.name), ts = max(ts, excluded.ts), unread = unread + excluded.unread,
+                "INSERT INTO chats SELECT ?2, nullif(trim(name), ''), ts, unread, pinned, muted_until, archived, draft FROM chats WHERE id = ?1
+                 ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(name), ''), excluded.name), ts = max(ts, excluded.ts), unread = unread + excluded.unread,
                    pinned = max(pinned, excluded.pinned), muted_until = max(muted_until, excluded.muted_until), draft = iif(draft = '', excluded.draft, draft)",
                 [from, to],
             )?;
             tx.execute("DELETE FROM chats WHERE id = ?", [from])?;
             tx.execute(
-                "INSERT INTO contacts SELECT ?2, name, notify FROM contacts WHERE id = ?1 ON CONFLICT DO UPDATE SET name = coalesce(name, excluded.name), notify = coalesce(notify, excluded.notify)",
+                "INSERT INTO contacts SELECT ?2, nullif(trim(name), ''), nullif(trim(notify), '') FROM contacts WHERE id = ?1 ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(name), ''), excluded.name), notify = coalesce(nullif(trim(notify), ''), excluded.notify)",
                 [from, to],
             )?;
             tx.execute("DELETE FROM contacts WHERE id = ?", [from])?;
@@ -515,6 +672,24 @@ mod tests {
         let mut c = s.chats(0).unwrap();
         assert_eq!(c.len(), 1, "{c:?}");
         c.remove(0)
+    }
+    fn chat(s: &Store, id: &str) -> ChatRow {
+        s.chats(0).unwrap().into_iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no chat {id}"))
+    }
+    fn message(id: &str, chat: &str, sender: &str, name: Option<&str>, from_me: bool, ts: i64) -> Event {
+        let name = name.map(|n| format!(r#","senderName":"{n}""#)).unwrap_or_default();
+        event(&format!(
+            r#"{{"event":"messages","origin":"live","messages":[{{"id":"{id}","chat":"{chat}","sender":"{sender}"{name},"fromMe":{from_me},"ts":{ts},"kind":"text","text":"hi","status":3}}]}}"#
+        ))
+    }
+    fn reaction(chat: &str, id: &str, sender: &str, emoji: &str) -> Event {
+        event(&format!(r#"{{"event":"reaction","chat":"{chat}","id":"{id}","sender":"{sender}","emoji":"{emoji}"}}"#))
+    }
+    fn reactions(s: &Store, chat: &str, id: &str) -> String {
+        s.messages(chat, 100).unwrap().into_iter().find(|m| m.id == id).unwrap_or_else(|| panic!("no message {id}")).reactions
+    }
+    fn reaction_rows(s: &Store) -> i64 {
+        s.db.query_row("SELECT count(*) FROM reactions", [], |r| r.get(0)).unwrap()
     }
 
     #[test]
@@ -597,7 +772,7 @@ mod tests {
         s.apply(2, &msg("2", 11, "live", ""), 0).unwrap();
         s.apply(3, &event(&format!(r#"{{"event":"merge","from":"9@lid","to":"{A}"}}"#)), 0).unwrap();
         let c = only(&s);
-        assert_eq!((c.id.as_str(), c.unread, c.name.as_str()), (A, 2, "Meera"));
+        assert_eq!((c.id.as_str(), c.unread, c.name.as_str()), (A, 2, "+91 98765 43210"));
         assert_eq!(s.messages(A, 9).unwrap().len(), 2);
     }
 
@@ -656,5 +831,304 @@ mod tests {
         s.wipe().unwrap();
         assert!(s.chats(0).unwrap().is_empty() && s.messages(A, 9).unwrap().is_empty());
         assert_eq!(s.meta("theme").unwrap().as_deref(), Some("dark"));
+    }
+
+    #[test]
+    fn names_are_safe_for_direct_chats_groups_and_ourselves() {
+        let (_d, mut s) = store();
+        let b = "919811111111@s.whatsapp.net";
+        let c = "919822222222@s.whatsapp.net";
+        let sender = "919833333333@s.whatsapp.net";
+        let me = "919800000000@s.whatsapp.net";
+        let g2 = "1204@g.us";
+        s.set_meta("me", me).unwrap();
+        s.apply(1, &event(&format!(
+            r#"{{"event":"chats","chats":[{{"id":"{A}","ts":10}},{{"id":"{b}","ts":11,"name":"Cafe Business"}},{{"id":"{c}","ts":12}},{{"id":"{G}","ts":13,"name":"Football"}},{{"id":"{g2}","ts":14}},{{"id":"{me}","ts":15,"name":"Myself"}}]}}"#
+        )), 0).unwrap();
+        assert_eq!(chat(&s, A).name, number(A));
+        assert_eq!(chat(&s, b).name, "Cafe Business");
+        assert_eq!(chat(&s, c).name, number(c));
+        assert_eq!(chat(&s, G).name, "Football");
+        assert_eq!(chat(&s, g2).name, "Group");
+        assert_eq!(chat(&s, me).name, format!("{} (You)", number(me)));
+
+        // Push names never title a chat whose number is known; group contact rows and our own name never title.
+        s.apply(2, &event(&format!(
+            r#"{{"event":"contacts","contacts":[{{"id":"{A}","notify":"Meera Push"}},{{"id":"{b}","notify":"Bea Push"}},{{"id":"{G}","name":"Leaked Sender","notify":"Leaked Push"}},{{"id":"{g2}","name":"Leaked Member"}},{{"id":"{me}","name":"My Own Name","notify":"Me Push"}}]}}"#
+        )), 0).unwrap();
+        assert_eq!(chat(&s, A).name, number(A));
+        assert_eq!(chat(&s, b).name, "Cafe Business");
+        assert_eq!(chat(&s, c).name, number(c));
+        assert_eq!(chat(&s, G).name, "Football");
+        assert_eq!(chat(&s, g2).name, "Group");
+        assert_eq!(chat(&s, me).name, format!("{} (You)", number(me)));
+
+        // A direct incoming message may supply a push name for that direct chat;
+        // a group sender's push name is shown as the preview sender, never as title.
+        s.apply(3, &message("c1", c, c, Some("Chai Push"), false, 16), 0).unwrap();
+        s.apply(4, &message("g1", G, sender, Some("Group Push"), false, 17), 0).unwrap();
+        s.apply(5, &message("g2", g2, sender, Some("Group Push"), false, 18), 0).unwrap();
+        assert_eq!(chat(&s, c).name, number(c));
+        assert_eq!(chat(&s, G).name, "Football");
+        assert_eq!(chat(&s, G).last.unwrap().sender.as_deref(), Some("~Group Push"));
+        assert_eq!(chat(&s, g2).name, "Group");
+        assert_eq!(chat(&s, g2).last.unwrap().sender.as_deref(), Some("~Group Push"));
+
+        // Saved names come first for previews too, and blank updates cannot erase them.
+        s.apply(6, &event(&format!(r#"{{"event":"contacts","contacts":[{{"id":"{sender}","name":"Saved Sender"}},{{"id":"{A}","name":"Meera Saved"}}]}}"#)), 0).unwrap();
+        assert_eq!(chat(&s, G).last.unwrap().sender.as_deref(), Some("Saved Sender"));
+        assert_eq!(chat(&s, g2).last.unwrap().sender.as_deref(), Some("Saved Sender"));
+        assert_eq!(chat(&s, A).name, "Meera Saved");
+        s.apply(7, &event(&format!(
+            r#"{{"event":"contacts","contacts":[{{"id":"{A}","name":"   ","notify":"Meera Push 2"}},{{"id":"{b}","name":"   "}}]}}"#
+        )), 0).unwrap();
+        assert_eq!(chat(&s, A).name, "Meera Saved");
+        assert_eq!(chat(&s, b).name, "Cafe Business");
+        s.apply(8, &event(&format!(r#"{{"event":"chats","chats":[{{"id":"{A}","name":"Chat Business"}},{{"id":"{b}","name":"   "}}]}}"#)), 0).unwrap();
+        assert_eq!(chat(&s, A).name, "Meera Saved");
+        assert_eq!(chat(&s, b).name, "Cafe Business");
+
+        // Our own outgoing messages never become a preview sender or title.
+        s.apply(9, &message("m1", me, me, Some("My Own Name"), true, 19), 0).unwrap();
+        s.apply(10, &message("m2", G, me, Some("My Own Name"), true, 20), 0).unwrap();
+        s.apply(11, &message("m3", c, me, Some("My Own Name"), true, 21), 0).unwrap();
+        assert_eq!(chat(&s, me).name, format!("{} (You)", number(me)));
+        assert_eq!(chat(&s, G).name, "Football");
+        assert!(chat(&s, G).last.unwrap().sender.is_none());
+        assert_eq!(chat(&s, c).name, number(c));
+
+        // Notifications use the same resolution as the chat list.
+        s.apply(12, &message("a1", A, A, Some("Meera Push 3"), false, 22), 0).unwrap();
+        assert_eq!(chat(&s, A).name, "Meera Saved");
+        assert_eq!(s.message_text(G, "g1").unwrap().unwrap().2, "Football");
+        assert_eq!(s.message_text(A, "a1").unwrap().unwrap().2, "Meera Saved");
+        assert_eq!(s.message_text(c, "c1").unwrap().unwrap().2, number(c));
+    }
+
+    #[test]
+    fn reactions_replace_and_remove_per_sender_with_counts() {
+        let (_d, mut s) = store();
+        s.apply(1, &msg("1", 10, "live", ""), 0).unwrap();
+        s.apply(2, &reaction(A, "1", "a", "👍"), 0).unwrap();
+        s.apply(3, &reaction(A, "1", "b", "👍"), 0).unwrap();
+        s.apply(4, &reaction(A, "1", "c", "❤️"), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "👍 2 ❤️");
+        // A new reaction from the same sender replaces their old one.
+        s.apply(5, &reaction(A, "1", "a", "❤️"), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "❤️ 2 👍");
+        // Removing one sender leaves the others untouched.
+        s.apply(6, &reaction(A, "1", "b", ""), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "❤️ 2");
+        s.apply(7, &reaction(A, "1", "a", ""), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "❤️");
+    }
+
+    #[test]
+    fn repeated_reactions_are_idempotent_and_deletes_clean_them_up() {
+        let (_d, mut s) = store();
+        s.apply(1, &msg("1", 10, "live", ""), 0).unwrap();
+        let thumbs = reaction(A, "1", "x", "👍");
+        s.apply(2, &thumbs, 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "👍");
+        assert_eq!(s.apply(2, &thumbs, 0).unwrap(), Changes::default());
+        // The same reaction delivered again in a new event is still one row.
+        s.apply(3, &reaction(A, "1", "x", "👍"), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "👍");
+        assert_eq!(reaction_rows(&s), 1);
+        s.apply(4, &reaction(A, "1", "y", "👍"), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "👍 2");
+
+        s.apply(5, &event(&format!(r#"{{"event":"delete","chat":"{A}","id":"1"}}"#)), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "");
+        assert_eq!(reaction_rows(&s), 0);
+        // A late reaction cannot bring reactions back on a deleted message.
+        s.apply(6, &reaction(A, "1", "z", "❤️"), 0).unwrap();
+        assert_eq!(reactions(&s, A, "1"), "");
+        assert_eq!(reaction_rows(&s), 0);
+
+        // Leaving a chat removes its reactions as well.
+        s.apply(7, &msg("2", 11, "live", ""), 0).unwrap();
+        s.apply(8, &reaction(A, "2", "x", "👍"), 0).unwrap();
+        assert_eq!(reaction_rows(&s), 1);
+        s.apply(9, &event(&format!(r#"{{"event":"chatGone","chat":"{A}"}}"#)), 0).unwrap();
+        assert_eq!(reaction_rows(&s), 0);
+    }
+
+    #[test]
+    fn existing_rows_keep_names_trimmed_and_safe_without_a_rewrite() {
+        let (_d, s) = store();
+        let b = "919811111111@s.whatsapp.net";
+        let c = "919822222222@s.whatsapp.net";
+        let d = "919844444444@s.whatsapp.net";
+        let me = "919800000000@s.whatsapp.net";
+        s.set_meta("me", me).unwrap();
+        s.db.execute_batch(&format!(
+            "INSERT INTO chats (id, name, ts) VALUES
+               ('{A}', '   ', 10), ('{b}', 'Cafe Business', 11), ('{c}', '   ', 12),
+               ('{G}', '  ', 13), ('{me}', 'Myself', 14), ('{d}', NULL, 15);
+             INSERT INTO contacts (id, name, notify) VALUES
+               ('{A}', '  Saved A  ', 'Push A'), ('{b}', '   ', 'Push B'),
+               ('{c}', '', ' Push C '), ('{G}', 'Leaked Group', 'Leak Push'),
+               ('{me}', 'My Own Name', 'Me Push');"
+        )).unwrap();
+        assert_eq!(chat(&s, A).name, "Saved A");
+        assert_eq!(chat(&s, b).name, "Cafe Business");
+        assert_eq!(chat(&s, c).name, number(c));
+        assert_eq!(chat(&s, G).name, "Group");
+        assert_eq!(chat(&s, me).name, format!("{} (You)", number(me)));
+        assert_eq!(chat(&s, d).name, number(d));
+    }
+
+    #[test]
+    fn chat_names_and_push_names_resolve_without_letting_history_erase_newer_names() {
+        let (_d, mut s) = store();
+        let b = "919811111111@s.whatsapp.net";
+        let c = "919822222222@s.whatsapp.net";
+        let d = "919844444444@s.whatsapp.net";
+        let sender = "919833333333@s.whatsapp.net";
+        let other = "919855555555@s.whatsapp.net";
+        let me = "919800000000@s.whatsapp.net";
+        let g = "1204@g.us";
+        s.set_meta("me", me).unwrap();
+        s.apply(1, &event(&format!(
+            r#"{{"event":"chats","chats":[{{"id":"{b}","ts":10,"name":"Cafe Business"}},{{"id":"{g}","ts":11,"name":"Football"}},{{"id":"{sender}","ts":12,"name":"Sender Business"}}]}}"#
+        )), 0).unwrap();
+        let live = |id: &str, chat: &str, sender: &str, name: &str, from_me: bool, ts: i64| event(&format!(
+            r#"{{"event":"messages","origin":"live","messages":[{{"id":"{id}","chat":"{chat}","sender":"{sender}","senderName":"{name}","fromMe":{from_me},"ts":{ts},"kind":"text","text":"hi","status":3}}]}}"#
+        ));
+        let hist = |id: &str, chat: &str, sender: &str, name: &str, ts: i64| event(&format!(
+            r#"{{"event":"messages","origin":"history","messages":[{{"id":"{id}","chat":"{chat}","sender":"{sender}","senderName":"{name}","fromMe":false,"ts":{ts},"kind":"text","text":"old","status":3}}]}}"#
+        ));
+
+        // A chat's own/business name fills direct sender names before the push name.
+        s.apply(2, &live("b1", b, b, "Cafe Push", false, 13), 0).unwrap();
+        assert_eq!(chat(&s, b).name, "Cafe Business");
+        assert_eq!(s.messages(b, 10).unwrap()[0].sender_name, "Cafe Business");
+        assert_eq!(s.message_text(b, "b1").unwrap().unwrap().2, "Cafe Business");
+
+        // History push names only fill a missing notify; newer push names stay.
+        s.apply(3, &live("c1", c, c, "Live Push", false, 14), 0).unwrap();
+        s.apply(4, &hist("c0", c, c, "Stale Push", 1), 0).unwrap();
+        let c1 = s.messages(c, 10).unwrap().into_iter().find(|m| m.id == "c1").unwrap();
+        assert_eq!(c1.sender_name, "~Live Push");
+        assert_eq!(s.messages(c, 10).unwrap().into_iter().find(|m| m.id == "c0").unwrap().sender_name, "~Live Push");
+        s.apply(5, &hist("d0", d, d, "First Push", 2), 0).unwrap();
+        assert_eq!(s.messages(d, 1).unwrap()[0].sender_name, "~First Push");
+
+        // A group sender's own available name beats their push name in previews,
+        // message rows and quotes; history still does not replace the push name.
+        s.apply(6, &live("g1", g, sender, "Old Push", false, 15), 0).unwrap();
+        assert_eq!(chat(&s, g).last.unwrap().sender.as_deref(), Some("Sender Business"));
+        s.apply(7, &event(&format!(
+            r#"{{"event":"messages","origin":"live","messages":[{{"id":"gq","chat":"{g}","sender":"{other}","fromMe":false,"ts":16,"kind":"text","text":"reply","status":3,"quote":{{"id":"g1","sender":"{sender}","text":"hi"}}}}]}}"#
+        )), 0).unwrap();
+        let g1 = s.messages(g, 10).unwrap().into_iter().find(|m| m.id == "g1").unwrap();
+        assert_eq!(g1.sender_name, "Sender Business");
+        let gq = s.messages(g, 10).unwrap().into_iter().find(|m| m.id == "gq").unwrap();
+        assert_eq!(gq.quote.unwrap().2, "Sender Business");
+        s.apply(8, &hist("g0", g, sender, "Stale Push", 14), 0).unwrap();
+        let (notify,): (String,) = s.db.query_row("SELECT notify FROM contacts WHERE id = ?", [sender], |r| Ok((r.get(0)?,))).unwrap();
+        assert_eq!(notify, "Old Push");
+
+        // Our own account never shows a contact name from stored contact rows.
+        s.apply(9, &event(&format!(
+            r#"{{"event":"contacts","contacts":[{{"id":"{me}","name":"My Own Name","notify":"Me Push"}}]}}"#
+        )), 0).unwrap();
+        s.apply(10, &live("own", g, me, "My Own Name", true, 17), 0).unwrap();
+        let own = s.messages(g, 10).unwrap().into_iter().find(|m| m.id == "own").unwrap();
+        assert_eq!(own.sender_name, "You");
+    }
+
+    #[test]
+    fn merges_keep_retained_names_and_reused_aliases_leave_old_rows_alone() {
+        let (_d, mut s) = store();
+        let p1 = "919811111111@s.whatsapp.net";
+        let p2 = "919822222222@s.whatsapp.net";
+        let lid = "9@lid";
+        let other_lid = "10@lid";
+        s.apply(1, &event(&format!(
+            r#"{{"event":"chats","chats":[{{"id":"{p1}","name":"   ","ts":10}},{{"id":"{lid}","name":"LID Subject","ts":11}}]}}"#
+        )), 0).unwrap();
+        s.apply(2, &event(&format!(
+            r#"{{"event":"contacts","contacts":[{{"id":"{p1}","notify":"Target Push"}},{{"id":"{lid}","name":"Source Saved","notify":"Source Push"}}]}}"#
+        )), 0).unwrap();
+        let merged = s.apply(3, &event(&format!(r#"{{"event":"merge","from":"{lid}","to":"{p1}"}}"#)), 0).unwrap();
+        assert_eq!(merged.merged, [(lid.to_owned(), p1.to_owned())]);
+        assert_eq!(chat(&s, p1).name, "Source Saved");
+        let stored_chat_name: Option<String> = s.db.query_row("SELECT name FROM chats WHERE id = ?", [p1], |r| r.get(0)).unwrap();
+        assert_eq!(stored_chat_name.as_deref(), Some("LID Subject"));
+        let row = |id: &str| -> (Option<String>, Option<String>) {
+            s.db.query_row("SELECT name, notify FROM contacts WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(row(p1), (Some("Source Saved".into()), Some("Target Push".into())));
+        let left: i64 = s.db.query_row("SELECT count(*) FROM contacts WHERE id = ?", [lid], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+
+        // An existing target name is kept when another LID with a name merges in.
+        s.apply(4, &event(&format!(r#"{{"event":"merge","from":"{other_lid}","to":"{p1}"}}"#)), 0).unwrap();
+        s.apply(5, &message("old", p1, p1, Some("Old Push"), false, 20), 0).unwrap();
+
+        // The same LID later maps to a different PN (reused alias): old rows under
+        // p1 and their names stay, while new messages go only to p2.
+        let merged = s.apply(6, &event(&format!(r#"{{"event":"merge","from":"{lid}","to":"{p2}"}}"#)), 0).unwrap();
+        assert_eq!(merged.merged, [(lid.to_owned(), p2.to_owned())]);
+        s.apply(7, &message("new", p2, p2, Some("New Push"), false, 21), 0).unwrap();
+        assert_eq!(chat(&s, p1).name, "Source Saved");
+        assert_eq!(s.messages(p1, 10).unwrap().len(), 1);
+        assert_eq!(s.messages(p1, 10).unwrap()[0].id, "old");
+        assert_eq!(chat(&s, p2).name, number(p2));
+        assert_eq!(s.messages(p2, 10).unwrap().len(), 1);
+        assert_eq!(s.messages(p2, 10).unwrap()[0].id, "new");
+    }
+
+    #[test]
+    fn stars_pins_and_removals_follow_the_phone() {
+        let (_d, mut s) = store();
+        s.apply(1, &msg("1", 10, "live", ""), 0).unwrap();
+        s.apply(2, &msg("2", 11, "live", ""), 0).unwrap();
+        let mark = |rest: &str| event(&format!(r#"{{"event":"mark","chat":"{A}","id":"1",{rest}}}"#));
+        s.apply(3, &mark(r#""starred":true"#), 0).unwrap();
+        s.apply(4, &mark(r#""pinned":true"#), 0).unwrap();
+        let m = s.messages(A, 9).unwrap().remove(0);
+        assert!(m.starred && m.pinned);
+        s.apply(5, &mark(r#""gone":true"#), 0).unwrap();
+        assert_eq!(s.messages(A, 9).unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["2"]);
+    }
+
+    #[test]
+    fn an_older_store_is_upgraded_and_loses_masked_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(&SCHEMA.replace(" starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, UNIQUE", " UNIQUE")).unwrap();
+        old.execute_batch(&format!("PRAGMA user_version = 1; INSERT INTO chats (id, ts) VALUES ('{A}', 1), ('9@lid', 2);
+            INSERT INTO contacts VALUES ('{A}', '+91∙∙∙∙∙∙∙∙18', 'Asha'), ('9@lid', '+91∙∙∙∙∙∙∙∙07', 'Neil'), ('x', 'Meera', NULL);")).unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            assert_eq!((chat(&s, A).name, chat(&s, "9@lid").name), (number(A), "~Neil".into()));
+            assert_eq!(s.db.query_row("SELECT count(name) FROM contacts", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn our_own_chat_is_ours_and_read() {
+        let (_d, mut s) = store();
+        s.set_meta("me", A).unwrap();
+        s.set_meta("me_username", "meera").unwrap();
+        s.apply(1, &message("1", A, A, None, true, 5), 0).unwrap();
+        let c = only(&s);
+        assert_eq!((c.name.as_str(), c.last.unwrap().status, s.messages(A, 1).unwrap()[0].status), ("@meera (You)", 4, 4));
+    }
+
+    #[test]
+    fn reactions_aggregate_repeats_with_counts_and_keep_the_top_four() {
+        let (_d, mut s) = store();
+        s.apply(1, &msg("1", 10, "live", ""), 0).unwrap();
+        let all = [("a", "😂"), ("b", "😂"), ("c", "😂"), ("d", "😀"), ("e", "😀"), ("f", "😁"), ("g", "😃"), ("h", "😄")];
+        for (i, (sender, emoji)) in all.into_iter().enumerate() {
+            s.apply(2 + i as i64, &reaction(A, "1", sender, emoji), 0).unwrap();
+        }
+        assert_eq!(reactions(&s, A, "1"), "😂 3 😀 2 😁 😃");
     }
 }

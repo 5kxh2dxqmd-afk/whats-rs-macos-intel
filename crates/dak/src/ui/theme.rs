@@ -34,7 +34,7 @@ pub struct Palette {
 pub static DARK: Palette = Palette {
     dark: true,
     ground: color!(0x0a0a0a),
-    doodle: color!(0x0a2324),
+    doodle: color!(0x0c2526),
     surface: color!(0x161717),
     surface_rail: color!(0x1d1f1f),
     surface_raised: color!(0x2e2f2f),
@@ -63,7 +63,7 @@ pub static DARK: Palette = Palette {
 pub static LIGHT: Palette = Palette {
     dark: false,
     ground: color!(0xf1f3f1),
-    doodle: color!(0xdde4df),
+    doodle: color!(0xdfe6e1),
     surface: color!(0xffffff),
     surface_rail: color!(0xf6f7f6),
     surface_raised: color!(0xeceeed),

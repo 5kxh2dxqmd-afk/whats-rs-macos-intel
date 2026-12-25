@@ -2,19 +2,22 @@
  * The only stateful code that touches Baileys. Everything it learns leaves as
  * contract events; everything the app wants arrives as contract methods.
  */
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { createWriteStream } from 'node:fs';
-import { rename } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import makeWASocket, {
-  Browsers, DisconnectReason, defaultReconnectPolicy, downloadMediaMessage, isJidBroadcast, isJidGroup, isJidNewsletter,
-  isLidUser, jidNormalizedUser, normalizeMessageContent, proto, useSqliteAuthState,
+  Browsers, DisconnectReason, areJidsSameUser, defaultReconnectPolicy, downloadMediaMessage, isJidBroadcast, isJidGroup, isJidNewsletter,
+  isLidUser, isPnUser, jidNormalizedUser, normalizeMessageContent, proto, useSqliteAuthState,
 } from 'baileys';
-import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, WAMessage, WAMessageKey, WASocket } from 'baileys';
+import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket } from 'baileys';
 import { body, message, muteSeconds, num, status } from './convert.ts';
 import { log, waLogger } from './log.ts';
 import type { Chat, Contact, DurableEvent, LiveEvent, Message, Methods } from './protocol.ts';
+import { reactionAuthor, reactionPairs, reactionText } from './reactions.ts';
+import type { ReactionKey } from './reactions.ts';
 import { Store } from './store.ts';
 
 type Auth = Awaited<ReturnType<typeof useSqliteAuthState>>;
@@ -29,6 +32,31 @@ const MIME: Record<string, string> = {
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 const EXT: Record<string, string> = Object.fromEntries(Object.entries(MIME).map(([e, m]) => [m, e]));
+/** A non-blank name without surrounding whitespace, or undefined. */
+const cleanName = (value?: string | null): string | undefined => {
+  const name = typeof value === 'string' ? value.trim() : '';
+  // WhatsApp sends "+91∙∙∙∙∙∙∙∙18" where a name is unknown. It must never replace a real one.
+  return name && !/^\+?[\d\s()-]*[∙•·⋅]{3,}/.test(name) ? name : undefined;
+};
+/** Transient closes worth retrying even before the account is paired. */
+const RETRYABLE = new Set<number | undefined>([
+  DisconnectReason.connectionClosed, DisconnectReason.connectionLost, DisconnectReason.timedOut,
+  DisconnectReason.badSession, DisconnectReason.unavailableService,
+]);
+
+/**
+ * With `autoConnect: false`, Baileys' 7.3.0 default policy stops every close while
+ * unpaired so QR attempts cannot loop forever. Keep its rules for linked sockets
+ * (515 immediately, fatal/local stop, transient codes back off), and allow a
+ * bounded backoff for transient drops while pairing. Never retry 401/403/411/440.
+ */
+export function reconnectDelay(c: ReconnectContext): number | false {
+  if (!c.isLoggedIn && c.attempt < 20 && RETRYABLE.has(c.statusCode)) {
+    // `defaultReconnectPolicy` still returns false for local closes and 0 for 515.
+    return defaultReconnectPolicy({ ...c, isLoggedIn: true });
+  }
+  return defaultReconnectPolicy(c);
+}
 
 export class WhatsApp {
   #dir: string;
@@ -37,7 +65,22 @@ export class WhatsApp {
   #flush: () => void;
   #auth?: Auth;
   #sock?: WASocket;
+  #opening?: Promise<void>;
+  #forgetting?: Promise<void>;
+  #closing = false;
+  #closeTask?: Promise<void>;
+  #me?: string;
   #groups = new Map<string, GroupMetadata>();
+  /** Last reaction state emitted per chat/message/sender, so buffered copies and own-send echoes do not repeat events. */
+  #reactions = new Map<string, string>();
+  #photoCache?: { entries: Record<string, PhotoCacheEntry> };
+  #photoGen = 0;
+  #photoInflight = new Map<string, Promise<{ path: string | null }>>();
+  #photoActive = 0;
+  #photoWaiters: (() => void)[] = [];
+  #business = new Map<string, string>();
+  #photoAborts = new Set<AbortController>();
+  #photoLock: Promise<void> = Promise.resolve();
 
   constructor(dir: string, store: Store, emit: (e: LiveEvent) => void, flush: () => void) {
     this.#dir = dir;
@@ -58,8 +101,95 @@ export class WhatsApp {
     if (!lid || !pn) return;
     let [l, p] = [jidNormalizedUser(lid), jidNormalizedUser(pn)];
     if (isLidUser(p)) [l, p] = [p, l];
-    if (!isLidUser(l) || isLidUser(p) || !p) return;
-    if (this.#store.putAlias(l, p)) this.#store.push({ event: 'merge', from: l, to: p });
+    if (!isLidUser(l) || !isPnUser(p) || !p) return;
+    if (this.#store.putAlias(l, p)) {
+      this.#store.push({ event: 'merge', from: l, to: p });
+      this.#rekeyReactions(l, p);
+    }
+  }
+
+  #rekeyReactions(from: string, to: string) {
+    if (!this.#reactions.size) return;
+    const next = new Map<string, string>();
+    for (const [key, emoji] of this.#reactions) {
+      const [chat, id, sender] = key.split('\0');
+      next.set(`${chat === from ? to : chat}\0${id}\0${sender === from ? to : sender}`, emoji);
+    }
+    this.#reactions = next;
+  }
+
+  /** Canonical id of the logged-in account, for own messages, echoes and local reaction receipts. */
+  #ownId(sock: WASocket | undefined = this.#sock): string | undefined {
+    const user = sock?.user;
+    const auth = (sock as { authState?: { creds?: { me?: { id?: string; lid?: string } } } } | undefined)?.authState?.creds?.me;
+    const id = user?.id ?? this.#me ?? auth?.id;
+    const lid = user?.lid ?? auth?.lid;
+    if (id && lid) this.#learn(lid, id);
+    return id ? this.id(id) : undefined;
+  }
+
+  #rememberReaction(chat: string, id: string, sender: string, emoji: string) {
+    const key = `${chat}\0${id}\0${sender}`;
+    if (this.#reactions.get(key) === emoji) return;
+    if (!this.#reactions.has(key) && this.#reactions.size >= 20_000) {
+      const oldest = this.#reactions.keys().next();
+      if (!oldest.done) this.#reactions.delete(oldest.value);
+    }
+    this.#reactions.set(key, emoji);
+    this.#store.push({ event: 'reaction', chat, id, sender, emoji });
+  }
+
+  #isMe(jid: string | null | undefined, sock: WASocket): boolean {
+    if (!jid) return false;
+    const user = sock.user;
+    const auth = (sock as { authState?: { creds?: { me?: { id?: string; lid?: string } } } } | undefined)?.authState?.creds?.me;
+    const ids = [user?.id, user?.lid, this.#me, auth?.id, auth?.lid];
+    return ids.some(me => !!me && areJidsSameUser(jid, me));
+  }
+
+  /**
+   * History messages did not go through Baileys' cleanMessage, so a reaction
+   * message's target key is still from the sender's perspective.
+   */
+  #historyTarget(inner: ReactionKey | null | undefined, outer: WAMessageKey, sock: WASocket): ReactionKey {
+    const target: ReactionKey = { ...(inner ?? {}) };
+    if (!outer.fromMe) {
+      const who = target.participant || target.remoteJid;
+      target.fromMe = target.fromMe ? false : this.#isMe(who, sock);
+      target.remoteJid = outer.remoteJid;
+      target.participant = target.participant || outer.participant;
+    }
+    return target;
+  }
+
+  #recordReaction(target: ReactionKey | null | undefined, senderKey: ReactionKey | null | undefined, text: string | null | undefined, sock: WASocket) {
+    const jid = target?.remoteJid;
+    if (!target?.id || !jid || isJidBroadcast(jid) || isJidNewsletter(jid)) return;
+    // Learn aliases carried by either key before resolving chat or sender, so a
+    // reaction never lands under a LID that its own event is about to merge.
+    for (const [a, b] of reactionPairs(target, senderKey)) this.#learn(a, b);
+    const chat = this.#chatOf(target as WAMessageKey);
+    if (!chat) return;
+    const author = senderKey?.fromMe ? this.#ownId(sock) ?? reactionAuthor(senderKey) : reactionAuthor(senderKey);
+    const sender = author ? this.id(author) : undefined;
+    if (!sender) return;
+    this.#rememberReaction(chat, target.id, sender, reactionText(text));
+  }
+
+  /** Reactions attached to messages (event-buffer absorption, history sync, group history imports). */
+  #embeddedReactions(messages: WAMessage[], sock: WASocket, includeReactionMessages: boolean) {
+    for (const m of messages) {
+      if (!m.key) continue;
+      for (const reaction of m.reactions ?? []) {
+        this.#recordReaction(m.key, reaction.key, reaction.text, sock);
+      }
+      if (!includeReactionMessages) continue;
+      const reactionMessage = normalizeMessageContent(m.message)?.reactionMessage;
+      if (reactionMessage) {
+        const target = this.#historyTarget(reactionMessage.key, m.key, sock);
+        this.#recordReaction(target, m.key, reactionMessage.text, sock);
+      }
+    }
   }
 
   #chatOf(key: WAMessageKey): string | undefined {
@@ -83,6 +213,13 @@ export class WhatsApp {
     for (const m of messages) {
       const chat = this.#chatOf(m.key);
       const dto = chat && message(m, chat, this.id, this.#sock?.user?.id);
+      const pin = normalizeMessageContent(m.message)?.pinInChatMessage;
+      if (chat && pin?.key?.id) this.#store.push({ event: 'mark', chat, id: pin.key.id, pinned: pin.type === proto.Message.PinInChatMessage.Type.PIN_FOR_ALL });
+      const business = chat && !m.key.fromMe && !isJidGroup(chat) ? cleanName(m.verifiedBizName) : undefined;
+      if (chat && business && this.#business.get(chat) !== business) {
+        this.#business.set(chat, business);
+        this.#store.push({ event: 'chats', chats: [{ id: chat, name: business }] });
+      }
       if (!chat || !dto) continue;
       if (m.message) this.#store.putRaw(chat, dto.id, dto.ts, proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(m)).finish());
       out.push(dto);
@@ -99,9 +236,13 @@ export class WhatsApp {
     const out: Chat[] = [];
     for (const c of chats) {
       if (!c.id || isJidBroadcast(c.id) || isJidNewsletter(c.id)) continue;
-      if (!isJidGroup(c.id)) this.#learn(c.lidJid ?? c.id, c.pnJid);
+      if (!isJidGroup(c.id)) {
+        const isLid = isLidUser(c.id);
+        this.#learn(isLid ? c.id : c.lidJid ?? c.id, c.pnJid ?? (isLid ? undefined : c.id));
+      }
       const chat: Chat = { id: this.id(c.id) };
-      if (c.name) chat.name = c.name;
+      const name = cleanName(c.name) ?? cleanName(c.displayName);
+      if (name) chat.name = name;
       const ts = num(c.conversationTimestamp as never);
       if (ts) chat.ts = ts;
       // Later updates carry increments, which the app counts itself. Only "read" and full lists are absolute.
@@ -117,26 +258,44 @@ export class WhatsApp {
 
   #contacts(contacts: Partial<WAContact>[]) {
     const out: Contact[] = [];
+    const available: Chat[] = [];
     for (const c of contacts) {
-      if (!c.id) continue;
-      this.#learn(c.lid ?? c.id, c.phoneNumber ?? c.id);
-      const name = c.name ?? c.verifiedName;
-      if (!name && !c.notify) continue;
-      out.push({ id: this.id(c.id), ...(name ? { name } : {}), ...(c.notify ? { notify: c.notify } : {}) });
+      if (!c.id || isJidGroup(c.id)) continue;
+      const isLid = isLidUser(c.id);
+      this.#learn(isLid ? c.id : c.lid ?? c.id, c.phoneNumber ?? (isLid ? undefined : c.id));
+      const id = this.id(c.id);
+      // Contact.name is the saved name and notify is the peer's push name.
+      // verifiedName belongs to a business profile, so it is never a saved name.
+      const name = cleanName(c.name);
+      const notify = cleanName(c.notify);
+      const verified = cleanName(c.verifiedName);
+      if (name || notify) out.push({ id, ...(name ? { name } : {}), ...(notify ? { notify } : {}) });
+      // Only fill the chat's available/business name when no saved name exists.
+      if (verified && !name && !isJidBroadcast(c.id) && !isJidNewsletter(c.id)) {
+        available.push({ id, name: verified });
+      }
     }
     if (out.length) this.#store.push({ event: 'contacts', contacts: out });
+    if (available.length) this.#store.push({ event: 'chats', chats: available });
   }
 
   #groupNames(groups: Partial<GroupMetadata>[]) {
-    const chats = groups.filter(g => g.id && g.subject).map(g => ({ id: g.id!, name: g.subject! }));
+    const chats = groups.flatMap(g => {
+      const name = g.id ? cleanName(g.subject) : undefined;
+      return name ? [{ id: g.id!, name }] : [];
+    });
     if (chats.length) this.#store.push({ event: 'chats', chats });
   }
 
   // --- connection -----------------------------------------------------------
 
   async connect(): R<'connect'> {
+    if (this.#closing) throw new Error('offline');
     if (!this.#sock) await this.#open();
-    const s = this.#sock!.getStatus();
+    if (this.#closing) throw new Error('offline');
+    const sock = this.#sock;
+    if (!sock) return null;
+    const s = sock.getStatus();
     if (s === 'idle' || s === 'closed') this.#start();
     return null;
   }
@@ -147,13 +306,23 @@ export class WhatsApp {
   }
 
   async #open() {
+    if (this.#opening) return this.#opening;
+    const opening = this.#doOpen().finally(() => { if (this.#opening === opening) this.#opening = undefined; });
+    this.#opening = opening;
+    return opening;
+  }
+
+  async #doOpen() {
+    // A connect can follow an unlink while the previous session is still being deleted.
+    await this.#forgetting;
+    if (this.#sock) return;
     mkdirSync(this.#dir, { recursive: true });
     this.#auth ??= await useSqliteAuthState({ dbPath: join(this.#dir, 'session.db'), driver: 'node:sqlite' });
     const auth = this.#auth;
     const sock = makeWASocket({
       auth: auth.state,
       autoConnect: false,
-      reconnect: c => (c.isLoggedIn || c.initiatedBy === 'local' || c.statusCode === DisconnectReason.restartRequired ? defaultReconnectPolicy(c) : c.attempt < 20 ? 1500 : false),
+      reconnect: reconnectDelay,
       logger: waLogger,
       browser: Browsers.appropriate('Desktop'),
       markOnlineOnConnect: false,
@@ -162,33 +331,37 @@ export class WhatsApp {
       cachedGroupMetadata: async jid => this.#groups.get(jid),
       getMessage: async key => (key.remoteJid && key.id ? (this.#raw(this.id(key.remoteJid), key.id)?.message ?? undefined) : undefined),
     });
-    this.#sock = sock;
     this.attach(sock, auth.saveCreds);
   }
 
   /** Separate from `#open` so tests can drive a socket that never connects. */
   attach(sock: WASocket, saveCreds: () => Promise<void>) {
     this.#sock = sock;
+    if (sock.user?.id) this.#me = sock.user.id;
     const on: WASocket['ev']['on'] = (name, handler) =>
       sock.ev.on(name, arg => {
+        if (this.#sock !== sock) return;
         try { handler(arg) } catch (e) { log('error', `handling ${String(name)}`, e) }
       });
 
     on('creds.update', () => { saveCreds().catch(e => log('error', 'saving session', e)) });
 
     on('connection.update', u => {
-      const user = sock.user ? { id: this.id(sock.user.id), ...(sock.user.name ? { name: sock.user.name } : {}) } : undefined;
       if (u.qr) this.#emit({ event: 'connection', state: 'pairing', qr: u.qr });
       else if (u.connection === 'connecting') this.#emit({ event: 'connection', state: 'connecting' });
       else if (u.connection === 'open') {
-        if (sock.user) this.#learn(sock.user.lid, sock.user.id);
-        this.#emit({ event: 'connection', state: 'open', ...(user ? { user } : {}) });
+        if (sock.user) {
+          this.#learn(sock.user.lid, sock.user.id);
+          this.#me = sock.user.id;
+        }
+        this.#announce(sock);
+        this.#refreshNames(sock).catch(e => log('warn', 'refreshing names', e));
         this.#loadGroups(sock).catch(e => log('warn', 'loading groups', e));
       } else if (u.connection === 'close') {
         const err = u.lastDisconnect?.error as (Error & { output?: { statusCode?: number } }) | undefined;
         const code = err?.output?.statusCode;
         if (code === DisconnectReason.restartRequired) return;
-        if (code === DisconnectReason.loggedOut || code === DisconnectReason.multideviceMismatch) void this.#forget();
+        if (code === DisconnectReason.loggedOut) void this.#forget().catch(e => log('error', 'forgetting session', e));
         else this.#emit({ event: 'connection', state: code === DisconnectReason.connectionReplaced ? 'replaced' : 'offline', detail: err?.message ?? '' });
       }
     });
@@ -202,6 +375,7 @@ export class WhatsApp {
           const messages = this.#take(h.messages.slice(i, i + 200));
           if (messages.length) this.#store.push({ event: 'messages', messages, origin: 'history' });
         }
+        this.#embeddedReactions(h.messages, sock, true);
       });
       if (h.progress != null) this.#emit({ event: 'history', progress: h.progress });
     });
@@ -219,6 +393,7 @@ export class WhatsApp {
     on('messages.upsert', u => this.#commit(() => {
       const messages = this.#take(u.messages);
       if (messages.length) this.#store.push({ event: 'messages', messages, origin: u.type === 'notify' ? 'live' : 'offline' });
+      this.#embeddedReactions(u.messages, sock, true);
     }));
 
     on('messages.update', list => this.#commit(() => {
@@ -227,6 +402,7 @@ export class WhatsApp {
         const chat = this.#chatOf(key);
         if (!chat || !key.id) continue;
         if (update.status != null) updates.push({ chat, id: key.id, status: status(update.status) });
+        if (update.starred != null) this.#store.push({ event: 'mark', chat, id: key.id, starred: update.starred });
         const edited = normalizeMessageContent(update.message)?.editedMessage?.message ?? update.message?.editedMessage?.message;
         if (edited) this.#store.push({ event: 'edit', chat, id: key.id, text: body(edited)?.text ?? '' });
         else if (update.message) {
@@ -258,11 +434,7 @@ export class WhatsApp {
     });
 
     on('messages.reaction', list => this.#commit(() => {
-      for (const { key, reaction } of list) {
-        const chat = this.#chatOf(key);
-        const by = reaction.key?.fromMe ? sock.user?.id : (reaction.key?.participant ?? reaction.key?.remoteJid);
-        if (chat && key.id && by) this.#store.push({ event: 'reaction', chat, id: key.id, sender: this.id(by), emoji: reaction.text ?? '' });
-      }
+      for (const { key, reaction } of list) this.#recordReaction(key, reaction.key, reaction.text, sock);
     }));
 
     on('presence.update', p => {
@@ -271,25 +443,71 @@ export class WhatsApp {
     });
   }
 
+  #announce(sock: WASocket) {
+    const me = sock.user;
+    const user = me?.id ? { id: this.id(me.id), ...(me.name ? { name: me.name } : {}), ...(me.username ? { username: me.username } : {}) } : undefined;
+    this.#emit({ event: 'connection', state: 'open', ...(user ? { user } : {}) });
+  }
+
+  /**
+   * Once per account: reads the saved address book again. Older versions let
+   * the masked numbers in WhatsApp's history (+91······18) replace it.
+   */
+  async #refreshNames(sock: WASocket) {
+    const current = () => this.#sock === sock && sock.getStatus() === 'open';
+    if (!sock.user?.username) {
+      const { username } = await sock.getUsername();
+      if (username && current()) this.#announce(sock);
+    }
+    if (!current() || this.#store.isDone('names')) return;
+    const names = new Map<string, string>();
+    for (const { chat, body } of this.#store.directRaw()) {
+      const m = proto.WebMessageInfo.decode(body);
+      const name = m.key?.fromMe ? undefined : cleanName(m.verifiedBizName);
+      if (name) names.set(chat, name);
+    }
+    if (names.size) this.#commit(() => this.#store.push({ event: 'chats', chats: [...names].map(([id, name]) => ({ id, name })) }));
+    // Forgetting the version makes WhatsApp send the whole list, not only changes.
+    await sock.authState.keys.set({ 'app-state-sync-version': { critical_unblock_low: null } });
+    await sock.resyncAppState(['critical_unblock_low'], false);
+    const { critical_unblock_low: got } = await sock.authState.keys.get('app-state-sync-version', ['critical_unblock_low']);
+    if (got) this.#store.setDone('names');
+  }
+
   async #loadGroups(sock: WASocket) {
     const groups = Object.values(await sock.groupFetchAllParticipating());
+    if (this.#sock !== sock || sock.getStatus() !== 'open') return;
     this.#commit(() => {
+      this.#groups.clear();
       for (const g of groups) this.#groups.set(g.id, g);
       this.#groupNames(groups);
     });
   }
 
-  /** The phone unlinked this device: the session is useless, so start clean and offer a new code. */
-  async #forget() {
+  /** The phone unlinked this device (or the user logged out): the session is useless, so start clean and offer a new code. */
+  #forget(): Promise<void> {
+    if (this.#forgetting) return this.#forgetting;
     const [sock, auth] = [this.#sock, this.#auth];
     this.#sock = undefined;
     this.#auth = undefined;
+    this.#me = undefined;
     this.#groups.clear();
-    await sock?.destroy().catch(() => {});
-    auth?.close();
-    this.#store.wipe();
-    for (const suffix of ['', '-wal', '-shm']) rmSync(join(this.#dir, `session.db${suffix}`), { force: true });
-    this.#emit({ event: 'connection', state: 'unlinked' });
+    this.#reactions.clear();
+    const photos = this.#resetProfilePhotos();
+    const done = (async () => {
+      await sock?.destroy().catch(e => log('warn', 'destroying session socket', e));
+      try { auth?.close(); } catch (e) { log('warn', 'closing session store', e); }
+      try { this.#store.wipe(); } catch (e) { log('error', 'wiping store', e); }
+      await photos;
+      for (const suffix of ['', '-wal', '-shm']) {
+        try { rmSync(join(this.#dir, `session.db${suffix}`), { force: true }); }
+        catch (e) { log('warn', `removing session.db${suffix}`, e); }
+      }
+      this.#emit({ event: 'connection', state: 'unlinked' });
+    })();
+    const pending = done.finally(() => { if (this.#forgetting === pending) this.#forgetting = undefined; });
+    this.#forgetting = pending;
+    return pending;
   }
 
   #live(): WASocket {
@@ -329,7 +547,57 @@ export class WhatsApp {
   async react({ chat, id, emoji }: P<'react'>): R<'react'> {
     const m = this.#raw(chat, id);
     if (!m) throw new Error('message not found');
-    await this.#live().sendMessage(chat, { react: { text: emoji, key: m.key } });
+    const sock = this.#live();
+    const sent = await sock.sendMessage(chat, { react: { text: emoji, key: m.key } });
+    if (!sent) throw new Error('not sent');
+    // Baileys' own-event echo is asynchronous and optional; commit our receipt
+    // before returning so the app sees the reaction even if no echo arrives.
+    this.#commit(() => {
+      const sender = this.#ownId(sock);
+      if (!sender) {
+        log('warn', 'reaction sent without a signed-in user; no local receipt');
+        return;
+      }
+      this.#rememberReaction(this.id(chat), id, sender, reactionText(emoji));
+    });
+    return null;
+  }
+
+  #known(chat: string, id: string): WAMessage {
+    const m = this.#raw(chat, id);
+    if (!m) throw new Error('message not found');
+    return m;
+  }
+
+  async forward({ chat, id, to }: P<'forward'>): R<'forward'> {
+    if (!await this.#live().sendMessage(to, { forward: this.#known(chat, id) })) throw new Error('not sent');
+    return null;
+  }
+
+  async star({ chat, id, starred }: P<'star'>): R<'star'> {
+    const { key } = this.#known(chat, id);
+    await this.#live().chatModify({ star: { messages: [{ id, fromMe: !!key.fromMe }], star: starred } }, chat);
+    this.#commit(() => this.#store.push({ event: 'mark', chat, id, starred }));
+    return null;
+  }
+
+  async pin({ chat, id, pinned }: P<'pin'>): R<'pin'> {
+    const { key } = this.#known(chat, id);
+    const type = pinned ? proto.PinInChat.Type.PIN_FOR_ALL : proto.PinInChat.Type.UNPIN_FOR_ALL;
+    if (!await this.#live().sendMessage(chat, { pin: key, type, ...(pinned ? { time: 2592000 as const } : {}) })) throw new Error('not sent');
+    this.#commit(() => this.#store.push({ event: 'mark', chat, id, pinned }));
+    return null;
+  }
+
+  async remove({ chat, id, everyone }: P<'remove'>): R<'remove'> {
+    const { key, messageTimestamp } = this.#known(chat, id);
+    if (everyone) {
+      if (!await this.#live().sendMessage(chat, { delete: key })) throw new Error('not sent');
+      this.#commit(() => this.#store.push({ event: 'delete', chat, id }));
+    } else {
+      await this.#live().chatModify({ deleteForMe: { deleteMedia: false, key, timestamp: num(messageTimestamp as never) } }, chat);
+      this.#commit(() => this.#store.push({ event: 'mark', chat, id, gone: true }));
+    }
     return null;
   }
 
@@ -373,14 +641,499 @@ export class WhatsApp {
     return { path };
   }
 
+  async profilePhoto({ chat }: P<'profilePhoto'>): R<'profilePhoto'> {
+    if (typeof chat !== 'string' || !PHOTO_JID.test(chat)) throw new Error('invalid chat');
+    const jid = jidNormalizedUser(chat);
+    const key = photoKey(this.id(jid));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const gen = this.#photoGen;
+      const entries = await this.#photoEntries();
+      if (gen !== this.#photoGen) continue;
+      const entry = entries[key];
+      const now = Date.now();
+      if (entry && entry.expires > now) {
+        if (entry.missing) return { path: null };
+        const path = this.#photoPath(entry.file!);
+        const exists = await isPhotoFile(path);
+        if (gen !== this.#photoGen) continue;
+        if (exists) return { path };
+      }
+      let stale: string | undefined;
+      if (entry && !entry.missing && entry.file) {
+        const path = this.#photoPath(entry.file);
+        if (await isPhotoFile(path)) stale = path;
+        if (gen !== this.#photoGen) continue;
+      }
+      const sock = this.#sock && this.#sock.getStatus() === 'open' ? this.#sock : undefined;
+      if (!sock) {
+        if (stale) return { path: stale };
+        if (entry?.missing) return { path: null };
+        throw new Error('offline');
+      }
+      const pending = this.#photoInflight.get(key);
+      if (pending) return pending;
+      const task = this.#refreshProfilePhoto(key, chat, sock, gen, stale);
+      this.#photoInflight.set(key, task);
+      try { return await task; } finally { if (this.#photoInflight.get(key) === task) this.#photoInflight.delete(key); }
+    }
+    throw new Error('offline');
+  }
+
+  async #refreshProfilePhoto(key: string, chat: string, sock: WASocket, gen: number, stale?: string): Promise<{ path: string | null }> {
+    const deadline = Date.now() + PHOTO_TOTAL_MS;
+    const scope = new AbortController();
+    this.#photoAborts.add(scope);
+    let held = false;
+    try {
+      held = await this.#acquirePhotoSlot(deadline);
+      if (!held) throw new Error('profile photo timed out');
+      if (gen !== this.#photoGen) return { path: null };
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('profile photo timed out');
+      const lookupMs = Math.max(1, Math.min(PHOTO_QUERY_MS, remaining));
+      let url: string | undefined | null;
+      try {
+        const lookup = Promise.resolve().then(() => sock.profilePictureUrl(chat, 'preview', lookupMs));
+        url = await withTimeout(abortable(lookup, scope.signal), lookupMs + 100);
+      } catch (e) {
+        if (isPhotoDenied(e)) {
+          if (gen === this.#photoGen) await this.#rememberMissingPhoto(key, gen).catch(() => {});
+          return { path: null };
+        }
+        if (gen !== this.#photoGen) return { path: null };
+        if (this.#photoSocketLost(sock) && stale) return { path: stale };
+        if (e instanceof Error && e.message.includes('profile photo')) throw e;
+        throw new Error('profile photo unavailable');
+      }
+      if (gen !== this.#photoGen) return { path: null };
+      if (url == null) {
+        await this.#rememberMissingPhoto(key, gen).catch(() => {});
+        return { path: null };
+      }
+      const target = photoUrl(url);
+      const fetched = await this.#fetchProfilePhoto(target, deadline, gen);
+      if (gen !== this.#photoGen) return { path: null };
+      const saved = await this.#savePhoto(key, gen, fetched.bytes, fetched.ext);
+      if (!saved) return { path: null };
+      return { path: saved };
+    } catch (e) {
+      if (gen !== this.#photoGen) return { path: null };
+      if (e instanceof Error && e.message.includes('profile photo')) throw e;
+      if (this.#photoSocketLost(sock) && stale) return { path: stale };
+      throw new Error('profile photo unavailable');
+    } finally {
+      this.#photoAborts.delete(scope);
+      if (held) this.#releasePhotoSlot();
+    }
+  }
+
+  async #fetchProfilePhoto(url: string, deadline: number, gen: number): Promise<{ bytes: Buffer; ext: string }> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('profile photo timed out');
+    const wait = Math.max(1, Math.min(PHOTO_FETCH_MS, remaining));
+    const controller = new AbortController();
+    this.#photoAborts.add(controller);
+    const work = (async () => {
+      const res = await fetch(url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { accept: 'image/jpeg,image/png,image/webp' },
+      });
+      if (res.type === 'opaqueredirect' || res.redirected || (res.status >= 300 && res.status < 400)) throw new Error('profile photo redirect rejected');
+      if (res.status !== 200) throw new Error('profile photo request failed');
+      const mime = (photoHeader(res.headers, 'content-type') ?? '').split(';', 1)[0]!.trim().toLowerCase();
+      const ext = PHOTO_TYPES[mime];
+      if (!ext) throw new Error('unexpected profile photo content type');
+      const length = photoHeader(res.headers, 'content-length');
+      if (length != null) {
+        const trimmed = length.trim();
+        if (!/^\d+$/.test(trimmed)) throw new Error('invalid profile photo size');
+        if (Number(trimmed) > PHOTO_MAX_BYTES) throw new Error('profile photo exceeds size limit');
+      }
+      const bytes = await readPhotoBody(res, PHOTO_MAX_BYTES);
+      if (gen !== this.#photoGen) throw new Error('profile photo reset');
+      return { bytes, ext };
+    })();
+    try {
+      return await withTimeout(work, wait, () => controller.abort());
+    } catch (e) {
+      controller.abort();
+      work.catch(() => {});
+      if (gen !== this.#photoGen) throw new Error('profile photo reset');
+      if (e instanceof Error && e.message.includes('profile photo')) throw e;
+      if (controller.signal.aborted) throw new Error('profile photo timed out');
+      throw new Error('profile photo download failed');
+    } finally {
+      this.#photoAborts.delete(controller);
+    }
+  }
+
+  #photoDir(): string { return join(this.#dir, PHOTO_DIR); }
+
+  #photoPath(file: string): string {
+    if (!PHOTO_FILE.test(file)) throw new Error('profile photo path rejected');
+    return join(this.#photoDir(), file);
+  }
+
+  #photoLocked<T>(work: () => Promise<T> | T): Promise<T> {
+    const run = this.#photoLock.then(work, work);
+    this.#photoLock = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async #ensurePhotoCacheLocked(): Promise<{ entries: Record<string, PhotoCacheEntry> }> {
+    if (!this.#photoCache) {
+      const entries = await readPhotoIndex(this.#photoDir());
+      if (!this.#photoCache) this.#photoCache = { entries };
+    }
+    return this.#photoCache;
+  }
+
+  async #photoEntries(): Promise<Record<string, PhotoCacheEntry>> {
+    if (this.#photoCache) return this.#photoCache.entries;
+    return this.#photoLocked(async () => (await this.#ensurePhotoCacheLocked()).entries);
+  }
+
+  async #persistPhotoEntriesLocked(entries: Record<string, PhotoCacheEntry>, gen: number): Promise<boolean> {
+    if (gen !== this.#photoGen) return false;
+    const dir = this.#photoDir();
+    const tmp = join(dir, `.index-${randomBytes(8).toString('hex')}.tmp`);
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await writeFile(tmp, JSON.stringify({ v: 1, entries }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      await rename(tmp, join(dir, 'index.json'));
+      if (gen !== this.#photoGen) return false;
+      this.#photoCache = { entries };
+      return true;
+    } catch {
+      await rm(tmp, { force: true }).catch(() => {});
+      log('warn', 'saving profile photo cache');
+      return false;
+    }
+  }
+
+  async #removePhotoFiles(files: Iterable<string>, gen: number): Promise<void> {
+    for (const file of new Set(files)) {
+      if (!PHOTO_FILE.test(file) || gen !== this.#photoGen) continue;
+      await rm(this.#photoPath(file), { force: true }).catch(() => {});
+    }
+  }
+
+  async #rememberMissingPhoto(key: string, gen: number): Promise<void> {
+    await this.#photoLocked(async () => {
+      if (gen !== this.#photoGen) return;
+      const current = await this.#ensurePhotoCacheLocked();
+      if (gen !== this.#photoGen) return;
+      const old = current.entries[key];
+      const now = Date.now();
+      const next = { ...current.entries, [key]: { missing: true as const, expires: now + PHOTO_MISSING_TTL_MS } };
+      const pruned = prunePhotoEntries(next, now);
+      if (!(await this.#persistPhotoEntriesLocked(pruned.entries, gen))) return;
+      const gone: string[] = [];
+      if (old && !old.missing && old.file) gone.push(old.file);
+      for (const removed of pruned.removed) {
+        const entry = current.entries[removed];
+        if (entry && !entry.missing && entry.file) gone.push(entry.file);
+      }
+      await this.#removePhotoFiles(gone, gen);
+    });
+  }
+
+  async #savePhoto(key: string, gen: number, bytes: Buffer, ext: string): Promise<string | null> {
+    return this.#photoLocked(async () => {
+      if (gen !== this.#photoGen) return null;
+      const current = await this.#ensurePhotoCacheLocked();
+      if (gen !== this.#photoGen) return null;
+      const dir = this.#photoDir();
+      const file = `${randomBytes(16).toString('hex')}${ext}`;
+      if (!PHOTO_FILE.test(file)) return null;
+      const final = this.#photoPath(file);
+      const tmp = join(dir, `.photo-${randomBytes(8).toString('hex')}.tmp`);
+      try {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await writeFile(tmp, bytes, { flag: 'wx', mode: 0o600 });
+        if (gen !== this.#photoGen) {
+          await rm(tmp, { force: true }).catch(() => {});
+          return null;
+        }
+        await rename(tmp, final);
+      } catch {
+        await rm(tmp, { force: true }).catch(() => {});
+        log('warn', 'saving profile photo');
+        return null;
+      }
+      if (gen !== this.#photoGen) {
+        await rm(final, { force: true }).catch(() => {});
+        return null;
+      }
+      const old = current.entries[key];
+      const now = Date.now();
+      const merged = { ...current.entries, [key]: { missing: false, file, expires: now + PHOTO_TTL_MS } };
+      const pruned = prunePhotoEntries(merged, now);
+      if (!(await this.#persistPhotoEntriesLocked(pruned.entries, gen))) {
+        if (gen === this.#photoGen) await rm(final, { force: true }).catch(() => {});
+        return null;
+      }
+      const gone: string[] = [];
+      if (old && !old.missing && old.file && old.file !== file) gone.push(old.file);
+      for (const removed of pruned.removed) {
+        const entry = current.entries[removed];
+        if (entry && !entry.missing && entry.file && entry.file !== file) gone.push(entry.file);
+      }
+      await this.#removePhotoFiles(gone, gen);
+      return gen === this.#photoGen ? final : null;
+    });
+  }
+
+  async #acquirePhotoSlot(deadline: number): Promise<boolean> {
+    if (this.#photoActive < PHOTO_MAX_CONCURRENT) {
+      this.#photoActive++;
+      return true;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      const grant = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const i = this.#photoWaiters.indexOf(grant);
+        if (i >= 0) this.#photoWaiters.splice(i, 1);
+        resolve(false);
+      }, remaining);
+      this.#photoWaiters.push(grant);
+    });
+  }
+
+  #releasePhotoSlot() {
+    const next = this.#photoWaiters.shift();
+    if (next) next();
+    else this.#photoActive = Math.max(0, this.#photoActive - 1);
+  }
+
+  #photoSocketLost(sock: WASocket): boolean {
+    return this.#sock !== sock || sock.getStatus() !== 'open';
+  }
+
+  #resetProfilePhotos(): Promise<void> {
+    this.#photoGen++;
+    for (const controller of [...this.#photoAborts]) controller.abort();
+    this.#photoAborts.clear();
+    this.#photoInflight.clear();
+    this.#photoCache = { entries: {} };
+    return this.#photoLocked(async () => {
+      try { await rm(this.#photoDir(), { recursive: true, force: true }); }
+      catch { log('warn', 'clearing profile photos'); }
+    });
+  }
+
   async logout(): R<'logout'> {
-    if (this.#sock?.getStatus() === 'open') await this.#sock.logout().catch(e => log('warn', 'logout', e));
-    if (this.#sock) await this.#forget();
+    if (this.#opening) await this.#opening.catch(e => log('warn', 'opening session', e));
+    const sock = this.#sock;
+    if (sock?.getStatus() === 'open') await sock.logout().catch(e => log('warn', 'logout', e));
+    if (this.#sock || this.#forgetting) await this.#forget().catch(e => log('error', 'forgetting session', e));
     return null;
   }
 
   async close() {
-    await this.#sock?.destroy().catch(() => {});
-    this.#auth?.close();
+    if (this.#closeTask) return this.#closeTask;
+    this.#closing = true;
+    this.#closeTask = (async () => {
+      await this.#opening?.catch(e => log('warn', 'opening session', e));
+      await this.#forgetting?.catch(e => log('warn', 'forgetting session', e));
+      const [sock, auth] = [this.#sock, this.#auth];
+      this.#sock = undefined;
+      this.#auth = undefined;
+      this.#me = undefined;
+      this.#groups.clear();
+      await sock?.destroy().catch(e => log('warn', 'destroying socket', e));
+      try { auth?.close(); } catch (e) { log('warn', 'closing session store', e); }
+    })();
+    return this.#closeTask;
   }
+}
+
+type PhotoCacheEntry = { missing: boolean; file?: string; expires: number };
+
+const PHOTO_DIR = 'profile-photos';
+const PHOTO_TTL_MS = 12 * 60 * 60 * 1000;
+const PHOTO_MISSING_TTL_MS = 5 * 60 * 1000;
+const PHOTO_TOTAL_MS = 8_000;
+const PHOTO_QUERY_MS = 5_000;
+const PHOTO_FETCH_MS = 5_000;
+const PHOTO_MAX_BYTES = 2 * 1024 * 1024;
+const PHOTO_MAX_CONCURRENT = 4;
+const PHOTO_MAX_ENTRIES = 2048;
+const PHOTO_HOST = 'pps.whatsapp.net';
+const PHOTO_TYPES: Record<string, string> = {
+  'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/webp': '.webp',
+};
+const PHOTO_FILE = /^[a-f0-9]{32}\.(?:jpg|png|webp)$/;
+const PHOTO_KEY = /^[a-f0-9]{64}$/;
+const PHOTO_JID = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}@(?:s\.whatsapp\.net|lid|g\.us)$/;
+
+function photoKey(chat: string): string {
+  return createHash('sha256').update(chat).digest('hex');
+}
+
+function isPhotoRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readPhotoEntry(value: unknown): PhotoCacheEntry | undefined {
+  if (!isPhotoRecord(value)) return undefined;
+  const expires = value.expires;
+  if (typeof expires !== 'number' || !Number.isFinite(expires) || expires <= 0) return undefined;
+  if (value.missing === true) return { missing: true, expires };
+  if (typeof value.file === 'string' && PHOTO_FILE.test(value.file)) return { missing: false, file: value.file, expires };
+  return undefined;
+}
+
+async function readPhotoIndex(dir: string): Promise<Record<string, PhotoCacheEntry>> {
+  let parsed: unknown;
+  try { parsed = JSON.parse(await readFile(join(dir, 'index.json'), 'utf8')); }
+  catch { return {}; }
+  if (!isPhotoRecord(parsed) || parsed.v !== 1 || !isPhotoRecord(parsed.entries)) return {};
+  const entries: Record<string, PhotoCacheEntry> = {};
+  for (const [key, value] of Object.entries(parsed.entries)) {
+    if (!PHOTO_KEY.test(key)) continue;
+    const entry = readPhotoEntry(value);
+    if (entry) entries[key] = entry;
+  }
+  return entries;
+}
+
+function prunePhotoEntries(entries: Record<string, PhotoCacheEntry>, now: number): { entries: Record<string, PhotoCacheEntry>; removed: string[] } {
+  const kept: Record<string, PhotoCacheEntry> = {};
+  const removed: string[] = [];
+  for (const [key, entry] of Object.entries(entries)) {
+    if (entry.expires <= now) removed.push(key);
+    else kept[key] = entry;
+  }
+  const keys = Object.keys(kept);
+  if (keys.length >= PHOTO_MAX_ENTRIES) {
+    keys.sort((a, b) => kept[a]!.expires - kept[b]!.expires);
+    while (keys.length >= PHOTO_MAX_ENTRIES) {
+      const key = keys.shift()!;
+      removed.push(key);
+      delete kept[key];
+    }
+  }
+  return { entries: kept, removed };
+}
+
+async function isPhotoFile(path: string): Promise<boolean> {
+  try {
+    const info = await stat(path);
+    return info.isFile() && info.size > 0;
+  } catch { return false; }
+}
+
+function photoUrl(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 8192 || /[\s\\\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error('unexpected profile photo URL');
+  }
+  let url: URL;
+  try { url = new URL(raw); }
+  catch { throw new Error('unexpected profile photo URL'); }
+  if (url.protocol !== 'https:' || url.hostname !== PHOTO_HOST || url.port !== '' || url.username !== '' || url.password !== '') {
+    throw new Error('unexpected profile photo URL');
+  }
+  return url.toString();
+}
+
+function isPhotoDenied(error: unknown): boolean {
+  const looksDenied = (message: string) => /item[-_ ]?not[-_ ]?found|not[-_ ]?found|not[-_ ]?authori[sz]ed|unauthori[sz]ed|forbidden|denied|no profile|profile picture.*(?:missing|unavailable)/.test(message.toLowerCase());
+  if (typeof error === 'string') return looksDenied(error);
+  if (typeof error !== 'object' || error === null) return false;
+  const e = error as {
+    message?: unknown; data?: unknown; code?: unknown; statusCode?: unknown;
+    output?: { statusCode?: unknown; payload?: { code?: unknown } };
+  };
+  for (const code of [e.data, e.code, e.statusCode, e.output?.statusCode, e.output?.payload?.code]) {
+    if (code === 401 || code === 403 || code === 404 || code === '401' || code === '403' || code === '404') return true;
+  }
+  return typeof e.message === 'string' && looksDenied(e.message);
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      try { onTimeout?.(); } catch {}
+      reject(new Error('profile photo timed out'));
+    }, Math.max(1, ms));
+  });
+  return Promise.race([promise, limit]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error('profile photo reset'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error('profile photo reset'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      error => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
+
+function photoHeader(headers: unknown, name: string): string | null {
+  if (headers && typeof (headers as { get?: unknown }).get === 'function') {
+    return (headers as { get: (n: string) => string | null }).get(name);
+  }
+  if (headers && typeof headers === 'object') {
+    const record = headers as Record<string, unknown>;
+    const key = Object.keys(record).find(k => k.toLowerCase() === name);
+    const value = key ? record[key] : undefined;
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  }
+  return null;
+}
+
+async function readPhotoBody(res: Response, max: number): Promise<Buffer> {
+  const body = res.body as (ReadableStream<Uint8Array> & AsyncIterable<Uint8Array>) | null | undefined;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const add = (chunk: Uint8Array) => {
+    total += chunk.byteLength;
+    if (total > max) throw new Error('profile photo exceeds size limit');
+    chunks.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+  };
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) add(value);
+      }
+    } catch (e) {
+      try { await reader.cancel(); } catch {}
+      if (e instanceof Error && e.message.includes('profile photo')) throw e;
+      throw new Error('profile photo download failed');
+    }
+  } else if (body && typeof body[Symbol.asyncIterator] === 'function') {
+    for await (const chunk of body) {
+      if (!(chunk instanceof Uint8Array)) throw new Error('profile photo download failed');
+      add(chunk);
+    }
+  } else if (typeof res.arrayBuffer === 'function') {
+    const data = await res.arrayBuffer();
+    if (data.byteLength > max) throw new Error('profile photo exceeds size limit');
+    add(new Uint8Array(data));
+  } else {
+    throw new Error('profile photo download failed');
+  }
+  if (!total) throw new Error('profile photo empty');
+  return Buffer.concat(chunks, total);
 }

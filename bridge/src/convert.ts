@@ -16,7 +16,18 @@ export const muteSeconds = (v: Num): number => {
 export const status = (s: number | null | undefined, fallback: Status = 2): Status =>
   s == null ? fallback : (Math.min(4, Math.max(0, s)) as Status);
 
-const media = (m: { mimetype?: string | null; fileLength?: Num; fileName?: string | null; width?: number | null; height?: number | null; seconds?: number | null }): Media => {
+interface MediaFields {
+  mimetype?: string | null;
+  fileLength?: Num;
+  fileName?: string | null;
+  width?: number | null;
+  height?: number | null;
+  seconds?: number | null;
+  caption?: string | null;
+  contextInfo?: proto.IContextInfo | null;
+}
+
+const media = (m: MediaFields): Media => {
   const out: Media = {};
   if (m.mimetype) out.mime = m.mimetype;
   if (m.fileName) out.name = m.fileName;
@@ -27,36 +38,234 @@ const media = (m: { mimetype?: string | null; fileLength?: Num; fileName?: strin
   return out;
 };
 
-interface Body { kind: Kind; text: string; media?: Media; context?: proto.IContextInfo | null }
+type Context = proto.IContextInfo | null | undefined;
 
-/** Undefined for messages that are not shown: reactions, edits, key exchange and the like. */
-export function body(content: WAMessageContent | null | undefined): Body | undefined {
+export interface Body { kind: Kind; text: string; media?: Media; context?: Context }
+
+/** Actual visible text, kept separate from fallback labels and action payloads. */
+const textOf = (...parts: Array<string | null | undefined>): string =>
+  parts.filter((s): s is string => typeof s === 'string' && s.trim() !== '').join('\n');
+
+const withContext = (b: Body, context: Context): Body => (context ? { ...b, context } : b);
+
+const mediaBody = (kind: Kind, m: MediaFields, fallback?: Context): Body => {
+  const context = m.contextInfo ?? fallback;
+  const text = kind === 'audio' || kind === 'voice' || kind === 'sticker' ? '' : (m.caption ?? '');
+  const b: Body = { kind, text, media: media(m) };
+  return withContext(b, context);
+};
+
+const locationBody = (
+  place: { degreesLatitude?: number | null; degreesLongitude?: number | null; contextInfo?: Context },
+  fallback?: Context,
+): Body => {
+  const b: Body = { kind: 'location', text: `${place.degreesLatitude ?? 0}, ${place.degreesLongitude ?? 0}` };
+  return withContext(b, place.contextInfo ?? fallback);
+};
+
+/** Labels used when a quote has no actual text to show. */
+const LABEL: Partial<Record<Kind, string>> = {
+  image: 'Photo', video: 'Video', audio: 'Audio', voice: 'Voice message', document: 'Document',
+  sticker: 'Sticker', location: 'Location', contact: 'Contact', poll: 'Poll',
+  deleted: 'This message was deleted', unsupported: 'Open WhatsApp on your phone to see this message',
+};
+
+export const label = (kind: Kind): string => LABEL[kind] ?? 'Message';
+
+function interactiveText(msg: proto.Message.IInteractiveMessage, depth: number): string {
+  const own = textOf(msg.header?.title, msg.header?.subtitle, msg.body?.text, msg.footer?.text, msg.bloksWidget?.fallback);
+  if (depth >= 8) return own;
+  const cards: string[] = [];
+  for (const card of msg.carouselMessage?.cards ?? []) {
+    if (!card) continue;
+    const text = interactiveText(card, depth + 1);
+    if (text.trim()) cards.push(text);
+  }
+  return [own, ...cards].filter(s => s.trim() !== '').join('\n');
+}
+
+function interactiveMedia(msg: proto.Message.IInteractiveMessage, fallback: Context, depth: number): Body | undefined {
+  const h = msg.header;
+  const context = msg.contextInfo ?? fallback;
+  if (h?.imageMessage) return mediaBody('image', h.imageMessage, context);
+  if (h?.videoMessage) return mediaBody('video', h.videoMessage, context);
+  if (h?.documentMessage) return mediaBody('document', h.documentMessage, context);
+  if (h?.locationMessage) return locationBody(h.locationMessage, context);
+  if (depth >= 8) return undefined;
+  for (const card of msg.carouselMessage?.cards ?? []) {
+    if (!card) continue;
+    const b = interactiveMedia(card, context, depth + 1);
+    if (b) return b;
+  }
+  return undefined;
+}
+
+function hsmText(hsm: proto.Message.IHighlyStructuredMessage | null | undefined, depth: number): string {
+  if (!hsm?.hydratedHsm || depth >= 8) return '';
+  return templateText(hsm.hydratedHsm, depth + 1);
+}
+
+function templateText(template: proto.Message.ITemplateMessage, depth: number): string {
+  if (depth >= 8) return '';
+  for (const hydrated of [template.hydratedTemplate, template.hydratedFourRowTemplate]) {
+    if (!hydrated) continue;
+    const text = textOf(hydrated.hydratedTitleText, hydrated.hydratedContentText, hydrated.hydratedFooterText);
+    if (text) return text;
+  }
+  if (template.interactiveMessageTemplate) {
+    const text = interactiveText(template.interactiveMessageTemplate, depth);
+    if (text) return text;
+  }
+  const four = template.fourRowTemplate;
+  if (four) {
+    const content = hsmText(four.content, depth) || hsmText(four.highlyStructuredMessage, depth);
+    const footer = hsmText(four.footer, depth);
+    const text = textOf(content, footer);
+    if (text) return text;
+  }
+  return '';
+}
+
+function templateMedia(template: proto.Message.ITemplateMessage, depth: number): Body | undefined {
+  if (depth >= 8) return undefined;
+  const context = template.contextInfo ?? template.interactiveMessageTemplate?.contextInfo;
+  for (const hydrated of [template.hydratedTemplate, template.hydratedFourRowTemplate]) {
+    if (!hydrated) continue;
+    if (hydrated.imageMessage) return mediaBody('image', hydrated.imageMessage, context);
+    if (hydrated.videoMessage) return mediaBody('video', hydrated.videoMessage, context);
+    if (hydrated.documentMessage) return mediaBody('document', hydrated.documentMessage, context);
+    if (hydrated.locationMessage) return locationBody(hydrated.locationMessage, context);
+  }
+  if (template.interactiveMessageTemplate) {
+    const b = interactiveMedia(template.interactiveMessageTemplate, context, depth);
+    if (b) return b;
+  }
+  const four = template.fourRowTemplate;
+  if (four) {
+    if (four.imageMessage) return mediaBody('image', four.imageMessage, context);
+    if (four.videoMessage) return mediaBody('video', four.videoMessage, context);
+    if (four.documentMessage) return mediaBody('document', four.documentMessage, context);
+    if (four.locationMessage) return locationBody(four.locationMessage, context);
+  }
+  return undefined;
+}
+
+function pollBody(poll: { name?: string | null; contextInfo?: Context }): Body {
+  return withContext({ kind: 'poll', text: poll.name ?? '' }, poll.contextInfo);
+}
+
+function convert(content: WAMessageContent | null | undefined, depth: number): Body | undefined {
   const m = normalizeMessageContent(content);
   if (!m) return undefined;
-  if (m.conversation) return { kind: 'text', text: m.conversation };
-  if (m.extendedTextMessage) return { kind: 'text', text: m.extendedTextMessage.text ?? '', context: m.extendedTextMessage.contextInfo };
-  if (m.imageMessage) return { kind: 'image', text: m.imageMessage.caption ?? '', media: media(m.imageMessage), context: m.imageMessage.contextInfo };
+  if (typeof m.conversation === 'string') return { kind: 'text', text: m.conversation };
+  if (m.extendedTextMessage) {
+    return withContext({ kind: 'text', text: m.extendedTextMessage.text ?? '' }, m.extendedTextMessage.contextInfo);
+  }
+  if (m.imageMessage) return mediaBody('image', m.imageMessage);
   const video = m.videoMessage ?? m.ptvMessage;
-  if (video) return { kind: 'video', text: video.caption ?? '', media: media(video), context: video.contextInfo };
-  if (m.audioMessage) return { kind: m.audioMessage.ptt ? 'voice' : 'audio', text: '', media: media(m.audioMessage), context: m.audioMessage.contextInfo };
-  if (m.documentMessage) return { kind: 'document', text: m.documentMessage.caption ?? '', media: media(m.documentMessage), context: m.documentMessage.contextInfo };
-  if (m.stickerMessage) return { kind: 'sticker', text: '', media: media(m.stickerMessage), context: m.stickerMessage.contextInfo };
+  if (video) return mediaBody('video', video);
+  if (m.audioMessage) return mediaBody(m.audioMessage.ptt ? 'voice' : 'audio', m.audioMessage);
+  if (m.documentMessage) return mediaBody('document', m.documentMessage);
+  if (m.stickerMessage) return mediaBody('sticker', m.stickerMessage);
   const place = m.locationMessage ?? m.liveLocationMessage;
-  if (place) return { kind: 'location', text: `${place.degreesLatitude ?? 0}, ${place.degreesLongitude ?? 0}`, context: place.contextInfo };
-  if (m.contactMessage) return { kind: 'contact', text: m.contactMessage.displayName ?? '', context: m.contactMessage.contextInfo };
-  if (m.contactsArrayMessage) return { kind: 'contact', text: m.contactsArrayMessage.displayName ?? '' };
-  const poll = m.pollCreationMessage ?? m.pollCreationMessageV2 ?? m.pollCreationMessageV3;
-  if (poll) return { kind: 'poll', text: poll.name ?? '', context: poll.contextInfo };
-  if (m.protocolMessage || m.reactionMessage || m.encReactionMessage || m.pollUpdateMessage || m.keepInChatMessage || m.pinInChatMessage) return undefined;
+  if (place) return locationBody(place);
+  if (m.contactMessage) {
+    return withContext({ kind: 'contact', text: m.contactMessage.displayName ?? '' }, m.contactMessage.contextInfo);
+  }
+  if (m.contactsArrayMessage) {
+    return withContext({ kind: 'contact', text: m.contactsArrayMessage.displayName ?? '' }, m.contactsArrayMessage.contextInfo);
+  }
+
+  if (m.templateMessage) {
+    const template = m.templateMessage;
+    const context = template.contextInfo ?? template.interactiveMessageTemplate?.contextInfo;
+    const text = templateText(template, depth);
+    if (text) return withContext({ kind: 'text', text }, context);
+    const media = templateMedia(template, depth);
+    if (media) return media;
+    return { kind: 'unsupported', text: '' };
+  }
+
+  if (m.interactiveMessage) {
+    const interactive = m.interactiveMessage;
+    const text = interactiveText(interactive, depth);
+    if (text) return withContext({ kind: 'text', text }, interactive.contextInfo);
+    const media = interactiveMedia(interactive, interactive.contextInfo, depth);
+    if (media) return media;
+    return { kind: 'unsupported', text: '' };
+  }
+
+  if (m.commentMessage) {
+    const inner = m.commentMessage.message;
+    if (inner) {
+      const b = convert(inner, depth + 1);
+      if (b) return b;
+    }
+    return { kind: 'unsupported', text: '' };
+  }
+
+  // Replies to buttons, lists, templates and native flows are actual user text.
+  // Selected ids and paramsJson are action payloads, not display text.
+  if (m.buttonsResponseMessage) {
+    const res = m.buttonsResponseMessage;
+    return withContext({ kind: 'text', text: textOf(res.selectedDisplayText) }, res.contextInfo);
+  }
+  if (m.templateButtonReplyMessage) {
+    const res = m.templateButtonReplyMessage;
+    return withContext({ kind: 'text', text: textOf(res.selectedDisplayText) }, res.contextInfo);
+  }
+  if (m.listResponseMessage) {
+    const res = m.listResponseMessage;
+    return withContext({ kind: 'text', text: textOf(res.title, res.description) }, res.contextInfo);
+  }
+  if (m.interactiveResponseMessage) {
+    const res = m.interactiveResponseMessage;
+    return withContext({ kind: 'text', text: textOf(res.body?.text) }, res.contextInfo);
+  }
+
+  if (m.listMessage) {
+    const list = m.listMessage;
+    return withContext({ kind: 'text', text: textOf(list.title, list.description, list.footerText) }, list.contextInfo);
+  }
+
+  if (m.buttonsMessage) {
+    const buttons = m.buttonsMessage;
+    const context = buttons.contextInfo;
+    const text = textOf(buttons.text, buttons.contentText, buttons.footerText);
+    if (text) return withContext({ kind: 'text', text }, context);
+    if (buttons.imageMessage) return mediaBody('image', buttons.imageMessage, context);
+    if (buttons.videoMessage) return mediaBody('video', buttons.videoMessage, context);
+    if (buttons.documentMessage) return mediaBody('document', buttons.documentMessage, context);
+    if (buttons.locationMessage) return locationBody(buttons.locationMessage, context);
+    return { kind: 'unsupported', text: '' };
+  }
+
+  const snapshot = m.pollResultSnapshotMessage ?? m.pollResultSnapshotMessageV3;
+  if (snapshot) return pollBody(snapshot);
+  const poll = m.pollCreationMessage ?? m.pollCreationMessageV2 ?? m.pollCreationMessageV3
+    ?? m.pollCreationMessageV5 ?? m.pollCreationMessageV6;
+  if (poll) return pollBody(poll);
+  const pollV4 = m.pollCreationMessageV4?.message;
+  if (pollV4) {
+    if (depth >= 8) return { kind: 'unsupported', text: '' };
+    return convert(pollV4, depth + 1) ?? { kind: 'unsupported', text: '' };
+  }
+
+  if (m.albumMessage) return { kind: 'text', text: 'Media album · Open WhatsApp on your phone to view' };
+  if (m.lottieStickerMessage) return { kind: 'text', text: 'Animated sticker · Open WhatsApp on your phone to view' };
+
+  if (m.protocolMessage || m.reactionMessage || m.encReactionMessage || m.pollUpdateMessage
+    || m.keepInChatMessage || m.pinInChatMessage || m.encCommentMessage || m.pollAddOptionMessage
+    || m.secretEncryptedMessage) return undefined;
   const type = getContentType(m);
   if (!type || type === 'senderKeyDistributionMessage' || type === 'messageContextInfo') return undefined;
   return { kind: 'unsupported', text: '' };
 }
 
-const LABEL: Partial<Record<Kind, string>> = {
-  image: 'Photo', video: 'Video', audio: 'Audio', voice: 'Voice message', document: 'Document',
-  sticker: 'Sticker', location: 'Location', contact: 'Contact', poll: 'Poll',
-};
+/** Undefined for messages that are not shown: reactions, edits, key exchange and the like. */
+export function body(content: WAMessageContent | null | undefined): Body | undefined {
+  return convert(content, 0);
+}
 
 export function message(m: WAMessage, chat: string, id: (jid: string) => string, me: string | undefined): Message | undefined {
   if (!m.key.id) return undefined;
@@ -75,7 +284,7 @@ export function message(m: WAMessage, chat: string, id: (jid: string) => string,
   const c = b.context;
   if (c?.stanzaId && c.quotedMessage) {
     const q = body(c.quotedMessage);
-    const quote: Quote = { id: c.stanzaId, text: q ? q.text || LABEL[q.kind] || 'Message' : 'Message' };
+    const quote: Quote = { id: c.stanzaId, text: q ? q.text || label(q.kind) : 'Message' };
     if (c.participant) quote.sender = id(jidNormalizedUser(c.participant));
     out.quote = quote;
   }

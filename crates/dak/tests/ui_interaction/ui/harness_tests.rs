@@ -1,0 +1,435 @@
+//! End-to-end interactions driven through the real iced widget tree.
+//!
+//! Coordinates are never hard-coded: labels are found through iced's layout
+//! operation and clicked at their laid-out positions. The only derived point is
+//! the round jump-to-latest button (bottom-right of the thread viewport), which
+//! has no text; it is computed from the live thread scrollable bounds.
+
+use super::*;
+
+fn assert_close(actual: f32, expected: f32, tolerance: f32, what: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{what}: expected {expected:.2} ± {tolerance:.2}, got {actual:.2}"
+    );
+}
+
+fn take_matching<T>(items: Vec<T>, pred: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
+    items.into_iter().partition(|item| pred(item))
+}
+
+#[test]
+fn boots_linked_offline_with_synthetic_chats() {
+    let mut h = Harness::new();
+
+    // Two chats have unread messages (1 + 2), so the window title says (2).
+    assert_eq!(h.title(), "(2) Dak");
+    assert!(h.thread_chat().is_none(), "no chat should be open at boot");
+    assert!(h.has_text("Aarav Short", Scope::List));
+    assert!(h.has_text("Meera Long", Scope::List));
+    assert!(h.has_text("Kiran Unread", Scope::List));
+    // Starting up is not an outage: nothing is said at first.
+    assert!(!h.has_text("No connection", Scope::Window) && !h.has_text("Connecting…", Scope::Window));
+    let outage = h.app().outage;
+    h.system(Message::StillDown { outage, notice: Notice::Connecting });
+    assert!(h.has_text("Connecting…", Scope::Window));
+    h.system(Message::StillDown { outage: outage + 1, notice: Notice::Offline });
+    assert!(!h.has_text("No connection", Scope::Window), "a timer from another outage is ignored");
+    h.system(Message::StillDown { outage, notice: Notice::Offline });
+    assert!(h.has_text("No connection", Scope::Window) && h.has_text("Retry", Scope::Window));
+    assert!(h.has_text("short message 4", Scope::List));
+    assert!(h.has_text("long message 180", Scope::List));
+}
+
+#[test]
+fn opens_short_chat_focuses_composer_and_sends_a_message() {
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+
+    assert_eq!(h.thread_chat(), Some(SHORT_ID), "{}", h.diagnostics());
+    assert_eq!(h.thread_len(), SHORT_TOTAL);
+    assert_eq!(h.thread_limit(), PAGE);
+    assert!(h.focused(COMPOSER), "opening a chat must focus the composer");
+    assert!(h.has_text("short message 1", Scope::Thread));
+    assert!(h.has_text("short message 4", Scope::Thread));
+    assert!(!h.has_text("long message 180", Scope::Thread));
+    assert_eq!(h.title(), "(2) Dak", "the other chats' unread counts are still in the title");
+
+    let commands = h.take_commands();
+    let (reads, rest) = take_matching(commands, |c| matches!(c, Command::Read { chat } if chat == SHORT_ID));
+    assert_eq!(reads.len(), 1, "opening a focused chat asks the engine to mark it read");
+    assert!(rest.is_empty(), "unexpected commands on open: {rest:?}");
+
+    // Real text-editor key events, then Enter to submit.
+    h.type_text("hello from short");
+    assert_eq!(h.composer_text(), "hello from short");
+    h.press_enter();
+    assert_eq!(h.composer_text(), "", "sending clears the composer");
+
+    let commands = h.take_commands();
+    let (sends, rest) = take_matching(commands, |c| {
+        matches!(c, Command::Send { chat, text, quote: None } if chat == SHORT_ID && text == "hello from short")
+    });
+    assert_eq!(sends.len(), 1, "Enter should send the typed text to the open chat");
+    // Typing also announced "typing…" to the bridge; nothing else should be here.
+    assert!(
+        rest.iter().all(|c| matches!(c, Command::Typing { chat, active: true } if chat == SHORT_ID)),
+        "unexpected commands after submit: {rest:?}"
+    );
+}
+
+#[test]
+fn switches_between_long_and_short_chats_with_drafts_and_fresh_scroll() {
+    let mut h = Harness::new();
+
+    h.click_text("Meera Long", Scope::List);
+    assert_eq!(h.thread_chat(), Some(LONG_ID), "{}", h.diagnostics());
+    assert_eq!(h.thread_len(), PAGE, "a long chat opens with its newest page");
+    assert_eq!(h.thread_limit(), PAGE);
+    assert!(h.has_text("long message 180", Scope::Thread));
+    assert!(!h.has_text("long message 001", Scope::Thread));
+    let sv = h.thread_scroll().expect("thread scroll state");
+    assert!(!sv.show_jump && sv.following && sv.gap <= 0.5, "{sv:?}");
+    let view = h.thread_scrollable();
+    assert_close(view.translation.y, view.overflow().y, 1.0, "long chat opens pinned at newest");
+    assert!(h.focused(COMPOSER));
+
+    // Type an unsent draft in the long chat.
+    h.type_text("unsent long draft");
+    assert_eq!(h.composer_text(), "unsent long draft");
+
+    // Scroll the long chat far up (loads an older page and offers jump).
+    h.wheel(view::THREAD, 400.0, 0.0);
+    assert!(h.thread_len() > PAGE, "wheel to the top should paginate");
+    assert!(h.thread_scroll().unwrap().show_jump);
+    assert!(!h.has_text("long message 180", Scope::Thread));
+
+    // Switch to the short chat: different messages, no leaked draft, and a
+    // fresh page.
+    h.click_text("Aarav Short", Scope::List);
+    assert_eq!(h.thread_chat(), Some(SHORT_ID), "{}", h.diagnostics());
+    assert_eq!(h.thread_len(), SHORT_TOTAL);
+    assert_eq!(h.composer_text(), "", "a draft must not leak to another chat");
+    assert!(h.has_text("short message 1", Scope::Thread));
+    assert!(!h.has_text("long message 180", Scope::Thread));
+    assert!(h.focused(COMPOSER), "switching chats must focus the composer again");
+    assert!(!h.thread_scroll().unwrap().show_jump);
+
+    // Back to the long chat: draft restored, newest page re-loaded at bottom.
+    h.click_text("Meera Long", Scope::List);
+    assert_eq!(h.thread_chat(), Some(LONG_ID), "{}", h.diagnostics());
+    assert_eq!(h.composer_text(), "unsent long draft");
+    assert_eq!(h.thread_len(), PAGE, "re-opening resets the loaded window");
+    assert!(!h.has_text("long message 061", Scope::Thread));
+    assert!(h.has_text("long message 180", Scope::Thread), "re-opened chat must show the newest page");
+    let view = h.thread_scrollable();
+    assert_close(view.translation.y, view.overflow().y, 1.0, "re-opened chat must open pinned at newest");
+    let sv = h.thread_scroll().expect("thread scroll state");
+    assert!(!sv.show_jump && sv.following && sv.gap <= 0.5, "re-open left above newest: {sv:?}");
+}
+
+/// Known product regression this harness found:
+/// after opening a long chat, switching to a short chat and switching back,
+/// the first wheel-up is swallowed as a "stale" viewport report and snaps back
+/// to the newest message. It happens because the fresh `Thread` starts with
+/// `settling = true`, but iced's scrollable suppresses `on_scroll` when the
+/// viewport is identical to its last report, so `settling` never clears.
+#[test]
+fn reopened_long_chat_accepts_the_first_wheel_up() {
+    let mut h = Harness::new();
+    h.click_text("Meera Long", Scope::List);
+    assert!(h.has_text("long message 180", Scope::Thread));
+    h.click_text("Aarav Short", Scope::List);
+    assert_eq!(h.thread_chat(), Some(SHORT_ID));
+    h.click_text("Meera Long", Scope::List);
+    assert_eq!(h.thread_chat(), Some(LONG_ID));
+    assert!(h.has_text("long message 180", Scope::Thread));
+    // Iced may omit a passive viewport report. The first real wheel gesture
+    // still has to scroll, even if the thread is marked as settling.
+    h.wheel(view::THREAD, 400.0, 0.0);
+    assert!(h.thread_scroll().unwrap().show_jump, "first wheel up after switching back was swallowed: {}", h.diagnostics());
+    assert!(h.thread_len() > PAGE, "first wheel up after switching back should paginate: {}", h.diagnostics());
+}
+
+#[test]
+fn long_chat_wheel_up_paginates_keeps_position_and_jump_latest_returns() {
+    let mut h = Harness::new();
+    h.click_text("Meera Long", Scope::List);
+    assert_eq!(h.thread_chat(), Some(LONG_ID));
+    assert_eq!(h.thread_len(), 60);
+    assert_eq!(h.thread_limit(), 60);
+    assert_eq!(h.thread_first(), Some("long message 121"));
+    assert!(h.has_text("long message 180", Scope::Thread));
+    assert!(!h.has_text("long message 121", Scope::Thread));
+
+    let initial = h.thread_scrollable();
+    let initial_overflow = initial.overflow().y;
+    assert!(initial_overflow > 1000.0, "synthetic long chat should overflow: {initial:?}");
+    assert_close(initial.translation.y, initial_overflow, 1.0, "initial bottom");
+
+    // First wheel to the oldest loaded message: loads page 2 and anchors the
+    // same visible messages in place.
+    h.wheel(view::THREAD, 400.0, 0.0);
+    assert_eq!(h.thread_len(), 120, "{}", h.diagnostics());
+    assert_eq!(h.thread_limit(), 120);
+    assert_eq!(h.thread_first(), Some("long message 061"));
+    let sv = h.thread_scroll().expect("scroll state");
+    assert!(sv.show_jump, "reading older messages must offer jump-to-latest");
+    assert!(!sv.following, "reading older messages must stop following new arrivals");
+    assert!(h.has_text("long message 121", Scope::Thread), "{}", h.diagnostics());
+    assert!(!h.has_text("long message 101", Scope::Thread), "window jumped instead of anchoring: {}", h.diagnostics());
+    assert!(!h.has_text("long message 180", Scope::Thread));
+    let after_first = h.thread_scrollable();
+    let new_overflow = after_first.overflow().y;
+    assert!(new_overflow > initial_overflow + 1000.0);
+    // With anchor_bottom, translation = overflow - distance_from_bottom.
+    // Keeping the reading position means distance_from_bottom stays equal to
+    // the old overflow, so the top edge moves down by the newly prepended height.
+    assert_close(
+        after_first.translation.y,
+        new_overflow - initial_overflow,
+        2.0,
+        "older page should keep the same messages in view",
+    );
+
+    // Second wheel to the top of the now-loaded window loads the final page.
+    h.wheel(view::THREAD, 400.0, 0.0);
+    assert_eq!(h.thread_len(), LONG_TOTAL, "{}", h.diagnostics());
+    assert_eq!(h.thread_limit(), LONG_TOTAL);
+    assert_eq!(h.thread_first(), Some("long message 001"));
+    assert!(h.thread_scroll().unwrap().show_jump);
+    assert!(h.has_text("long message 061", Scope::Thread), "{}", h.diagnostics());
+    assert!(!h.has_text("long message 001", Scope::Thread), "window jumped instead of anchoring: {}", h.diagnostics());
+    let after_second = h.thread_scrollable();
+    assert!(after_second.overflow().y > new_overflow + 1000.0);
+
+    // The floating jump-to-latest button is found from the live thread bounds.
+    let jump_point = h.jump_latest_point();
+    let thread_bounds = h.thread_scrollable().bounds;
+    assert!(thread_bounds.contains(jump_point), "derived jump point must be inside the thread viewport");
+
+    // An ordinary click on the button must reach JumpLatest (not a message).
+    h.click_jump_latest();
+    assert_eq!(h.thread_chat(), Some(LONG_ID), "jump button must not change chats");
+    let sv = h.thread_scroll().expect("scroll state after jump");
+    assert!(!sv.show_jump, "jump-to-latest must hide the button: {sv:?}");
+    assert!(sv.following, "jump-to-latest must resume following");
+    assert_close(sv.gap, 0.0, 1.0, "jump-to-latest must land at the newest message");
+    assert!(h.has_text("long message 180", Scope::Thread), "{}", h.diagnostics());
+    assert_eq!(h.thread_len(), LONG_TOTAL, "jump must not discard the loaded history");
+    let at_bottom = h.thread_scrollable();
+    assert_close(at_bottom.translation.y, at_bottom.overflow().y, 1.0, "jump-to-latest visual bottom");
+    assert!(!h.has_text("long message 061", Scope::Thread));
+
+    // A short scroll up offers jump again; since all history is loaded it must
+    // not paginate. Clicking jump returns to the newest message once more.
+    h.wheel(view::THREAD, 8.0, 0.0);
+    let sv = h.thread_scroll().expect("scroll state after small wheel");
+    assert!(sv.show_jump, "scrolling up should show jump-to-latest: {sv:?}");
+    assert!(!sv.following);
+    assert_eq!(h.thread_len(), LONG_TOTAL, "no more pages to load");
+    assert_eq!(h.thread_limit(), LONG_TOTAL);
+    h.click_jump_latest();
+    let sv = h.thread_scroll().expect("scroll state after second jump");
+    assert!(!sv.show_jump && sv.following, "{sv:?}");
+    assert!(h.has_text("long message 180", Scope::Thread));
+}
+
+#[test]
+fn chat_menu_opens_by_right_click_dismisses_without_click_through_and_runs_actions() {
+    let mut h = Harness::new();
+
+    // Right-click a chat row: the real mouse_area opens the Chat menu.
+    h.right_click_text("Meera Long", Scope::List);
+    assert!(
+        matches!(&h.app().menu, Some(Menu::Chat { id, .. }) if id == LONG_ID),
+        "right-click should open the chat menu: {:?}",
+        h.app().menu
+    );
+    assert!(h.thread_chat().is_none(), "opening a menu must not open the chat");
+    for label in ["Pin", "Archive", "Mute for 8 hours", "Mark read"] {
+        assert!(h.has_text(label, Scope::Window), "chat menu should show {label:?}");
+    }
+
+    // Clicking the avatar area of another row (left of the popup) must hit the
+    // full-window dismiss layer, not the chat row underneath.
+    let avatar = h.avatar_point("Aarav Short");
+    h.click(avatar);
+    assert!(h.app().menu.is_none(), "clicking outside should dismiss the menu");
+    assert!(h.thread_chat().is_none(), "click-through opened a chat under the dismiss layer");
+
+    // The same point now opens the chat, proving the dismiss test was meaningful.
+    h.click(avatar);
+    assert_eq!(h.thread_chat(), Some(SHORT_ID), "{}", h.diagnostics());
+
+    // Escape closes an open menu first and leaves the chat open.
+    h.right_click_text("Kiran Unread", Scope::List);
+    assert!(matches!(h.app().menu, Some(Menu::Chat { .. })));
+    h.press_escape();
+    assert!(h.app().menu.is_none(), "Escape should dismiss the open menu");
+    assert_eq!(h.thread_chat(), Some(SHORT_ID), "Escape dismissed the menu, not the chat");
+    h.take_commands();
+
+    // Menu item click: Pin, sent as a Flag command, closes the menu and keeps
+    // the chat open.
+    h.right_click_text("Aarav Short", Scope::List);
+    assert!(h.has_text("Close chat", Scope::Window), "active chat menu should offer Close chat");
+    h.click_text("Pin", Scope::Window);
+    assert!(h.app().menu.is_none(), "choosing a menu item should close the menu");
+    let commands = h.take_commands();
+    let (flags, rest) = take_matching(commands, |c| {
+        matches!(c, Command::Flag { chat, flag: Flag::Pinned(true) } if chat == SHORT_ID)
+    });
+    assert_eq!(flags.len(), 1, "Pin should send Command::Flag(Pinned(true)); got {rest:?}");
+    assert!(rest.is_empty(), "unexpected commands after Pin: {rest:?}");
+    assert_eq!(h.thread_chat(), Some(SHORT_ID));
+
+    // Close chat from the same menu.
+    h.right_click_text("Aarav Short", Scope::List);
+    h.click_text("Close chat", Scope::Window);
+    assert!(h.thread_chat().is_none(), "Close chat should close the thread");
+    assert!(h.app().menu.is_none());
+
+    // Message menu via right-click on a real message label.
+    h.click_text("Aarav Short", Scope::List);
+    h.right_click_text("short message 2", Scope::Thread);
+    assert!(
+        matches!(&h.app().menu, Some(Menu::Message(id)) if id == "short-002"),
+        "right-click a message opens its menu: {:?}",
+        h.app().menu
+    );
+    assert!(h.has_text("Reply", Scope::Window));
+    assert!(h.has_text("Copy", Scope::Window));
+    assert!(!h.has_text("Mute for 8 hours", Scope::Window), "message menu must not contain chat actions");
+
+    h.click_text("Reply", Scope::Window);
+    assert!(h.app().menu.is_none());
+    assert!(h.has_reply(), "Reply should set the reply bar");
+    h.press_escape();
+    assert!(!h.has_reply(), "Escape should clear a pending reply before closing the chat");
+    assert_eq!(h.thread_chat(), Some(SHORT_ID), "chat stays open after clearing reply");
+
+    // Copy returns a clipboard task; the harness executes it and we assert the
+    // exact message text reached the clipboard.
+    h.right_click_text("short message 2", Scope::Thread);
+    h.click_text("Copy", Scope::Window);
+    assert!(h.app().menu.is_none());
+    assert_eq!(h.clipboard_text().as_deref(), Some("short message 2"));
+    h.take_commands();
+
+    // Double-clicking beside a message replies to it; on the bubble it does not.
+    h.double_click_from_text("short message 2", 0.0);
+    assert!(!h.has_reply(), "a double-click on the bubble is not a reply");
+    h.click_beside("short message 2");
+    assert!(!h.has_reply(), "one click is not a reply");
+    h.double_click_beside("short message 2");
+    assert!(h.has_reply(), "a double-click beside the message replies to it");
+    h.press_escape();
+    h.take_commands();
+
+    // Actions on the message reach the engine with this message's id.
+    h.right_click_text("short message 2", Scope::Thread);
+    h.click_text("Star", Scope::Window);
+    h.right_click_text("short message 2", Scope::Thread);
+    h.click_text("Pin", Scope::Window);
+    h.right_click_text("short message 2", Scope::Thread);
+    h.click_text("Delete", Scope::Window);
+    assert!(h.has_text("Delete message?", Scope::Window), "deleting asks first");
+    h.click_text("Delete for me", Scope::Window);
+    assert!(h.app().menu.is_none());
+    h.right_click_text("short message 2", Scope::Thread);
+    h.click_text("Forward", Scope::Window);
+    assert!(h.has_text("Forward to", Scope::Window));
+    h.press_escape();
+    assert!(h.app().menu.is_none(), "Escape closes the forward picker");
+    assert_eq!(h.thread_chat(), Some(SHORT_ID));
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Star { id, starred: true, .. } if id == "short-002")), "{sent:?}");
+    assert!(sent.iter().any(|c| matches!(c, Command::Pin { id, pinned: true, .. } if id == "short-002")), "{sent:?}");
+    assert!(sent.iter().any(|c| matches!(c, Command::Remove { id, everyone: false, .. } if id == "short-002")), "{sent:?}");
+    assert!(!sent.iter().any(|c| matches!(c, Command::Forward { .. })));
+}
+
+#[test]
+fn app_menu_settings_search_and_logout_confirmation() {
+    let mut h = Harness::new();
+
+    // App menu (opened from the header's icon button in the app; the icon has
+    // no text, so the equivalent state transition is injected here).
+    h.system(Message::Menu(Some(Menu::App)));
+    assert_eq!(h.app().menu, Some(Menu::App));
+    assert!(h.has_text("Settings", Scope::Window));
+    h.press_escape();
+    assert!(h.app().menu.is_none());
+
+    h.system(Message::Menu(Some(Menu::App)));
+    h.click_text("Settings", Scope::Window);
+    assert_eq!(h.app().screen, Screen::Settings);
+    assert!(h.app().menu.is_none());
+    assert!(h.has_text("Appearance", Scope::Window));
+    assert!(h.has_text("Back to chats", Scope::Window));
+    assert!(h.has_text("Log out", Scope::Window));
+
+    h.click_text("Back to chats", Scope::Window);
+    assert_eq!(h.app().screen, Screen::Chats);
+    assert!(h.has_text("Aarav Short", Scope::List));
+
+    // Logout is a confirmation; Escape and Cancel dismiss it without a command.
+    h.system(Message::Menu(Some(Menu::LogOut)));
+    assert!(h.has_text("Log out of Dak?", Scope::Window));
+    assert!(h.has_text("Confirm logout", Scope::Window));
+    h.press_escape();
+    assert!(h.app().menu.is_none());
+    assert!(h.take_commands().is_empty(), "Escape on logout confirmation must not log out");
+
+    h.system(Message::Menu(Some(Menu::LogOut)));
+    h.click_text("Cancel", Scope::Window);
+    assert!(h.app().menu.is_none());
+    assert!(h.take_commands().is_empty(), "Cancel must not log out");
+
+    h.system(Message::Menu(Some(Menu::LogOut)));
+    h.click_text("Confirm logout", Scope::Window);
+    let commands = h.take_commands();
+    assert_eq!(commands.iter().filter(|c| matches!(c, Command::Logout)).count(), 1);
+    assert!(h.app().menu.is_none());
+
+    // Ctrl+K / Ctrl+N: jump to Chats, focus the search box, select its text.
+    h.press_search_shortcut();
+    assert_eq!(h.app().screen, Screen::Chats);
+    assert!(h.focused(SEARCH), "search shortcut should focus the search input");
+    h.type_text("Meera");
+    assert_eq!(h.probe().input(SEARCH).map(|i| i.text.clone()).as_deref(), Some("Meera"));
+    assert!(h.has_text("Meera Long", Scope::List));
+    assert!(!h.has_text("Aarav Short", Scope::List), "search should filter the chat list");
+    h.press_escape();
+    assert!(h.has_text("Aarav Short", Scope::List), "Escape clears search before closing a chat");
+}
+
+#[test]
+fn resize_dismisses_menu_and_keeps_thread_usable_in_narrow_layout() {
+    let mut h = Harness::new();
+    h.click_text("Meera Long", Scope::List);
+    h.right_click_text("Meera Long", Scope::List);
+    assert!(matches!(h.app().menu, Some(Menu::Chat { .. })));
+
+    // A window resize dismisses popups (the view would otherwise misplace them).
+    h.resize(720.0, 600.0);
+    assert!(h.app().menu.is_none(), "resizing should dismiss an open menu");
+    assert_eq!(h.thread_chat(), Some(LONG_ID), "resizing keeps the open chat");
+    assert!(h.has_text("long message 180", Scope::Thread), "{}", h.diagnostics());
+    assert!(h.thread_scrollable().bounds.width > 0.0, "thread viewport stays laid out in narrow layout");
+
+    // In narrow mode the list is hidden; the thread keeps working and jump
+    // latest can still be reached from its live bounds.
+    h.wheel(view::THREAD, 8.0, 0.0);
+    let sv = h.thread_scroll().expect("scroll state");
+    assert!(sv.show_jump, "wheel should still scroll the narrow thread: {sv:?}");
+    h.click_jump_latest();
+    assert!(h.has_text("long message 180", Scope::Thread));
+    assert!(!h.thread_scroll().unwrap().show_jump);
+
+    h.resize(1180.0, 760.0);
+    assert!(h.has_text("Aarav Short", Scope::List), "chat list returns in wide layout");
+    assert_eq!(h.thread_chat(), Some(LONG_ID));
+    assert!(h.has_text("long message 180", Scope::Thread));
+}

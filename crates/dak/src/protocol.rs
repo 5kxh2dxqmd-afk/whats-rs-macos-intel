@@ -93,6 +93,7 @@ pub enum Link {
 pub struct User {
     pub id: String,
     pub name: Option<String>,
+    pub username: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +107,7 @@ pub enum Event {
     Delete { chat: String, id: String },
     Reaction { chat: String, id: String, sender: String, emoji: String },
     ChatGone { chat: String },
+    Mark { chat: String, id: String, starred: Option<bool>, pinned: Option<bool>, #[serde(default)] gone: bool },
     Merge { from: String, to: String },
     Connection { state: Link, qr: Option<String>, user: Option<User> },
     History { progress: f64 },

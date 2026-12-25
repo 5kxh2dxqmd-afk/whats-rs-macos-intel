@@ -1,0 +1,156 @@
+//! Dak's own title bar, and the edges that resize a window without the
+//! system's frame. Elsewhere than on Windows the system draws both.
+use super::widgets::{Icon, draw, icon};
+use super::{Chrome, Element, Message, theme::Palette};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
+use iced::widget::{button, column, container, image, row, space};
+use iced::{Border, Center, Color, Event, Fill, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window::Direction};
+use std::sync::LazyLock;
+
+pub const BAR_H: f32 = if cfg!(windows) { 32.0 } else { 0.0 };
+const EDGE: f32 = 5.0;
+const CORNER: f32 = 12.0;
+
+pub fn framed<'a>(p: &'static Palette, maximized: bool, content: Element<'a>) -> Element<'a> {
+    if !cfg!(windows) {
+        return content;
+    }
+    static LOGO: LazyLock<image::Handle> = LazyLock::new(|| image::Handle::from_bytes(include_bytes!("../../assets/icon-64.png").as_slice()));
+    let bar = row![
+        container(image(LOGO.clone()).width(16).height(16)).center_y(Fill).padding([0, 12]),
+        space::horizontal(),
+        control(p, &icon::minimize, Chrome::Minimize),
+        control(p, if maximized { &icon::restore } else { &icon::maximize }, Chrome::Maximize),
+        control(p, &icon::x, Chrome::Close),
+    ]
+    .align_y(Center)
+    .height(BAR_H);
+    let bar = container(bar).width(Fill).style(move |_| super::widgets::fill(p.surface_rail, 0.0));
+    Element::new(Frame { child: column![bar, container(content).width(Fill).height(Fill)].into(), maximized })
+}
+
+fn control<'a>(p: &'static Palette, i: &'static Icon, act: Chrome) -> Element<'a> {
+    let close = matches!(act, Chrome::Close);
+    let size = if close { 18.0 } else { 14.0 };
+    button(container(draw(i, size, p.ink)).center(Fill))
+        .width(46)
+        .height(BAR_H)
+        .padding(0)
+        .on_press(Message::Window(act))
+        .style(move |_, status| {
+            let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let ground = if close { Color::from_rgb8(0xc4, 0x2b, 0x1c) } else { p.surface_raised };
+            button::Style { background: lit.then_some(ground.into()), text_color: p.ink, border: Border::default(), ..button::Style::default() }
+        })
+        .into()
+}
+
+struct Frame<'a> {
+    child: Element<'a>,
+    maximized: bool,
+}
+
+/// The edge or corner of a window of this size that `at` would resize.
+fn edge(at: Point, size: Size) -> Option<Direction> {
+    let (left, right) = (at.x < EDGE, at.x >= size.width - EDGE);
+    let (top, bottom) = (at.y < EDGE, at.y >= size.height - EDGE);
+    if !(left || right || top || bottom) {
+        return None;
+    }
+    // Corners reach along the edges, since a few pixels are hard to hit.
+    let (west, east) = (at.x < CORNER, at.x >= size.width - CORNER);
+    let (north, south) = (at.y < CORNER, at.y >= size.height - CORNER);
+    Some(match (north, south, west, east) {
+        (true, _, true, _) => Direction::NorthWest,
+        (true, _, _, true) => Direction::NorthEast,
+        (_, true, true, _) => Direction::SouthWest,
+        (_, true, _, true) => Direction::SouthEast,
+        _ if top => Direction::North,
+        _ if bottom => Direction::South,
+        _ if left => Direction::West,
+        _ => Direction::East,
+    })
+}
+
+impl Frame<'_> {
+    fn edge(&self, layout: Layout<'_>, cursor: mouse::Cursor) -> Option<Direction> {
+        if self.maximized { None } else { edge(cursor.position_in(layout.bounds())?, layout.bounds().size()) }
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for Frame<'_> {
+    fn size(&self) -> Size<Length> { Size::new(Length::Fill, Length::Fill) }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Option<mouse::Click>>() }
+    fn state(&self) -> tree::State { tree::State::new(None::<mouse::Click>) }
+    fn children(&self) -> Vec<Tree> { vec![Tree::new(&self.child)] }
+    fn diff(&self, tree: &mut Tree) { tree.diff_children(std::slice::from_ref(&self.child)) }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let child = self.child.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(limits.max(), vec![child])
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.child.as_widget_mut().operate(&mut tree.children[0], layout.children().next().unwrap(), renderer, operation);
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        let press = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => Some(*button),
+            _ => None,
+        };
+        if press == Some(mouse::Button::Left) && let Some(direction) = self.edge(layout, cursor) {
+            shell.publish(Message::Window(Chrome::Resize(direction)));
+            shell.capture_event();
+            return;
+        }
+        self.child.as_widget_mut().update(&mut tree.children[0], event, layout.children().next().unwrap(), cursor, renderer, clipboard, shell, viewport);
+        let Some(at) = cursor.position_in(layout.bounds()).filter(|at| at.y < BAR_H && !shell.is_event_captured()) else { return };
+        let act = match press {
+            Some(mouse::Button::Left) => {
+                let last = tree.state.downcast_mut::<Option<mouse::Click>>();
+                let click = mouse::Click::new(at, mouse::Button::Left, *last);
+                *last = Some(click);
+                if click.kind() == mouse::click::Kind::Double { Chrome::Maximize } else { Chrome::Drag }
+            }
+            Some(mouse::Button::Right) => Chrome::Menu,
+            _ => return,
+        };
+        shell.publish(Message::Window(act));
+        shell.capture_event();
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        match self.edge(layout, cursor) {
+            Some(Direction::North | Direction::South) => mouse::Interaction::ResizingVertically,
+            Some(Direction::East | Direction::West) => mouse::Interaction::ResizingHorizontally,
+            Some(Direction::NorthEast | Direction::SouthWest) => mouse::Interaction::ResizingDiagonallyUp,
+            Some(Direction::NorthWest | Direction::SouthEast) => mouse::Interaction::ResizingDiagonallyDown,
+            None => self.child.as_widget().mouse_interaction(&tree.children[0], layout.children().next().unwrap(), cursor, viewport, renderer),
+        }
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.child.as_widget().draw(&tree.children[0], renderer, theme, style, layout.children().next().unwrap(), cursor, viewport);
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.child.as_widget_mut().overlay(&mut tree.children[0], layout.children().next().unwrap(), renderer, viewport, translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_rim_resizes() {
+        let at = |x, y| edge(Point::new(x, y), Size::new(800.0, 600.0));
+        assert!(at(400.0, 300.0).is_none() && at(400.0, 6.0).is_none() && at(10.0, 10.0).is_none());
+        assert!(matches!(at(400.0, 1.0), Some(Direction::North)));
+        assert!(matches!(at(799.0, 300.0), Some(Direction::East)));
+        assert!(matches!(at(2.0, 9.0), Some(Direction::NorthWest)));
+        assert!(matches!(at(790.0, 599.0), Some(Direction::SouthEast)));
+    }
+}

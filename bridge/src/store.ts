@@ -21,6 +21,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS raw_id ON raw (id);
       CREATE INDEX IF NOT EXISTS raw_ts ON raw (chat, ts);
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS done (task TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS alias (lid TEXT PRIMARY KEY, pn TEXT NOT NULL) WITHOUT ROWID;`);
     if (!this.#db.prepare('SELECT id FROM identity').get()) this.#db.prepare('INSERT INTO identity VALUES (?)').run(randomUUID());
     this.id = (this.#db.prepare('SELECT id FROM identity').get() as { id: string }).id;
@@ -63,6 +64,14 @@ export class Store {
   }
   lastRaw(chat: string): Uint8Array | undefined { return (this.#last.get(chat) as { body: Uint8Array } | undefined)?.body }
 
+  /** One-time work already finished for this account. */
+  isDone(task: string): boolean { return !!this.#db.prepare('SELECT 1 FROM done WHERE task = ?').get(task) }
+  setDone(task: string) { this.#db.prepare('INSERT OR IGNORE INTO done VALUES (?)').run(task) }
+  /** Stored messages of every one-to-one chat. */
+  *directRaw(): Generator<{ chat: string; body: Uint8Array }> {
+    yield* this.#db.prepare("SELECT chat, body FROM raw WHERE chat NOT LIKE '%@g.us' ORDER BY ts").iterate() as Iterable<{ chat: string; body: Uint8Array }>;
+  }
+
   /** Returns true when this mapping is new. */
   putAlias(lid: string, pn: string): boolean {
     const moved = Number(this.#putAlias.run(lid, pn).changes) > 0;
@@ -71,6 +80,6 @@ export class Store {
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM raw; DELETE FROM alias;') }
+  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM raw; DELETE FROM alias; DELETE FROM done;') }
   close() { this.#db.close() }
 }

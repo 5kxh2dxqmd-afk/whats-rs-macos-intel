@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(any(not(debug_assertions), feature = "preview"), windows_subsystem = "windows")]
 use dak::{engine, platform, store::Store, ui};
 use tokio::sync::mpsc::unbounded_channel;
 

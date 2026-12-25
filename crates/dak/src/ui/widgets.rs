@@ -1,7 +1,7 @@
 //! Small building blocks from the design system.
 use super::theme::Palette;
 use super::{Element, Message};
-use iced::widget::{Space, button, container, row, scrollable, svg, text};
+use iced::widget::{Space, button, container, image, row, scrollable, svg, text};
 use iced::{Background, Border, Center, Color, Font, Length, Padding, Shadow, Vector, font, padding};
 use std::sync::LazyLock;
 
@@ -17,7 +17,7 @@ macro_rules! icons {
 #[allow(non_upper_case_globals)]
 pub mod icon {
     use super::*;
-    icons!(alert archive belloff bell chat clip clock closec copy delivered doodle down download file gear info logout media mic newchat pin reply search send sent star tail_in tail_out trash x);
+    icons!(alert archive belloff bell chat clip clock closec copy delivered down download file forward gear group info lock logout maximize media mic minimize newchat pin plus reply restore search send sent smile star tail_in tail_out trash x);
 }
 pub type Icon = LazyLock<svg::Handle>;
 
@@ -31,16 +31,10 @@ fn label<'a>(s: impl text::IntoFragment<'a>, size: f32, line: f32, font: Font, c
 pub fn display<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 32.0, 40.0, REGULAR, c) }
 pub fn title<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 22.0, 28.0, MEDIUM, c) }
 pub fn heading<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 16.0, 22.0, MEDIUM, c) }
-pub fn name<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 16.0, 22.0, REGULAR, c) }
 pub fn body<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 15.0, 20.0, REGULAR, c) }
 pub fn preview<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 14.0, 20.0, REGULAR, c) }
 pub fn strong<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 14.0, 20.0, MEDIUM, c) }
 pub fn meta<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 12.0, 16.0, REGULAR, c) }
-
-/// One line that is cut at the edge instead of wrapping.
-pub fn cut<'a>(t: text::Text<'a, iced::Theme>) -> Element<'a> {
-    container(t.wrapping(text::Wrapping::None)).width(Length::Fill).clip(true).into()
-}
 
 pub fn fill(c: Color, radius: f32) -> container::Style {
     container::Style { background: Some(Background::Color(c)), border: Border { radius: radius.into(), ..Border::default() }, ..container::Style::default() }
@@ -97,8 +91,26 @@ pub fn item<'a>(p: &'static Palette, i: &'static Icon, s: &'a str, m: Message) -
 pub fn person(p: &'static Palette, id: &str) -> (Color, Color) {
     p.person[id.bytes().map(usize::from).sum::<usize>() % 4]
 }
-pub fn avatar<'a>(p: &'static Palette, id: &str, who: &str, size: f32) -> Element<'a> {
+pub fn avatar<'a>(p: &'static Palette, id: &str, who: &str, size: f32, photo: Option<&image::Handle>) -> Element<'a> {
+    if let Some(photo) = photo {
+        // The decoded thumbnail is already square; the radius clips it to the
+        // same circle as the initials badge.
+        return container(
+            image(photo.clone())
+                .width(size)
+                .height(size)
+                .content_fit(iced::ContentFit::Cover)
+                .border_radius(size / 2.0),
+        )
+        .width(size)
+        .height(size)
+        .clip(true)
+        .into();
+    }
     let (ink, ground) = person(p, id);
+    if id.ends_with("@g.us") {
+        return boxed(draw(&icon::group, size * 0.5, ink), ground, size / 2.0).center(size).into();
+    }
     let initial = who.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".into(), |c| c.to_uppercase().to_string());
     boxed(label(initial, size * 0.38, size * 0.5, MEDIUM, ink), ground, size / 2.0).center(size).into()
 }
