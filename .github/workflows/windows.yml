@@ -1,0 +1,37 @@
+name: Windows
+on:
+  push:
+    branches: [main, ui]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.3.1
+      - run: npm ci
+        working-directory: bridge
+      - run: npm run check
+        working-directory: bridge
+      - run: npm run build
+        working-directory: bridge
+      - run: npm test
+        working-directory: bridge
+      - run: npm run test:live
+        working-directory: bridge
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: ./packaging/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dak-Windows-x64
+          path: dist/Dak-Windows-x64.zip
+          if-no-files-found: error

@@ -2,7 +2,9 @@
 
 A small, fast desktop client for WhatsApp: a native Rust app with [Baileys](https://github.com/WhiskeySockets/Baileys) behind a narrow, versioned bridge.
 
-**Status: in development, not usable yet.** The bridge, storage and supervisor work and are tested. The interface is in progress on the `ui` branch.
+**Windows alpha.** Account linking, chat history and delivery still need testing with a spare account.
+
+Extract `Dak-Windows-x64.zip` and run `install.cmd`. The unsigned installer copies Dak and its bundled runtime into `%LOCALAPPDATA%\Programs\Dak`, adds a Start menu shortcut and launches the app. Close Dak before updating. To uninstall, close Dak and remove that folder and the shortcut. Local chats and login files remain in `%LOCALAPPDATA%\Dak`; unlink the device on your phone before deleting those files.
 
 Dak is independent. It is not made or endorsed by WhatsApp, and using unofficial clients can get an account restricted.
 
@@ -12,23 +14,23 @@ Dak is independent. It is not made or endorsed by WhatsApp, and using unofficial
 - `bridge/src/protocol.ts` is the contract: one JSON object per line over stdio. The app depends on this, never on Baileys.
 - `crates/dak/` stores every message in SQLite and keeps the bridge running. Events are kept until confirmed and applied once, so a crash on either side does not lose or double them.
 
-A Baileys update changes `bridge/package.json` and nothing else, as long as the contract and live tests pass.
+Once the configuration reaches the default branch, Dependabot checks Baileys daily and proposes manifest and lockfile updates. Windows CI tests the bridge, live handshake and Rust app, then builds a ZIP. Review updates before merging; existing installations need a new build.
 
 ## Develop
 
 Needs Rust 1.96 and Node 26.
 
     cd bridge && npm ci && npm run build && npm test && npm run test:live
-    cargo test
+    cargo test --locked
+    cargo build --release --locked
+    ./packaging/package.ps1
 
 `test:live` connects to WhatsApp without an account and checks that it offers a pairing code.
 
 ## Left to do
 
-1. Interface: write `crates/dak/src/ui/view.rs` on the `ui` branch, then compile, run and compare with the design.
-2. Link a real spare account and test sending, receiving, history and files.
-3. Measure the app's memory. The bridge alone used 79 MB waiting for a pairing code on Windows.
-4. Windows installer containing the app, Node and the bridge.
-5. CI, releases, and a scheduled job that tests each new Baileys version and opens a pull request.
+1. Compare the UI to the approved screenshots.
+2. Test sending, receiving, history, files and memory use with a spare account.
+3. Review redistribution notices, sign builds and validate releases before public distribution.
 
 MIT licensed.
