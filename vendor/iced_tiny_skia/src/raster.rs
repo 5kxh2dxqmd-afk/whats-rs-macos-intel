@@ -44,6 +44,8 @@ impl Pipeline {
         handle: &raster::Handle,
         filter_method: raster::FilterMethod,
         bounds: Rectangle,
+        shown: Rectangle,
+        radius: [f32; 4],
         opacity: f32,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         transform: tiny_skia::Transform,
@@ -55,13 +57,27 @@ impl Pipeline {
         // Unrotated pictures are scaled once and then copied while they keep
         // their size, as when scrolling.
         if opacity >= 1.0 && transform.kx == 0.0 && transform.ky == 0.0 {
-            let size = Size::new(
-                (bounds.width * transform.sx).round() as u32,
-                (bounds.height * transform.sy).round() as u32,
-            );
-            let x = (bounds.x * transform.sx + transform.tx).round() as i32;
-            let y = (bounds.y * transform.sy + transform.ty).round() as i32;
-            if let Some((scaled, opaque)) = cache.scaled(handle, size, filter_method) {
+            // Only the part inside `shown` is kept, with its corners rounded.
+            let Some(part) = bounds.intersection(&shown) else {
+                return;
+            };
+            let place = |r: Rectangle| {
+                (
+                    (r.x * transform.sx + transform.tx).round() as i32,
+                    (r.y * transform.sy + transform.ty).round() as i32,
+                    (r.width * transform.sx).round() as u32,
+                    (r.height * transform.sy).round() as u32,
+                )
+            };
+            let (x, y, width, height) = place(part);
+            let whole = place(bounds);
+            let cut = Cut {
+                size: Size::new(width, height),
+                whole: Size::new(whole.2, whole.3),
+                at: (whole.0 - x, whole.1 - y),
+                radius: radius.map(|r| (r * transform.sx).round() as u32),
+            };
+            if let Some((scaled, opaque)) = cache.scaled(handle, cut, filter_method) {
                 fast::blit(pixels, x, y, scaled, opaque, clip);
             }
             return;
@@ -100,24 +116,35 @@ impl Pipeline {
     }
 }
 
+/// What is shown of a picture, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Cut {
+    size: Size<u32>,
+    whole: Size<u32>,
+    /// Where the whole picture starts, from the corner of the shown part.
+    at: (i32, i32),
+    radius: [u32; 4],
+}
+
 #[derive(Debug, Default)]
 struct Cache {
     /// Frames since the last trim.
     frames: u32,
     entries: FxHashMap<raster::Id, Option<Entry>>,
     hits: FxHashSet<raster::Id>,
-    scaled: FxHashMap<(raster::Id, Size<u32>), (tiny_skia::Pixmap, bool)>,
-    scaled_hits: FxHashSet<(raster::Id, Size<u32>)>,
+    scaled: FxHashMap<(raster::Id, Cut), (tiny_skia::Pixmap, bool)>,
+    scaled_hits: FxHashSet<(raster::Id, Cut)>,
 }
 
 impl Cache {
     fn scaled(
         &mut self,
         handle: &raster::Handle,
-        size: Size<u32>,
+        cut: Cut,
         filter_method: raster::FilterMethod,
     ) -> Option<(tiny_skia::PixmapRef<'_>, bool)> {
-        let key = (handle.id(), size);
+        let key = (handle.id(), cut);
+        let size = cut.size;
 
         if !self.scaled.contains_key(&key) {
             let image = self.allocate(handle).ok()?;
@@ -138,11 +165,20 @@ impl Cache {
                     ..Default::default()
                 },
                 tiny_skia::Transform::from_scale(
-                    size.width as f32 / image.width() as f32,
-                    size.height as f32 / image.height() as f32,
-                ),
+                    cut.whole.width as f32 / image.width() as f32,
+                    cut.whole.height as f32 / image.height() as f32,
+                )
+                .post_translate(cut.at.0 as f32, cut.at.1 as f32),
                 None,
             );
+            if cut.radius != [0; 4] {
+                let area = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+                let most = area.width.min(area.height) / 2.0;
+                let corners = crate::engine::rounded_rectangle(area, cut.radius.map(|r| (r as f32).min(most)));
+                let mut mask = tiny_skia::Mask::new(size.width, size.height)?;
+                mask.fill_path(&corners, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+                scaled.apply_mask(&mask);
+            }
             let opaque = fast::is_opaque(&scaled);
             let _ = self.scaled.insert(key, (scaled, opaque));
         }

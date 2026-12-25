@@ -1,10 +1,11 @@
 //! Two widgets iced has no equivalent for: a message that keeps its time and
 //! buttons in place, and a line of text that ends in "…" when it is too long.
+use super::widgets::icon;
 use super::{Element, Message};
 use iced::advanced::text::{self, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer};
-use iced::{Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, border};
+use iced::{Border, Color, Event, Font, Length, Padding, Pixels, Point, Rectangle, Renderer, Size, Theme, border};
 use std::borrow::Cow;
 
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
@@ -14,8 +15,10 @@ type Paragraph = <Renderer as text::Renderer>::Paragraph;
 pub enum Piece {
     /// The time goes on a line of its own below.
     Block,
-    /// Like `Block`, and as wide as the bubble.
+    /// Like `Block`, and as wide as the bubble, close to its edges.
     Wide,
+    /// Like `Block`, close to the bubble's edges.
+    Media,
     /// A `text` widget: the time follows its last line when there is room.
     Text,
     /// The time follows when there is room beside it.
@@ -24,12 +27,15 @@ pub enum Piece {
 
 const PAD_X: f32 = 9.0;
 const PAD_TOP: f32 = 6.0;
-const PAD_BOTTOM: f32 = 7.0;
+const PAD_BOTTOM: f32 = 8.0;
+/// Around quotes and pictures.
+const EDGE: f32 = 3.0;
 const GAP: f32 = 4.0;
 /// Between the last word and the time.
-const FOOT_GAP: f32 = 10.0;
+const FOOT_GAP: f32 = 5.0;
 /// The time hangs slightly below the line it follows.
-const FOOT_DROP: f32 = 3.0;
+const FOOT_DROP: f32 = 6.0;
+const TAIL: f32 = 8.0;
 const REACT: f32 = 28.0;
 /// Room kept beside a bubble for the reaction button.
 pub const LANE: f32 = REACT + 12.0;
@@ -51,6 +57,11 @@ pub struct Bubble<'a> {
     reply: Option<Message>,
     /// Keeps the buttons visible, while this message's menu is open.
     held: bool,
+    /// The first of a run points at its sender.
+    tail: bool,
+    /// Lets a search jump here, and shows which message it found.
+    id: String,
+    lit: Option<Color>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -70,7 +81,18 @@ impl<'a> Bubble<'a> {
     pub fn new(pieces: Vec<(Piece, Element<'a>)>, foot: Element<'a>, react: Element<'a>, more: Element<'a>, out: bool, max: f32, fill: Color, radius: border::Radius, menu: Option<Message>, reply: Option<Message>, held: bool) -> Self {
         let (kinds, mut children): (Vec<_>, Vec<_>) = pieces.into_iter().unzip();
         children.extend([foot, react, more]);
-        Self { kinds, children, out, max, fill, radius, menu, reply, held }
+        Self { kinds, children, out, max, fill, radius, menu, reply, held, tail: false, id: String::new(), lit: None }
+    }
+
+    pub fn tail(mut self, on: bool) -> Self {
+        self.tail = on;
+        self
+    }
+
+    pub fn named(mut self, id: &str, lit: Option<Color>) -> Self {
+        self.id = id.to_owned();
+        self.lit = lit;
+        self
     }
 
     /// The bubble itself is the last node.
@@ -101,6 +123,9 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
         let full = limits.max().width;
         let most = (self.max.min(full - LANE) - PAD_X * 2.0).max(40.0);
         let loose = layout::Limits::new(Size::ZERO, Size::new(most, f32::INFINITY));
+        // How far quotes and pictures reach out beyond the text, on both sides.
+        let wider = (PAD_X - EDGE) * 2.0;
+        let edgy = |kinds: &[Piece], i: usize| matches!(kinds.get(i), Some(Piece::Wide | Piece::Media));
         let count = self.kinds.len();
         let mut nodes: Vec<layout::Node> = self.children.iter_mut().zip(&mut tree.children).map(|(c, t)| c.as_widget_mut().layout(t, renderer, &loose)).collect();
         let foot = nodes[count].size();
@@ -112,19 +137,19 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
             _ => None,
         };
         let beside = end.map(|w| (w + FOOT_GAP + foot.width).ceil()).filter(|w| *w <= most);
-        let width = nodes[..=count].iter().map(|n| n.size().width).fold(beside.unwrap_or(0.0), f32::max).min(most).ceil();
+        let width = nodes[..=count].iter().enumerate().map(|(i, n)| n.size().width - if edgy(&self.kinds, i) { wider } else { 0.0 }).fold(beside.unwrap_or(0.0), f32::max).min(most).ceil();
         for i in 0..count {
             if self.kinds[i] == Piece::Wide {
-                let exact = layout::Limits::new(Size::new(width, 0.0), Size::new(width, f32::INFINITY));
+                let exact = layout::Limits::new(Size::new(width + wider, 0.0), Size::new(width + wider, f32::INFINITY));
                 nodes[i] = self.children[i].as_widget_mut().layout(&mut tree.children[i], renderer, &exact);
             }
         }
 
-        let mut y = PAD_TOP;
+        let mut y = if edgy(&self.kinds, 0) { EDGE } else { PAD_TOP };
         let mut places = Vec::with_capacity(count + 1);
         for (i, n) in nodes[..count].iter().enumerate() {
             if i > 0 { y += GAP }
-            places.push(Point::new(PAD_X, y));
+            places.push(Point::new(if edgy(&self.kinds, i) { EDGE } else { PAD_X }, y));
             y += n.size().height;
         }
         y += if beside.is_some() { FOOT_DROP } else { foot.height + if count > 0 { 2.0 } else { 0.0 } };
@@ -141,6 +166,7 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        operation.container(Some(&self.id.clone().into()), layout.bounds());
         operation.traverse(&mut |operation| {
             let pieces = self.kinds.len() + 1;
             for ((c, t), l) in self.children.iter_mut().zip(&mut tree.children).zip(layout.children()).take(pieces) {
@@ -203,6 +229,15 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
             return;
         }
         let body = self.body(layout);
+        if let Some(lit) = self.lit {
+            renderer.fill_quad(renderer::Quad { bounds: layout.bounds().expand(Padding::from([2.0, 14.0])), ..renderer::Quad::default() }, lit);
+        }
+        if self.tail {
+            use iced::advanced::svg::{Renderer as _, Svg};
+            let icon = if self.out { &icon::tail_out } else { &icon::tail_in };
+            let bounds = Rectangle { x: if self.out { body.x + body.width } else { body.x - TAIL }, width: TAIL, height: TAIL * 1.5, ..body };
+            renderer.draw_svg(Svg::new((**icon).clone()).color(self.fill), bounds, *viewport);
+        }
         renderer.fill_quad(renderer::Quad { bounds: body, border: Border { radius: self.radius, ..Border::default() }, ..renderer::Quad::default() }, self.fill);
         let layouts: Vec<_> = layout.children().collect();
         let one = |renderer: &mut Renderer, i: usize| self.children[i].as_widget().draw(&tree.children[i], renderer, theme, style, layouts[i], cursor, viewport);
@@ -220,6 +255,72 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
                 renderer.with_layer(area, |renderer| one(renderer, pieces + 1));
             }
         }
+    }
+}
+
+/// A popup that slides down a little and fades in, as WhatsApp's menus do.
+/// It starts over when `key` changes.
+pub struct Reveal<'a> {
+    child: Element<'a>,
+    key: u64,
+}
+
+#[derive(Default)]
+struct Reveals {
+    key: Option<u64>,
+    since: Option<std::time::Instant>,
+    /// How far along it is, in seconds. `None` before the first frame.
+    at: Option<f32>,
+}
+
+const SLIDE: f32 = 0.15;
+const FADE: f32 = 0.2;
+
+pub fn reveal<'a>(child: impl Into<Element<'a>>, key: u64) -> Element<'a> { Element::new(Reveal { child: child.into(), key }) }
+
+impl Widget<Message, Theme, Renderer> for Reveal<'_> {
+    fn size(&self) -> Size<Length> { self.child.as_widget().size() }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Reveals>() }
+    fn state(&self) -> tree::State { tree::State::new(Reveals { key: Some(self.key), ..Reveals::default() }) }
+    fn children(&self) -> Vec<Tree> { vec![Tree::new(&self.child)] }
+    fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<Reveals>();
+        if state.key != Some(self.key) {
+            *state = Reveals { key: Some(self.key), ..Reveals::default() };
+        }
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.child.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.child.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            let state = tree.state.downcast_mut::<Reveals>();
+            let at = now.saturating_duration_since(*state.since.get_or_insert(*now)).as_secs_f32();
+            state.at = Some(at);
+            if at < FADE {
+                shell.request_redraw();
+            }
+        }
+        self.child.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        let at = tree.state.downcast_ref::<Reveals>().at.unwrap_or(FADE);
+        // Pictures of the window are taken after a single frame.
+        let at = if cfg!(test) { FADE } else { at };
+        let draw = |renderer: &mut Renderer| self.child.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        if at >= FADE {
+            return draw(renderer);
+        }
+        let ease = |t: f32| 1.0 - (1.0 - t.min(1.0)).powi(3);
+        let shift = iced::Vector::new(0.0, -8.0 * (1.0 - ease(at / SLIDE)));
+        iced_tiny_skia::fade::with(ease(at / FADE), || renderer.with_translation(shift, draw));
     }
 }
 

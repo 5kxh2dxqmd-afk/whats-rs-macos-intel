@@ -585,7 +585,7 @@ impl Engine {
     ) {
         match image {
             #[cfg(feature = "image")]
-            Image::Raster { image, bounds, .. } => {
+            Image::Raster { image, bounds, clip_bounds } => {
                 let physical_bounds = *bounds * _transformation;
 
                 if !_clip_bounds.intersects(&physical_bounds) {
@@ -609,6 +609,8 @@ impl Engine {
                     &image.handle,
                     image.filter_method,
                     *bounds,
+                    *clip_bounds,
+                    image.border_radius.into(),
                     image.opacity,
                     _pixels,
                     transform,
@@ -692,7 +694,7 @@ fn into_transform(transformation: Transformation) -> tiny_skia::Transform {
     }
 }
 
-fn rounded_rectangle(
+pub(crate) fn rounded_rectangle(
     bounds: Rectangle,
     border_radius: [f32; 4],
 ) -> tiny_skia::Path {

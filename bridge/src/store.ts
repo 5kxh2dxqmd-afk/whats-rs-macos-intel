@@ -22,6 +22,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS raw_ts ON raw (chat, ts);
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS done (task TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS expiry (chat TEXT PRIMARY KEY, seconds INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS alias (lid TEXT PRIMARY KEY, pn TEXT NOT NULL) WITHOUT ROWID;`);
     if (!this.#db.prepare('SELECT id FROM identity').get()) this.#db.prepare('INSERT INTO identity VALUES (?)').run(randomUUID());
     this.id = (this.#db.prepare('SELECT id FROM identity').get() as { id: string }).id;
@@ -72,14 +73,29 @@ export class Store {
     yield* this.#db.prepare("SELECT chat, body FROM raw WHERE chat NOT LIKE '%@g.us' ORDER BY ts").iterate() as Iterable<{ chat: string; body: Uint8Array }>;
   }
 
+  /** Every stored message, a page at a time so that other work gets a turn. */
+  rawAfter(chat: string, id: string, limit: number): { chat: string; id: string; ts: number; body: Uint8Array }[] {
+    return this.#db.prepare('SELECT chat, id, ts, body FROM raw WHERE (chat, id) > (?, ?) ORDER BY chat, id LIMIT ?').all(chat, id, limit) as { chat: string; id: string; ts: number; body: Uint8Array }[];
+  }
+  dropRaw(chat: string) { this.#db.prepare('DELETE FROM raw WHERE chat = ?').run(chat) }
+
+  /** How long messages last in a chat. What we send there has to say so too. */
+  expiry(chat: string): number { return (this.#db.prepare('SELECT seconds FROM expiry WHERE chat = ?').get(chat) as { seconds: number } | undefined)?.seconds ?? 0 }
+  /** Returns true when that changed. */
+  setExpiry(chat: string, seconds: number): boolean {
+    if (this.expiry(chat) === seconds) return false;
+    this.#db.prepare('INSERT INTO expiry VALUES (?, ?) ON CONFLICT DO UPDATE SET seconds = excluded.seconds').run(chat, seconds);
+    return true;
+  }
+
   /** Returns true when this mapping is new. */
   putAlias(lid: string, pn: string): boolean {
     const moved = Number(this.#putAlias.run(lid, pn).changes) > 0;
-    if (moved) this.#db.prepare('UPDATE OR REPLACE raw SET chat = ? WHERE chat = ?').run(pn, lid);
+    if (moved) for (const table of ['raw', 'expiry']) this.#db.prepare(`UPDATE OR REPLACE ${table} SET chat = ? WHERE chat = ?`).run(pn, lid);
     return moved;
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM raw; DELETE FROM alias; DELETE FROM done;') }
+  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM done;') }
   close() { this.#db.close() }
 }

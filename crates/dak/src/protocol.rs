@@ -42,6 +42,8 @@ pub struct Message {
     pub status: u8,
     pub quote: Option<Quote>,
     pub media: Option<Media>,
+    pub forwarded: Option<i64>,
+    pub album: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,6 +56,30 @@ pub struct Chat {
     pub pinned: Option<bool>,
     pub muted_until: Option<i64>,
     pub archived: Option<bool>,
+    pub disappearing: Option<i64>,
+    pub blocked: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageId {
+    pub chat: String,
+    pub id: String,
+}
+
+/// A stored message that belongs to an album, or is one.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlbumLink {
+    pub chat: String,
+    pub id: String,
+    pub album: Option<String>,
+}
+
+/// How often a message that is already stored was forwarded.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Forwarded {
+    pub chat: String,
+    pub id: String,
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,6 +133,15 @@ pub enum Event {
     Delete { chat: String, id: String },
     Reaction { chat: String, id: String, sender: String, emoji: String },
     ChatGone { chat: String },
+    ChatCleared { chat: String },
+    Blocklist { chats: Vec<String> },
+    Forwarded {
+        messages: Vec<Forwarded>,
+        #[serde(default, rename = "viewOnce")]
+        view_once: Vec<MessageId>,
+        #[serde(default)]
+        albums: Vec<AlbumLink>,
+    },
     Mark { chat: String, id: String, starred: Option<bool>, pinned: Option<bool>, #[serde(default)] gone: bool },
     Merge { from: String, to: String },
     Connection { state: Link, qr: Option<String>, user: Option<User> },

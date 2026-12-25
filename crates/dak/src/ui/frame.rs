@@ -12,7 +12,8 @@ pub const BAR_H: f32 = if cfg!(windows) { 32.0 } else { 0.0 };
 const EDGE: f32 = 5.0;
 const CORNER: f32 = 12.0;
 
-pub fn framed<'a>(p: &'static Palette, maximized: bool, content: Element<'a>) -> Element<'a> {
+/// `under` is what the bar's stretches continue upwards: their width and colour.
+pub fn framed<'a>(p: &'static Palette, maximized: bool, under: Vec<(Length, Color)>, content: Element<'a>) -> Element<'a> {
     if !cfg!(windows) {
         return content;
     }
@@ -26,7 +27,8 @@ pub fn framed<'a>(p: &'static Palette, maximized: bool, content: Element<'a>) ->
     ]
     .align_y(Center)
     .height(BAR_H);
-    let bar = container(bar).width(Fill).style(move |_| super::widgets::fill(p.surface_rail, 0.0));
+    let under = under.into_iter().map(|(width, color)| super::widgets::boxed(iced::widget::Space::new(), color, 0.0).width(width).height(BAR_H).into());
+    let bar = iced::widget::stack![iced::widget::Row::with_children(under).width(Fill).height(BAR_H), bar].width(Fill).height(BAR_H);
     Element::new(Frame { child: column![bar, container(content).width(Fill).height(Fill)].into(), maximized })
 }
 
@@ -44,6 +46,84 @@ fn control<'a>(p: &'static Palette, i: &'static Icon, act: Chrome) -> Element<'a
             button::Style { background: lit.then_some(ground.into()), text_color: p.ink, border: Border::default(), ..button::Style::default() }
         })
         .into()
+}
+
+/// The edge between the chat list and the chat, `at` pixels from the left.
+/// Lies over both; dragging it asks for another width, and a double-click for
+/// the usual one.
+pub struct Divider {
+    pub at: f32,
+    pub color: Color,
+}
+
+#[derive(Default)]
+struct Grip {
+    /// Where on the edge it was taken hold of.
+    held: Option<f32>,
+    lit: bool,
+    click: Option<mouse::Click>,
+}
+
+impl Divider {
+    fn over(&self, layout: Layout<'_>, cursor: mouse::Cursor) -> Option<Point> {
+        cursor.position_in(layout.bounds()).filter(|p| (p.x - self.at).abs() <= 4.0)
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for Divider {
+    fn size(&self) -> Size<Length> { Size::new(Length::Fill, Length::Fill) }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Grip>() }
+    fn state(&self) -> tree::State { tree::State::new(Grip::default()) }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node { layout::Node::new(limits.max()) }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _: &Rectangle) {
+        let grip = tree.state.downcast_mut::<Grip>();
+        let over = self.over(layout, cursor);
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if let Some(at) = over => {
+                let click = mouse::Click::new(at, mouse::Button::Left, grip.click);
+                grip.click = Some(click);
+                if click.kind() == mouse::click::Kind::Double {
+                    shell.publish(Message::ListWidth(super::view::LIST_W));
+                    shell.publish(Message::ListWidthDone);
+                } else {
+                    grip.held = Some(at.x - self.at);
+                }
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) if let Some(offset) = grip.held => {
+                shell.publish(Message::ListWidth((position.x - layout.bounds().x - offset).round()));
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if grip.held.take().is_some() => {
+                shell.publish(Message::ListWidthDone);
+                shell.capture_event();
+            }
+            _ => {}
+        }
+        let lit = grip.held.is_some() || over.is_some();
+        if grip.lit != lit {
+            grip.lit = lit;
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _: &Rectangle, _: &Renderer) -> mouse::Interaction {
+        if tree.state.downcast_ref::<Grip>().held.is_some() || self.over(layout, cursor).is_some() { mouse::Interaction::ResizingHorizontally } else { mouse::Interaction::None }
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {
+        use iced::advanced::Renderer as _;
+        if tree.state.downcast_ref::<Grip>().lit {
+            let all = layout.bounds();
+            renderer.fill_quad(renderer::Quad { bounds: Rectangle { x: all.x + self.at - 1.0, width: 2.0, ..all }, ..renderer::Quad::default() }, self.color);
+        }
+    }
+}
+
+impl<'a> From<Divider> for Element<'a> {
+    fn from(d: Divider) -> Self { Element::new(d) }
 }
 
 struct Frame<'a> {

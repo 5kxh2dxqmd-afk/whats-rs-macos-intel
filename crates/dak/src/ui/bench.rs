@@ -37,7 +37,7 @@ impl Bench {
             app.avatars.known.insert(id.clone(), id.clone());
             app.avatars.handles.insert(id, CachedAvatar { handle: image::Handle::from_rgba(96, 96, px), used: 0 });
         } }
-        for f in [&include_bytes!("../../assets/fonts/Roboto-Regular.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Medium.ttf")[..]] {
+        for f in [&include_bytes!("../../assets/fonts/Roboto-Regular.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Medium.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Italic.ttf")[..]] {
             iced::advanced::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(f));
         }
         Self { app, cache: Some(Cache::default()), r: iced::Renderer::new(widgets::REGULAR, iced::Pixels(16.0)), last: vec![], px: tiny_skia::Pixmap::new(W, H).unwrap(), mask: tiny_skia::Mask::new(W, H).unwrap(), vp: Viewport::with_physical_size(Size::new(W, H), S), cur: mouse::Cursor::Unavailable, _rx: rx, _d: d }
@@ -259,9 +259,16 @@ fn shots() {
             (ravi, false, "https://example.com/a/very/long/address/that/has/no/spaces/at/all/and/keeps/going/for/quite/some/time/until/it/wraps/around", ""),
             (me, true, "Count me in", r#","quote":{"id":"s3","sender":"919822222222@s.whatsapp.net","text":"Anyone for a match on Sunday? We need at least ten people and a ball that is not flat"}"#),
             (ann, false, "Same", r#","quote":{"id":"s5","sender":"919800000000@s.whatsapp.net","text":"Count me in"}"#),
+            (ravi, false, "Match moved to 5 pm, pass it on", r#","forwarded":1"#),
+            (ravi, false, "", r#","kind":"viewOnce""#),
+            (ann, false, "Lovely!", ""),
+            (ann, false, "Great initiative", ""),
+            (me, true, "Oh achha", ""),
+            (me, true, "Chalo thik hai", r#","forwarded":6"#),
             (me, true, "नमस्ते दुनिया 🎄", ""),
         ] {
-            ev(format!(r#"{{"event":"messages","origin":"history","messages":[{{"id":"s{n}","chat":"{g}","sender":"{who}","fromMe":{own},"ts":{},"kind":"text","text":"{text}","status":4{extra}}}]}}"#, 1_760_099_000 + n * 60));
+            let extra = if extra.contains("kind") { extra.to_owned() } else { format!(r#"{extra},"kind":"text""#) };
+            ev(format!(r#"{{"event":"messages","origin":"history","messages":[{{"id":"s{n}","chat":"{g}","sender":"{who}","fromMe":{own},"ts":{},"text":"{text}","status":4{extra}}}]}}"#, 1_760_099_000 + n * 60));
             n += 1;
         }
         for (id, e) in [("s5", "👍"), ("s0", "😂")] { ev(format!(r#"{{"event":"reaction","chat":"{g}","id":"{id}","sender":"{ravi}","emoji":"{e}"}}"#)); }
@@ -285,10 +292,50 @@ fn shots() {
         b.app.link = Link::Offline; b.app.notice = Notice::Offline;
         b.frame(&[mv(200.0, 300.0)]);
         b.png(&format!("{look}-4-reply"));
-        drop(b.app.update(Message::Menu(Some(Menu::Forward("s3".into())))));
+        drop(b.app.update(Message::Menu(Some(Menu::Forward(vec!["s3".into()])))));
         b.frame(&[mv(5.0, 300.0)]);
         b.png(&format!("{look}-5-forward"));
+        b.app.link = Link::Open; b.app.notice = Notice::None;
+        drop(b.app.update(Message::Unreply));
+        for (n, menu) in [("8-thread", Menu::Thread), ("9-info", Menu::Info), ("10-vanish", Menu::Disappearing), ("11-delete", Menu::Sure(Sure::Clear))] {
+            drop(b.app.update(Message::Menu(Some(menu))));
+            if n == "8-thread" { drop(b.app.update(Message::MoreReactions)); }
+            b.frame(&[mv(5.0, 300.0)]);
+            b.png(&format!("{look}-{n}"));
+        }
+        drop(b.app.update(Message::Menu(Some(Menu::Find))));
+        drop(b.app.update(Message::Find("match".into())));
+        b.frame(&[mv(5.0, 300.0)]);
+        b.png(&format!("{look}-12-find"));
         drop(b.app.update(Message::Menu(None)));
+        drop(b.app.update(Message::Select(true)));
+        for id in ["s3", "s5"] { drop(b.app.update(Message::Tick(id.into()))); }
+        b.frame(&[mv(5.0, 300.0)]);
+        b.png(&format!("{look}-13-select"));
+        drop(b.app.update(Message::Select(false)));
+        let mut n = 0;
+        for (album, count) in [("p2", 2), ("p6", 6)] {
+            let mut list = vec![format!(r#"{{"id":"{album}","chat":"{g}","sender":"{ann}","fromMe":false,"ts":{},"text":"","status":4,"kind":"album"}}"#, 1_760_099_900 + n)];
+            for i in 0..count {
+                n += 1;
+                list.push(format!(r#"{{"id":"{album}-{i}","chat":"{g}","sender":"{ann}","fromMe":false,"ts":{},"text":"","status":4,"kind":"{}","album":"{album}","media":{{"width":900,"height":1600,"seconds":75}}}}"#, 1_760_099_900 + n, if i == 2 { "video" } else { "image" }));
+            }
+            n += 1;
+            let event = format!(r#"{{"event":"messages","origin":"history","messages":[{}]}}"#, list.join(","));
+            b.app.store.apply(20_000 + n, &serde_json::from_str(&event).unwrap(), 0).unwrap();
+        }
+        b.app.store.apply(21_000, &serde_json::from_str(&format!(r#"{{"event":"reaction","chat":"{g}","id":"p2","sender":"{ravi}","emoji":"❤️"}}"#)).unwrap(), 0).unwrap();
+        drop(b.app.open(g.into()));
+        for (i, id) in ["p2-0", "p2-1", "p6-0", "p6-1", "p6-3"].into_iter().enumerate() {
+            let px = (0..300 * 500).flat_map(|k: usize| [(k / 300 / 2) as u8, (i * 50) as u8, (k % 300 / 2) as u8, 255]).collect::<Vec<u8>>();
+            b.app.thread.as_mut().unwrap().pictures.insert(id.into(), image::Handle::from_rgba(300, 500, px));
+        }
+        assert_eq!(b.app.together("p6-1").len(), 6);
+        assert_eq!(b.app.react_to("p2-1"), "p2");
+        b.frame(&[mv(5.0, 300.0)]);
+        b.frame(&[]);
+        b.png(&format!("{look}-14-album"));
+        drop(b.app.update(Message::Select(false)));
         // As long as the codes WhatsApp sends.
         b.app.qr = super::qr_image(&"2@Dak/test+code=".repeat(15));
         b.app.linked = false;

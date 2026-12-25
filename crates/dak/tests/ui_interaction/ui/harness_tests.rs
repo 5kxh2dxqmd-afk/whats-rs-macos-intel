@@ -433,3 +433,88 @@ fn resize_dismisses_menu_and_keeps_thread_usable_in_narrow_layout() {
     assert_eq!(h.thread_chat(), Some(LONG_ID));
     assert!(h.has_text("long message 180", Scope::Thread));
 }
+
+/// The three dots at the end of the chat's header.
+fn open_chat_menu(h: &mut Harness) {
+    h.click_text("Aarav Short", Scope::List);
+    h.take_commands();
+    h.click(Point::new(1180.0 - 32.0, super::frame::BAR_H + 25.0));
+    assert_eq!(h.app().menu, Some(Menu::Thread));
+}
+
+#[test]
+fn chat_menu_has_whatsapps_entries_and_asks_before_deleting() {
+    let mut h = Harness::new();
+    open_chat_menu(&mut h);
+    for label in ["Contact info", "Search", "Select messages", "Mute notifications", "Disappearing messages", "Export chat", "Close chat", "Send call link", "Block", "Clear chat", "Delete chat"] {
+        assert!(h.has_text(label, Scope::Window), "missing {label:?}");
+    }
+    h.click_text("Mute notifications", Scope::Window);
+    h.click_text("Always", Scope::Window);
+    let sent = h.take_commands();
+    assert!(matches!(&sent[..], [Command::Flag { chat, flag: Flag::MutedUntil(9_007_199_254_740_991) }] if chat == SHORT_ID), "{sent:?}");
+
+    h.click(Point::new(1180.0 - 32.0, super::frame::BAR_H + 25.0));
+    h.click_text("Clear chat", Scope::Window);
+    assert!(h.take_commands().is_empty(), "clearing asks first");
+    h.click_text("Cancel", Scope::Window);
+    assert!(h.take_commands().is_empty());
+    h.click(Point::new(1180.0 - 32.0, super::frame::BAR_H + 25.0));
+    h.click_text("Delete chat", Scope::Window);
+    h.click_text("Delete chat", Scope::Window);
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::DeleteChat { chat } if chat == SHORT_ID)), "{sent:?}");
+    assert!(h.thread_chat().is_none());
+}
+
+#[test]
+fn selecting_messages_acts_on_the_ticked_ones() {
+    let mut h = Harness::new();
+    open_chat_menu(&mut h);
+    h.click_text("Select messages", Scope::Window);
+    assert!(h.has_text("0 selected", Scope::Window));
+    h.click_text("short message 2", Scope::Thread);
+    assert!(h.has_text("1 selected", Scope::Window));
+    h.click_text("short message 2", Scope::Thread);
+    assert!(h.has_text("0 selected", Scope::Window));
+    h.click_text("short message 2", Scope::Thread);
+    assert_eq!(h.app().ticked(), ["short-002"]);
+    h.press_escape();
+    assert!(!h.has_text("1 selected", Scope::Window), "Escape ends selecting");
+    assert_eq!(h.thread_chat(), Some(SHORT_ID));
+}
+
+#[test]
+fn searching_a_chat_scrolls_to_an_old_message() {
+    let mut h = Harness::new();
+    h.click_text("Meera Long", Scope::List);
+    assert!(!h.has_text("long message 040", Scope::Thread));
+    h.click(Point::new(1180.0 - 32.0, super::frame::BAR_H + 25.0));
+    h.click_text("Search", Scope::Window);
+    h.type_text("message 040");
+    assert_eq!(h.app().find.0, "message 040");
+    h.click_text("long message 040", Scope::Window);
+    assert!(h.app().menu.is_none());
+    assert!(h.has_text("long message 040", Scope::Thread), "{}", h.diagnostics());
+}
+
+#[test]
+fn dragging_the_edge_resizes_the_list_and_is_remembered() {
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+    let edge = view::RAIL_W + view::LIST_W;
+    let drag = |h: &mut Harness, from: f32, to: f32| {
+        h.move_to(Point::new(from, 300.0));
+        h.button(mouse::Button::Left, true, Point::new(from, 300.0));
+        h.move_to(Point::new(to, 300.0));
+        h.button(mouse::Button::Left, false, Point::new(to, 300.0));
+    };
+    drag(&mut h, edge + 1.0, edge + 81.0);
+    assert_eq!(h.app().list_width(), view::LIST_W + 80.0);
+    assert_eq!(h.app().store.meta("list_w").unwrap().as_deref(), Some("460"));
+    h.move_to(Point::new(300.0, 300.0));
+    assert_eq!(h.app().list_width(), view::LIST_W + 80.0, "letting go ends it");
+    drag(&mut h, edge + 80.0, 10.0);
+    assert_eq!(h.app().list_width(), 280.0, "neither side can vanish");
+    assert_eq!(h.thread_chat(), Some(SHORT_ID));
+}

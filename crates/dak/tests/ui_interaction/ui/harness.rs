@@ -238,6 +238,20 @@ impl Operation for SelectAllOp {
     }
 }
 
+/// Runs the real lookup behind `Message::Jump`.
+struct LocateOp(view::Locate);
+impl Operation for LocateOp {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        Operation::<f32>::container(&mut self.0, id, bounds);
+    }
+    fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, content: Rectangle, by: Vector, state: &mut dyn Scrollable) {
+        Operation::<f32>::scrollable(&mut self.0, id, bounds, content, by, state);
+    }
+}
+
 struct ScrollToOp {
     target: Id,
     y: f32,
@@ -392,6 +406,7 @@ fn seed_store(store: &mut Store) {
         BridgeEvent::Chats {
             chats: vec![
                 Chat {
+                    blocked: None, disappearing: None,
                     id: SHORT_ID.into(),
                     name: None,
                     ts: Some(base + 400),
@@ -401,6 +416,7 @@ fn seed_store(store: &mut Store) {
                     archived: None,
                 },
                 Chat {
+                    blocked: None, disappearing: None,
                     id: LONG_ID.into(),
                     name: None,
                     ts: Some(base + 500),
@@ -410,6 +426,7 @@ fn seed_store(store: &mut Store) {
                     archived: None,
                 },
                 Chat {
+                    blocked: None, disappearing: None,
                     id: UNREAD_ID.into(),
                     name: None,
                     ts: Some(base + 450),
@@ -436,6 +453,7 @@ fn seed_store(store: &mut Store) {
     for i in 1..=SHORT_TOTAL {
         let from_me = i % 3 == 0;
         messages.push(BridgeMessage {
+            forwarded: None, album: None,
             id: format!("short-{i:03}"),
             chat: SHORT_ID.into(),
             sender: Some(if from_me { ME } else { SHORT_ID }.into()),
@@ -463,6 +481,7 @@ fn seed_store(store: &mut Store) {
             format!("long message {i:03}")
         };
         messages.push(BridgeMessage {
+            forwarded: None, album: None,
             id: format!("long-{i:03}"),
             chat: LONG_ID.into(),
             sender: Some(if from_me { ME } else { LONG_ID }.into()),
@@ -478,6 +497,7 @@ fn seed_store(store: &mut Store) {
     }
     for i in 1..=3 {
         messages.push(BridgeMessage {
+            forwarded: None, album: None,
             id: format!("unread-{i:03}"),
             chat: UNREAD_ID.into(),
             sender: Some(UNREAD_ID.into()),
@@ -820,6 +840,8 @@ impl Harness {
         let is_submit = matches!(message, Message::Submit);
         let is_attached = matches!(message, Message::Attached(Some(_)));
         let is_reply = matches!(message, Message::Reply(_));
+        let is_find = matches!(message, Message::Menu(Some(Menu::Find)));
+        let jump_to = match &message { Message::Jump(id) => Some(id.clone()), _ => None };
         let is_search_key = matches!(message, Message::Key(Shortcut::Search));
         let close_window = match &message {
             Message::CloseWindow(id) => Some(*id),
@@ -905,6 +927,17 @@ impl Harness {
             select_all = Some(Id::new(SEARCH));
         }
 
+        if is_find {
+            focus = Some(Id::new(super::super::FIND));
+        }
+        if let Some(id) = jump_to {
+            let mut op = LocateOp(view::Locate::new(&id));
+            self.operate(&mut op);
+            eprintln!("DBG {:?}", Operation::<f32>::finish(&op.0));
+            if let iced::advanced::widget::operation::Outcome::Some(y) = Operation::<f32>::finish(&op.0) {
+                scroll_to = Some(y);
+            }
+        }
         if let Some(target) = focus {
             let mut op = FocusOp { target };
             self.operate(&mut op);

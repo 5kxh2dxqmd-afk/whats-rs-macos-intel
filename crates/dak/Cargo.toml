@@ -11,6 +11,8 @@ preview = []
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "svg", "advanced", "advanced-shaping", "crisp", "linux-theme-detection", "x11", "wayland"] }
+# Patched in vendor/, for menus that fade in.
+iced_tiny_skia = { version = "0.14", default-features = false, features = ["image", "svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 qrcode = { version = "0.14", default-features = false }
 rfd = { version = "0.15", default-features = false, features = ["tokio", "xdg-portal"] }
@@ -28,6 +30,5 @@ winresource = "0.1"
 
 [dev-dependencies]
 iced_runtime = "0.14"
-iced_tiny_skia = { version = "0.14", default-features = false, features = ["image","svg"] }
 tiny-skia = "0.11"
 tempfile = "3"

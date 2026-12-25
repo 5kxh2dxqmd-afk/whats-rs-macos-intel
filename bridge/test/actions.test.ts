@@ -35,6 +35,10 @@ class FakeSocket extends EventEmitter {
   }
   async sendMessage(...a: any[]) { this.calls.push(['send', ...a]); return { key: {}, messageTimestamp: 1 } }
   async chatModify(...a: any[]) { this.calls.push(['modify', ...a]) }
+  async fetchBlocklist() { this.emit('blocklist.set', { blocklist: [OTHER] }); return [OTHER] }
+  async updateBlockStatus(...a: any[]) { this.calls.push(['block', ...a]) }
+  async groupLeave(...a: any[]) { this.calls.push(['leave', ...a]) }
+  async createCallLink(type: string) { return `T-${type}` }
 }
 
 let dir: string, store: Store, sock: FakeSocket, wa: WhatsApp, live: any[];
@@ -107,4 +111,71 @@ test('pins and stars made on the phone are followed', () => {
   sock.emit('messages.upsert', { messages: [{ key: { remoteJid: PEER, id: 'P1', fromMe: false }, message: { pinInChatMessage: { key: { id: 'M1' }, type: 1 } }, messageTimestamp: 6 }], type: 'notify' });
   sock.emit('messages.update', [{ key: { remoteJid: PEER, id: 'M1' }, update: { starred: true } }]);
   assert.deepEqual(drain(), [{ event: 'mark', chat: PEER, id: 'M1', pinned: true }, { event: 'mark', chat: PEER, id: 'M1', starred: true }]);
+});
+
+test('a one-to-one message with an empty author belongs to that person', () => {
+  const [e] = receive({ key: { remoteJid: PEER, id: 'M1', fromMe: false, participant: '' } });
+  assert.equal(e.messages[0].sender, PEER);
+});
+
+test('forwarded messages say so, also those stored before', async () => {
+  const message = { extendedTextMessage: { text: 'pass it on', contextInfo: { isForwarded: true, forwardingScore: 6, expiration: 86400 } } };
+  assert.equal(receive({ message })[0].messages[0].forwarded, 6);
+  assert.equal(receive()[0].messages[0].forwarded, undefined);
+  receive({ message });
+  sock.emit('connection.update', { connection: 'open' });
+  await new Promise(r => setTimeout(r, 40));
+  const events = drain();
+  assert.deepEqual(events.find(e => e.event === 'forwarded').messages, [{ chat: PEER, id: 'M1', count: 6 }]);
+  assert.ok(events.some(e => e.event === 'chats' && e.chats[0].disappearing === 86400));
+  assert.deepEqual(events.find(e => e.event === 'blocklist').chats, [OTHER]);
+  sock.calls = [];
+  await wa.send({ chat: PEER, id: 'S1', text: 'yo' });
+  assert.equal(sock.calls[0][3].ephemeralExpiration, 86400, 'our messages vanish there too');
+});
+
+test('whole-chat actions', async () => {
+  receive();
+  await wa.modify({ chat: PEER, mutedUntil: Number.MAX_SAFE_INTEGER });
+  assert.deepEqual(sock.calls.pop(), ['modify', { mute: -1 }, PEER]);
+  await wa.disappearing({ chat: PEER, seconds: 604800 });
+  assert.deepEqual(sock.calls.pop(), ['send', PEER, { disappearingMessagesInChat: 604800 }]);
+  assert.deepEqual(drain(), [{ event: 'chats', chats: [{ id: PEER, disappearing: 604800 }] }]);
+  await wa.block({ chat: PEER, blocked: true });
+  assert.deepEqual(sock.calls.pop(), ['block', PEER, 'block']);
+  assert.deepEqual(drain(), [{ event: 'chats', chats: [{ id: PEER, blocked: true }] }]);
+  assert.deepEqual(await wa.callLink({ video: true }), { url: 'https://call.whatsapp.com/video/T-video' });
+  await wa.leave({ chat: '1@g.us' });
+  assert.deepEqual(sock.calls.pop(), ['leave', '1@g.us']);
+  await wa.clear({ chat: PEER });
+  const [, mod] = sock.calls.pop();
+  assert.equal(mod.clear, true);
+  assert.equal(mod.lastMessages[0].key.id, 'M1');
+  assert.deepEqual(drain(), [{ event: 'chatCleared', chat: PEER }]);
+  assert.equal(store.getRaw(PEER, 'M1'), undefined);
+  receive();
+  await wa.deleteChat({ chat: PEER });
+  assert.equal(sock.calls.pop()[1].delete, true);
+  assert.deepEqual(drain(), [{ event: 'chatGone', chat: PEER }]);
+});
+
+test('view once messages only say that they came', () => {
+  const [gone] = receive({ key: { remoteJid: PEER, id: 'V1', fromMe: false, isViewOnce: true }, message: undefined });
+  assert.equal(gone.messages[0].kind, 'viewOnce');
+  const picture = { imageMessage: { mimetype: 'image/jpeg', caption: 'secret', viewOnce: true } };
+  for (const message of [{ viewOnceMessageV2: { message: picture } }, { ephemeralMessage: { message: { viewOnceMessage: { message: picture } } } }, picture]) {
+    const m = receive({ message })[0].messages[0];
+    assert.deepEqual([m.kind, m.text, m.media], ['viewOnce', '', undefined]);
+  }
+});
+
+test('photos sent together name their album', () => {
+  const [event] = receive({ key: { remoteJid: PEER, id: 'A1', fromMe: false }, message: { albumMessage: { expectedImageCount: 2 } } });
+  assert.deepEqual([event.messages[0].kind, event.messages[0].text], ['album', '']);
+  const link = { messageAssociation: { associationType: 1, parentMessageKey: { remoteJid: PEER, id: 'A1' } } };
+  const picture = { imageMessage: { mimetype: 'image/jpeg' } };
+  for (const message of [{ ...picture, messageContextInfo: link }, { ephemeralMessage: { message: { ...picture, messageContextInfo: link } } }]) {
+    assert.equal(receive({ message })[0].messages[0].album, 'A1');
+  }
+  assert.equal(receive({ message: picture })[0].messages[0].album, undefined);
 });

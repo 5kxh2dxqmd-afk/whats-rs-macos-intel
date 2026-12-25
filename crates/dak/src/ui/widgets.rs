@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 pub const REGULAR: Font = Font::with_name("Roboto");
 pub const MEDIUM: Font = Font { weight: font::Weight::Medium, ..Font::with_name("Roboto") };
 
+pub const ITALIC: Font = Font { style: font::Style::Italic, ..Font::with_name("Roboto") };
+
 macro_rules! icons {
     ($($name:ident)*) => { $(
         #[allow(non_upper_case_globals)]
@@ -17,7 +19,7 @@ macro_rules! icons {
 #[allow(non_upper_case_globals)]
 pub mod icon {
     use super::*;
-    icons!(alert archive belloff bell chat clip clock closec copy delivered down download file forward gear group info lock logout maximize media mic minimize newchat pin plus reply restore search send sent smile star tail_in tail_out trash x);
+    icons!(alert archive arrow belloff bell block check checkbox clear link timer uncheck chat clip clock closec copy delivered down download file forward gear group info lock logout maximize media mic minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
 }
 pub type Icon = LazyLock<svg::Handle>;
 
@@ -85,11 +87,13 @@ pub fn chip<'a>(p: &'static Palette, s: String, on: bool, m: Message) -> button:
     button(strong(s, ink)).padding([5, 12]).on_press(m).style(move |t, st| button::Style { border: Border { color: p.line, width: 1.0, radius: 16.0.into() }, ..flat(on.then_some(p.accent_soft), if on { p.accent_soft } else { p.surface_raised }, ink, 16.0)(t, st) })
 }
 pub fn item<'a>(p: &'static Palette, i: &'static Icon, s: &'a str, m: Message) -> Element<'a> {
-    button(row![draw(i, 20.0, p.ink), body(s, p.ink)].spacing(12).align_y(Center)).width(Length::Fill).padding(8).on_press(m).style(flat(None, p.surface_raised, p.ink, 8.0)).into()
+    button(row![draw(i, 20.0, p.ink), preview(s, p.ink)].spacing(12).align_y(Center)).width(Length::Fill).padding(8).on_press(m).style(flat(None, p.surface_raised, p.ink, 12.0)).into()
 }
 
 pub fn person(p: &'static Palette, id: &str) -> (Color, Color) {
-    p.person[id.bytes().map(usize::from).sum::<usize>() % 4]
+    // Numbers in one group are often alike, so every digit has to count.
+    let hash = id.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    p.person[(hash >> 13) as usize % p.person.len()]
 }
 pub fn avatar<'a>(p: &'static Palette, id: &str, who: &str, size: f32, photo: Option<&image::Handle>) -> Element<'a> {
     if let Some(photo) = photo {
@@ -140,5 +144,4 @@ pub fn ticks<'a>(p: &'static Palette, status: u8) -> Element<'a> {
 }
 
 pub fn gap<'a>(w: f32, h: f32) -> Element<'a> { Space::new().width(w).height(h).into() }
-pub fn wide<'a>() -> Element<'a> { Space::new().width(Length::Fill).into() }
 pub fn pad(top: f32, right: f32, bottom: f32, left: f32) -> Padding { padding::top(top).right(right).bottom(bottom).left(left) }

@@ -10,14 +10,15 @@ const SCHEMA: &str = "
 CREATE TABLE chats (
   id TEXT PRIMARY KEY, name TEXT, ts INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0,
   pinned INTEGER NOT NULL DEFAULT 0, muted_until INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
-  draft TEXT NOT NULL DEFAULT ''
+  draft TEXT NOT NULL DEFAULT '', disappearing INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE TABLE contacts (id TEXT PRIMARY KEY, name TEXT, notify TEXT) WITHOUT ROWID;
 CREATE TABLE messages (
   n INTEGER PRIMARY KEY, chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT, from_me INTEGER NOT NULL, ts INTEGER NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL, status INTEGER NOT NULL, quote_id TEXT, quote_sender TEXT, quote_text TEXT,
   mime TEXT, file_name TEXT, size INTEGER, width INTEGER, height INTEGER, seconds INTEGER,
-  path TEXT, edited INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, UNIQUE (chat, id)
+  path TEXT, edited INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+  forwarded INTEGER NOT NULL DEFAULT 0, album TEXT, UNIQUE (chat, id)
 );
 CREATE INDEX messages_time ON messages (chat, ts, n);
 CREATE INDEX messages_waiting ON messages (status) WHERE status = 1;
@@ -41,6 +42,9 @@ pub struct ChatRow {
     pub archived: bool,
     pub draft: String,
     pub last: Option<Last>,
+    /// Seconds until new messages vanish, 0 for never.
+    pub disappearing: i64,
+    pub blocked: bool,
 }
 
 impl ChatRow {
@@ -81,6 +85,23 @@ pub struct MessageRow {
     pub starred: bool,
     pub pinned: bool,
     pub reactions: String,
+    /// How often it was passed on, 0 for never.
+    pub forwarded: i64,
+    /// The album message this was sent in.
+    pub album: Option<String>,
+}
+
+impl MessageRow {
+    /// Shown as a picture, which is what an album is made of.
+    pub fn pictured(&self) -> bool { matches!(self.kind.as_str(), "image" | "video") }
+}
+
+/// A message that matches a search in its chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub id: String,
+    pub ts: i64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,7 +197,7 @@ impl Store {
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
-            tx.execute_batch("PRAGMA user_version = 2")?;
+            tx.execute_batch("PRAGMA user_version = 4")?;
         }
         if version == 1 {
             // Also drops masked numbers (+91∙∙∙∙∙∙∙∙18) that were saved as names;
@@ -188,6 +209,22 @@ impl Store {
                  UPDATE contacts SET notify = NULL WHERE notify LIKE '%∙∙∙%';
                  PRAGMA user_version = 2;",
             )?;
+        }
+        if version == 1 || version == 2 {
+            // One-to-one messages could be stored with an empty author, which
+            // left the name out of replies to them.
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE chats ADD COLUMN disappearing INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE chats ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+                 UPDATE messages SET sender = chat WHERE coalesce(sender, '') = '' AND NOT from_me AND chat NOT LIKE '%@g.us';
+                 UPDATE messages SET quote_sender = coalesce((SELECT q.sender FROM messages q WHERE q.chat = messages.chat AND q.id = messages.quote_id), quote_sender)
+                   WHERE quote_id IS NOT NULL AND coalesce(quote_sender, '') = '';
+                 PRAGMA user_version = 3;",
+            )?;
+        }
+        if (1..=3).contains(&version) {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN album TEXT; PRAGMA user_version = 4;")?;
         }
         tx.commit()?;
         Ok(store)
@@ -230,7 +267,7 @@ impl Store {
         let mut q = self.db.prepare_cached(
             "SELECT c.id, k.name, c.name, k.notify, c.ts, c.unread, c.pinned, c.muted_until > ?1, c.archived, c.draft,
                     m.from_me, m.kind, substr(m.text, 1, 160), m.status,
-                    s.name, s.notify, m.sender, (SELECT value FROM meta WHERE key = 'me'), sc.name, (SELECT value FROM meta WHERE key = 'me_username')
+                    s.name, s.notify, m.sender, (SELECT value FROM meta WHERE key = 'me'), sc.name, (SELECT value FROM meta WHERE key = 'me_username'), c.disappearing, c.blocked
              FROM chats c LEFT JOIN contacts k ON k.id = c.id
              LEFT JOIN messages m ON m.n = (SELECT n FROM messages WHERE chat = c.id ORDER BY ts DESC, n DESC LIMIT 1)
              LEFT JOIN contacts s ON s.id = m.sender
@@ -267,7 +304,7 @@ impl Store {
                 }
                 None => None,
             };
-            Ok(ChatRow { id, name, ts: r.get(4)?, unread: r.get(5)?, pinned: r.get(6)?, muted: r.get(7)?, archived: r.get(8)?, draft: r.get(9)?, last })
+            Ok(ChatRow { id, name, ts: r.get(4)?, unread: r.get(5)?, pinned: r.get(6)?, muted: r.get(7)?, archived: r.get(8)?, draft: r.get(9)?, last, disappearing: r.get(20)?, blocked: r.get(21)? })
         })?
         .collect()
     }
@@ -280,7 +317,7 @@ impl Store {
                     m.mime, m.file_name, m.size, m.width, m.height, m.seconds, m.path, m.edited,
                     (SELECT group_concat(emoji || CASE WHEN n > 1 THEN ' ' || n ELSE '' END, ' ' ORDER BY n DESC, emoji)
                      FROM (SELECT emoji, count(*) AS n FROM reactions r WHERE r.chat = m.chat AND r.id = m.id GROUP BY emoji ORDER BY n DESC, emoji LIMIT 4)),
-                    (SELECT value FROM meta WHERE key = 'me'), m.starred, m.pinned
+                    (SELECT value FROM meta WHERE key = 'me'), m.starred, m.pinned, m.forwarded, m.album
              FROM messages m
              LEFT JOIN contacts k ON k.id = m.sender
              LEFT JOIN chats sc ON sc.id = m.sender
@@ -294,6 +331,24 @@ impl Store {
             rows.iter_mut().filter(|m| m.from_me).for_each(|m| m.status = seen(true, m.status));
         }
         Ok(rows)
+    }
+
+    /// The newest messages in a chat that contain `text`.
+    pub fn find(&self, chat: &str, text: &str, limit: usize) -> Result<Vec<Found>> {
+        let like = format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        self.db
+            .prepare_cached("SELECT id, ts, text FROM messages WHERE chat = ?1 AND text LIKE ?2 ESCAPE '\\' ORDER BY ts DESC, n DESC LIMIT ?3")?
+            .query_map(params![chat, like, limit as i64], |r| Ok(Found { id: r.get(0)?, ts: r.get(1)?, text: r.get(2)? }))?
+            .collect()
+    }
+
+    /// How many messages must be loaded to reach this one, 0 when it is not stored.
+    pub fn depth(&self, chat: &str, id: &str) -> Result<usize> {
+        self.db.query_row(
+            "SELECT count(*) FROM messages WHERE chat = ?1 AND (ts, n) >= (SELECT ts, n FROM messages WHERE chat = ?1 AND id = ?2)",
+            [chat, id],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )
     }
 
     pub fn message_text(&self, chat: &str, id: &str) -> Result<Option<(String, String, String)>> {
@@ -467,6 +522,7 @@ fn message_row(r: &Row) -> Result<MessageRow> {
         starred: r.get(27)?,
         pinned: r.get(28)?,
         reactions: r.get::<_, Option<String>>(25)?.unwrap_or_default(),
+        forwarded: r.get(29)?, album: r.get(30)?,
     })
 }
 
@@ -482,6 +538,8 @@ pub fn label(kind: &str) -> &'static str {
         "contact" => "Contact",
         "poll" => "Poll",
         "deleted" => "This message was deleted",
+        "viewOnce" => "View once message",
+        "album" => "Album",
         _ => "Open WhatsApp on your phone to see this message",
     }
 }
@@ -490,12 +548,14 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
     match event {
         Event::Chats { chats } => {
             let mut q = tx.prepare_cached(
-                "INSERT INTO chats (id, name, ts, unread, pinned, muted_until, archived) VALUES (?1, nullif(trim(?2), ''), coalesce(?3, 0), coalesce(?4, 0), coalesce(?5, 0), coalesce(?6, 0), coalesce(?7, 0))
+                "INSERT INTO chats (id, name, ts, unread, pinned, muted_until, archived, disappearing, blocked)
+                 VALUES (?1, nullif(trim(?2), ''), coalesce(?3, 0), coalesce(?4, 0), coalesce(?5, 0), coalesce(?6, 0), coalesce(?7, 0), coalesce(?8, 0), coalesce(?9, 0))
                  ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(?2), ''), name), ts = max(ts, coalesce(?3, 0)), unread = coalesce(?4, unread),
-                   pinned = coalesce(?5, pinned), muted_until = coalesce(?6, muted_until), archived = coalesce(?7, archived)",
+                   pinned = coalesce(?5, pinned), muted_until = coalesce(?6, muted_until), archived = coalesce(?7, archived),
+                   disappearing = coalesce(?8, disappearing), blocked = coalesce(?9, blocked)",
             )?;
             for c in chats {
-                q.execute(params![c.id, c.name, c.ts, c.unread, c.pinned, c.muted_until, c.archived])?;
+                q.execute(params![c.id, c.name, c.ts, c.unread, c.pinned, c.muted_until, c.archived, c.disappearing, c.blocked])?;
             }
             out.chats = true;
         }
@@ -515,11 +575,11 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
         }
         Event::Messages { messages, origin } => {
             let mut insert = tx.prepare_cached(
-                "INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status, quote_id, quote_sender, quote_text, mime, file_name, size, width, height, seconds)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                "INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status, quote_id, quote_sender, quote_text, mime, file_name, size, width, height, seconds, forwarded, album)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             )?;
             let mut refresh = tx.prepare_cached(
-                "UPDATE messages SET status = max(status, ?3), mime = coalesce(mime, ?4), width = coalesce(width, ?5), height = coalesce(height, ?6), size = coalesce(size, ?7),
+                "UPDATE messages SET status = max(status, ?3), mime = coalesce(mime, ?4), width = coalesce(width, ?5), height = coalesce(height, ?6), size = coalesce(size, ?7), forwarded = max(forwarded, ?10), album = coalesce(album, ?11),
                    kind = iif(kind = 'unsupported', ?8, kind), text = iif(kind = 'unsupported', ?9, text) WHERE chat = ?1 AND id = ?2 AND kind <> 'deleted'",
             )?;
             let mut chat = tx.prepare_cached(
@@ -542,12 +602,12 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                 let f = m.media.clone().unwrap_or_default();
                 let new = insert.execute(params![
                     m.chat, m.id, m.sender, m.from_me, m.ts, m.kind, m.text, m.status, q.map(|q| &q.id), q.and_then(|q| q.sender.as_ref()), q.map(|q| &q.text),
-                    f.mime, f.name, f.size, f.width, f.height, f.seconds
+                    f.mime, f.name, f.size, f.width, f.height, f.seconds, m.forwarded.unwrap_or(0), m.album
                 ])? > 0;
                 if !new {
-                    refresh.execute(params![m.chat, m.id, m.status, f.mime, f.width, f.height, f.size, m.kind, m.text])?;
+                    refresh.execute(params![m.chat, m.id, m.status, f.mime, f.width, f.height, f.size, m.kind, m.text, m.forwarded.unwrap_or(0), m.album])?;
                 }
-                let counts = new && !m.from_me && *origin != Origin::History && m.kind != "deleted";
+                let counts = new && !m.from_me && *origin != Origin::History && !matches!(m.kind.as_str(), "deleted" | "album");
                 let muted: bool = chat.query_row(params![m.chat, m.ts, counts as i64, now], |r| r.get(0))?;
                 // Only a direct/group peer's incoming push name is learned. Our own
                 // name and group ids never become a title.
@@ -619,11 +679,47 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             tx.execute("DELETE FROM chats WHERE id = ?", [chat])?;
             out.touch(chat);
         }
+        Event::ChatCleared { chat } => {
+            for table in ["messages", "reactions", "receipts"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE chat = ?"), [chat])?;
+            }
+            tx.execute("UPDATE chats SET unread = 0 WHERE id = ?", [chat])?;
+            out.touch(chat);
+        }
+        Event::Blocklist { chats } => {
+            tx.execute("UPDATE chats SET blocked = 0 WHERE blocked", [])?;
+            let mut q = tx.prepare_cached("INSERT INTO chats (id, blocked) VALUES (?, 1) ON CONFLICT DO UPDATE SET blocked = 1")?;
+            chats.iter().try_for_each(|c| q.execute([c]).map(drop))?;
+            out.chats = true;
+        }
+        Event::Forwarded { messages, view_once, albums } => {
+            for m in albums {
+                let sql = match m.album {
+                    Some(_) => "UPDATE messages SET album = ?3 WHERE chat = ?1 AND id = ?2",
+                    None => "UPDATE messages SET kind = 'album', text = '', album = ?3 WHERE chat = ?1 AND id = ?2 AND kind <> 'deleted'",
+                };
+                if tx.execute(sql, params![m.chat, m.id, m.album])? > 0 {
+                    out.touch(&m.chat);
+                }
+            }
+            for m in view_once {
+                tx.execute("UPDATE messages SET kind = 'viewOnce', text = '', path = NULL, mime = NULL, file_name = NULL WHERE chat = ? AND id = ? AND kind <> 'deleted'", [&m.chat, &m.id])?;
+                out.touch(&m.chat);
+            }
+            let mut q = tx.prepare_cached("UPDATE messages SET forwarded = max(forwarded, ?3) WHERE chat = ?1 AND id = ?2")?;
+            for m in messages {
+                if q.execute(params![m.chat, m.id, m.count])? > 0 {
+                    out.touch(&m.chat);
+                }
+            }
+        }
         Event::Merge { from, to } => {
             tx.execute(
-                "INSERT INTO chats SELECT ?2, nullif(trim(name), ''), ts, unread, pinned, muted_until, archived, draft FROM chats WHERE id = ?1
+                "INSERT INTO chats (id, name, ts, unread, pinned, muted_until, archived, draft, disappearing, blocked)
+                 SELECT ?2, nullif(trim(name), ''), ts, unread, pinned, muted_until, archived, draft, disappearing, blocked FROM chats WHERE id = ?1
                  ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(name), ''), excluded.name), ts = max(ts, excluded.ts), unread = unread + excluded.unread,
-                   pinned = max(pinned, excluded.pinned), muted_until = max(muted_until, excluded.muted_until), draft = iif(draft = '', excluded.draft, draft)",
+                   pinned = max(pinned, excluded.pinned), muted_until = max(muted_until, excluded.muted_until), draft = iif(draft = '', excluded.draft, draft),
+                   disappearing = max(disappearing, excluded.disappearing), blocked = max(blocked, excluded.blocked)",
                 [from, to],
             )?;
             tx.execute("DELETE FROM chats WHERE id = ?", [from])?;
@@ -1100,7 +1196,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         let old = Connection::open(&path).unwrap();
-        old.execute_batch(&SCHEMA.replace(" starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, UNIQUE", " UNIQUE")).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute_batch("ALTER TABLE messages DROP COLUMN starred; ALTER TABLE messages DROP COLUMN pinned; ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;").unwrap();
         old.execute_batch(&format!("PRAGMA user_version = 1; INSERT INTO chats (id, ts) VALUES ('{A}', 1), ('9@lid', 2);
             INSERT INTO contacts VALUES ('{A}', '+91∙∙∙∙∙∙∙∙18', 'Asha'), ('9@lid', '+91∙∙∙∙∙∙∙∙07', 'Neil'), ('x', 'Meera', NULL);")).unwrap();
         drop(old);
@@ -1130,5 +1227,59 @@ mod tests {
             s.apply(2 + i as i64, &reaction(A, "1", sender, emoji), 0).unwrap();
         }
         assert_eq!(reactions(&s, A, "1"), "😂 3 😀 2 😁 😃");
+    }
+
+    #[test]
+    fn an_older_database_gains_authors_and_keeps_its_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute_batch(
+            "ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;
+             INSERT INTO chats (id, name, ts) VALUES ('1@s.whatsapp.net', 'Asha', 5);
+             INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status) VALUES ('1@s.whatsapp.net', 'a', '', 0, 4, 'text', 'mood 100%', 4);
+             INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status, quote_id, quote_sender, quote_text) VALUES ('1@s.whatsapp.net', 'b', 'me', 1, 5, 'text', 'why', 4, 'a', '', 'mood 100%');
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(old);
+        let mut s = Store::open(&path).unwrap();
+        let m = s.messages("1@s.whatsapp.net", 10).unwrap();
+        assert_eq!((m[0].sender_name.as_str(), m[1].quote.as_ref().unwrap().2.as_str()), ("Asha", "Asha"));
+        assert_eq!(s.find("1@s.whatsapp.net", "100%", 9).unwrap().len(), 1);
+        assert_eq!(s.find("1@s.whatsapp.net", "1_0", 9).unwrap().len(), 0, "wildcards are plain text");
+        assert_eq!((s.depth("1@s.whatsapp.net", "a").unwrap(), s.depth("1@s.whatsapp.net", "zz").unwrap()), (2, 0));
+        for (n, e) in [
+            r#"{"event":"forwarded","messages":[{"chat":"1@s.whatsapp.net","id":"a","count":6}]}"#,
+            r#"{"event":"blocklist","chats":["1@s.whatsapp.net"]}"#,
+            r#"{"event":"chats","chats":[{"id":"1@s.whatsapp.net","disappearing":86400}]}"#,
+        ].iter().enumerate() {
+            s.apply(n as i64 + 1, &serde_json::from_str(e).unwrap(), 0).unwrap();
+        }
+        assert_eq!(s.messages("1@s.whatsapp.net", 10).unwrap()[0].forwarded, 6);
+        let c = only(&s);
+        assert_eq!((c.disappearing, c.blocked), (86400, true));
+        s.apply(9, &serde_json::from_str(r#"{"event":"chatCleared","chat":"1@s.whatsapp.net"}"#).unwrap(), 0).unwrap();
+        assert!(s.messages("1@s.whatsapp.net", 10).unwrap().is_empty());
+        assert_eq!(only(&s).name, "Asha", "the chat itself stays");
+    }
+
+    #[test]
+    fn albums_link_new_and_stored_photos_and_count_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&d.path().join("t.db")).unwrap();
+        let mut seq = 0;
+        let mut ev = |s: &mut Store, j: &str| { seq += 1; s.apply(seq, &serde_json::from_str(j).unwrap(), 0).unwrap() };
+        let new = ev(&mut s, r#"{"event":"messages","origin":"live","messages":[
+            {"id":"A","chat":"1@s.whatsapp.net","fromMe":false,"ts":1,"text":"","status":3,"kind":"album"},
+            {"id":"B","chat":"1@s.whatsapp.net","fromMe":false,"ts":2,"text":"","status":3,"kind":"image","album":"A"},
+            {"id":"C","chat":"1@s.whatsapp.net","fromMe":false,"ts":3,"text":"","status":3,"kind":"image"},
+            {"id":"D","chat":"1@s.whatsapp.net","fromMe":false,"ts":4,"text":"Media album","status":3,"kind":"text"}]}"#);
+        assert_eq!(new.notify.len(), 3, "the album itself is not news");
+        ev(&mut s, r#"{"event":"forwarded","messages":[],"viewOnce":[],"albums":[{"chat":"1@s.whatsapp.net","id":"C","album":"D"},{"chat":"1@s.whatsapp.net","id":"D"}]}"#);
+        let m = s.messages("1@s.whatsapp.net", 9).unwrap();
+        assert_eq!(m.iter().map(|m| m.album.as_deref()).collect::<Vec<_>>(), [None, Some("A"), Some("D"), None]);
+        assert_eq!((m[3].kind.as_str(), m[3].text.as_str()), ("album", ""));
     }
 }

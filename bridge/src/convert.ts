@@ -1,6 +1,6 @@
 /** Pure conversions from Baileys shapes to the contract in protocol.ts. */
-import { WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType } from 'baileys';
-import type { WAMessage, WAMessageContent, proto } from 'baileys';
+import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType } from 'baileys';
+import type { WAMessage, WAMessageContent } from 'baileys';
 import type { Kind, Media, Message, Quote, Status } from './protocol.ts';
 
 type Num = number | { toNumber(): number } | null | undefined;
@@ -67,7 +67,7 @@ const locationBody = (
 const LABEL: Partial<Record<Kind, string>> = {
   image: 'Photo', video: 'Video', audio: 'Audio', voice: 'Voice message', document: 'Document',
   sticker: 'Sticker', location: 'Location', contact: 'Contact', poll: 'Poll',
-  deleted: 'This message was deleted', unsupported: 'Open WhatsApp on your phone to see this message',
+  deleted: 'This message was deleted', viewOnce: 'View once message', album: 'Album', unsupported: 'Open WhatsApp on your phone to see this message',
 };
 
 export const label = (kind: Kind): string => LABEL[kind] ?? 'Message';
@@ -251,7 +251,7 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
     return convert(pollV4, depth + 1) ?? { kind: 'unsupported', text: '' };
   }
 
-  if (m.albumMessage) return { kind: 'text', text: 'Media album · Open WhatsApp on your phone to view' };
+  if (m.albumMessage) return { kind: 'album', text: '' };
   if (m.lottieStickerMessage) return { kind: 'text', text: 'Animated sticker · Open WhatsApp on your phone to view' };
 
   if (m.protocolMessage || m.reactionMessage || m.encReactionMessage || m.pollUpdateMessage
@@ -264,24 +264,52 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
 
 /** Undefined for messages that are not shown: reactions, edits, key exchange and the like. */
 export function body(content: WAMessageContent | null | undefined): Body | undefined {
-  return convert(content, 0);
+  return viewOnce(content) ? { kind: 'viewOnce', text: '' } : convert(content, 0);
 }
+
+/** Meant to be opened once, on the phone. Linked devices only say that it came. */
+export function viewOnce(content: WAMessageContent | null | undefined): boolean {
+  for (let m = content, depth = 0; m && depth < 5; depth++) {
+    if (m.viewOnceMessage || m.viewOnceMessageV2 || m.viewOnceMessageV2Extension) return true;
+    if (m.imageMessage?.viewOnce || m.videoMessage?.viewOnce || m.audioMessage?.viewOnce) return true;
+    m = (m.ephemeralMessage ?? m.deviceSentMessage ?? m.documentWithCaptionMessage)?.message;
+  }
+  return false;
+}
+
+/** The id of the album a photo or video was sent in. */
+export function album(content: WAMessageContent | null | undefined): string | undefined {
+  for (const m of [content, normalizeMessageContent(content)]) {
+    const link = m?.messageContextInfo?.messageAssociation;
+    if (link?.associationType === proto.MessageAssociation.AssociationType.MEDIA_ALBUM && link.parentMessageKey?.id) return link.parentMessageKey.id;
+  }
+  return undefined;
+}
+
+/** How often a message was passed on. The flag can come without a count. */
+export const forwarded = (c: Context): number => Math.max(c?.forwardingScore ?? 0, c?.isForwarded ? 1 : 0);
 
 export function message(m: WAMessage, chat: string, id: (jid: string) => string, me: string | undefined): Message | undefined {
   if (!m.key.id) return undefined;
   let b = body(m.message);
   if (!b) {
-    if (m.messageStubType === WAMessageStubType.CIPHERTEXT) b = { kind: 'unsupported', text: '' };
+    if (m.key.isViewOnce) b = { kind: 'viewOnce', text: '' };
+    else if (m.messageStubType === WAMessageStubType.CIPHERTEXT) b = { kind: 'unsupported', text: '' };
     else if (m.messageStubType === WAMessageStubType.REVOKE) b = { kind: 'deleted', text: '' };
     else return undefined;
   }
   const fromMe = !!m.key.fromMe;
   const out: Message = { id: m.key.id, chat, fromMe, ts: num(m.messageTimestamp as Num), kind: b.kind, text: b.text, status: status(m.status, fromMe ? 2 : 3) };
-  const who = fromMe ? me : (m.key.participant ?? m.participant ?? (isJidGroup(chat) ? undefined : chat));
+  // One-to-one messages can arrive with an empty participant, not only a missing one.
+  const who = fromMe ? me : (m.key.participant || m.participant || (isJidGroup(chat) ? undefined : chat));
   if (who) out.sender = id(who);
   if (m.pushName && !fromMe) out.senderName = m.pushName;
   if (b.media) out.media = b.media;
   const c = b.context;
+  const count = forwarded(c);
+  if (count) out.forwarded = count;
+  const parent = b.kind === 'image' || b.kind === 'video' ? album(m.message) : undefined;
+  if (parent) out.album = parent;
   if (c?.stanzaId && c.quotedMessage) {
     const q = body(c.quotedMessage);
     const quote: Quote = { id: c.stanzaId, text: q ? q.text || label(q.kind) : 'Message' };

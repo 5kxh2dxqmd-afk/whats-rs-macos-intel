@@ -226,8 +226,14 @@ impl core::Renderer for Renderer {
         quad: renderer::Quad,
         background: impl Into<Background>,
     ) {
+        let (mut quad, mut background) = (quad, background.into());
+        if fade::on() {
+            quad.border.color = fade::color(quad.border.color);
+            quad.shadow.color = fade::color(quad.shadow.color);
+            background = background.scale_alpha(fade::get());
+        }
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_quad(quad, background.into(), transformation);
+        layer.draw_quad(quad, background, transformation);
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
@@ -285,7 +291,7 @@ impl core::text::Renderer for Renderer {
         layer.draw_paragraph(
             text,
             position,
-            color,
+            fade::color(color),
             clip_bounds,
             transformation,
         );
@@ -299,7 +305,7 @@ impl core::text::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_editor(editor, position, color, clip_bounds, transformation);
+        layer.draw_editor(editor, position, fade::color(color), clip_bounds, transformation);
     }
 
     fn fill_text(
@@ -310,7 +316,7 @@ impl core::text::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_text(text, position, color, clip_bounds, transformation);
+        layer.draw_text(text, position, fade::color(color), clip_bounds, transformation);
     }
 }
 
@@ -408,6 +414,8 @@ impl core::image::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
+        let mut image = image;
+        image.opacity *= fade::get();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
 }
@@ -428,6 +436,8 @@ impl core::svg::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
+        let mut svg = svg;
+        svg.opacity *= fade::get();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }
 }
@@ -464,5 +474,35 @@ impl renderer::Headless for Renderer {
         let viewport = Viewport::with_physical_size(size, scale_factor);
 
         window::compositor::screenshot(self, &viewport, background_color)
+    }
+}
+
+/// Dak: draws a whole subtree see-through, for menus that fade in. iced has no
+/// group opacity, so every colour recorded inside `with` is thinned instead.
+pub mod fade {
+    use super::core::Color;
+    use std::cell::Cell;
+
+    thread_local!(static ALPHA: Cell<f32> = const { Cell::new(1.0) });
+
+    pub(crate) fn get() -> f32 {
+        ALPHA.get()
+    }
+    pub(crate) fn on() -> bool {
+        get() < 1.0
+    }
+    pub(crate) fn color(color: Color) -> Color {
+        color.scale_alpha(get())
+    }
+
+    pub fn with(alpha: f32, draw: impl FnOnce()) {
+        struct Back(f32);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ALPHA.set(self.0);
+            }
+        }
+        let _back = Back(ALPHA.replace(get() * alpha));
+        draw();
     }
 }

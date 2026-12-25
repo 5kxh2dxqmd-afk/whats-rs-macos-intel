@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1;
 
 export type Kind =
   | 'text' | 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker'
-  | 'location' | 'contact' | 'poll' | 'deleted' | 'unsupported';
+  | 'location' | 'contact' | 'poll' | 'deleted' | 'viewOnce' | 'album' | 'unsupported';
 
 /** Status: 0 failed, 1 sending, 2 sent, 3 delivered, 4 read. */
 export type Status = 0 | 1 | 2 | 3 | 4;
@@ -29,6 +29,10 @@ export interface Message {
   status: Status;
   quote?: Quote;
   media?: Media;
+  /** How often it was passed on; WhatsApp says "many times" from 5. Absent when never. */
+  forwarded?: number;
+  /** The `album` message this photo or video belongs to. */
+  album?: string;
 }
 
 /** Absent means unchanged. */
@@ -40,6 +44,9 @@ export interface Chat {
   pinned?: boolean;
   mutedUntil?: number;
   archived?: boolean;
+  /** Seconds until messages vanish, 0 for never. */
+  disappearing?: number;
+  blocked?: boolean;
 }
 
 export interface Contact { id: string; name?: string; notify?: string }
@@ -57,6 +64,14 @@ export type DurableEvent =
   | { event: 'delete'; chat: string; id: string }
   | { event: 'reaction'; chat: string; id: string; sender: string; emoji: string }
   | { event: 'chatGone'; chat: string }
+  /** Its messages are gone, the chat stays. */
+  | { event: 'chatCleared'; chat: string }
+  /** Everyone blocked; anybody else is not. */
+  | { event: 'blocklist'; chats: string[] }
+  /** Counts for messages the app stored before it knew about them. */
+  | { event: 'forwarded'; messages: { chat: string; id: string; count: number }[]; viewOnce: { chat: string; id: string }[];
+      /** Members name their album; an entry without one is an album itself. */
+      albums: { chat: string; id: string; album?: string }[] }
   /** Absent means unchanged. `gone` removes the message from this account only. */
   | { event: 'mark'; chat: string; id: string; starred?: boolean; pinned?: boolean; gone?: boolean }
   | { event: 'merge'; from: string; to: string };
@@ -94,6 +109,12 @@ export interface Methods {
   download: { params: { chat: string; id: string; dir: string }; result: { path: string } };
   profilePhoto: { params: { chat: string }; result: { path: string | null } };
   modify: { params: { chat: string; pinned?: boolean; archived?: boolean; mutedUntil?: number }; result: null };
+  disappearing: { params: { chat: string; seconds: number }; result: null };
+  block: { params: { chat: string; blocked: boolean }; result: null };
+  clear: { params: { chat: string }; result: null };
+  deleteChat: { params: { chat: string }; result: null };
+  leave: { params: { chat: string }; result: null };
+  callLink: { params: { video: boolean }; result: { url: string } };
   logout: { params: Record<string, never>; result: null };
   shutdown: { params: Record<string, never>; result: null };
 }

@@ -28,6 +28,12 @@ pub enum Command {
     Download { chat: String, id: String },
     ProfilePhoto { chat: String },
     Flag { chat: String, flag: Flag },
+    Disappearing { chat: String, seconds: i64 },
+    Block { chat: String, blocked: bool },
+    Clear { chat: String },
+    DeleteChat { chat: String },
+    Leave { chat: String },
+    CallLink { chat: String, video: bool },
     Pair { phone: String },
     Connect,
     Logout,
@@ -43,6 +49,8 @@ pub enum Update {
     Typing { chat: String, active: bool },
     PairCode(Result<String, String>),
     DownloadFailed { id: String },
+    /// A new call link that was asked for in this chat.
+    CallLink { chat: String, url: String },
     /// The bridge answered a profile photo lookup. `path` is `None` when the
     /// chat has no photo; the interface remembers that so it is not asked again.
     ProfilePhoto { chat: String, path: Option<String> },
@@ -90,6 +98,7 @@ enum Asked {
     Read { chat: String, ids: Vec<String> },
     Download { chat: String, id: String },
     Photo { chat: String },
+    CallLink { chat: String },
     Action(&'static str),
     Quiet,
 }
@@ -417,6 +426,7 @@ impl Engine {
             }
             Asked::Pair => self.tell(Update::PairCode(Ok(v["code"].as_str().unwrap_or_default().to_owned()))),
             Asked::Photo { chat } => self.tell(Update::ProfilePhoto { chat, path: photo_path(&v) }),
+            Asked::CallLink { chat } => self.tell(Update::CallLink { chat, url: v["url"].as_str().unwrap_or_default().to_owned() }),
             Asked::Ping | Asked::Action(_) | Asked::Quiet => {}
         }
     }
@@ -439,6 +449,7 @@ impl Engine {
             Asked::Download { id, .. } => self.tell(Update::DownloadFailed { id }),
             Asked::Photo { chat } => self.tell(Update::ProfilePhotoFailed { chat }),
             Asked::Pair => self.tell(Update::PairCode(Err(e.to_owned()))),
+            Asked::CallLink { .. } => self.failed(Asked::Action("create a call link"), e),
             Asked::Action(what) => self.tell(Update::Problem(format!("Could not {what}. {}", if temporary(e) { "Check your connection and try again." } else { e }))),
             Asked::Hello if !temporary(e) => self.tell(Update::Problem(format!("The app and its connection service do not match: {e}. Reinstall Dak."))),
             Asked::Hello | Asked::Ping | Asked::Quiet => {}
@@ -566,6 +577,12 @@ impl Engine {
                 }
                 self.ask("modify", p, Asked::Action("change the chat"), minute);
             }
+            Command::Disappearing { chat, seconds } => self.ask("disappearing", json!({ "chat": chat, "seconds": seconds }), Asked::Action("change disappearing messages"), minute),
+            Command::Block { chat, blocked } => self.ask("block", json!({ "chat": chat, "blocked": blocked }), Asked::Action(if blocked { "block this contact" } else { "unblock this contact" }), minute),
+            Command::Clear { chat } => self.ask("clear", json!({ "chat": chat }), Asked::Action("clear the chat"), minute),
+            Command::DeleteChat { chat } => self.ask("deleteChat", json!({ "chat": chat }), Asked::Action("delete the chat"), minute),
+            Command::Leave { chat } => self.ask("leave", json!({ "chat": chat }), Asked::Action("exit the group"), minute),
+            Command::CallLink { chat, video } => self.ask("callLink", json!({ "video": video }), Asked::CallLink { chat }, minute),
             Command::Pair { phone } => self.ask("pair", json!({ "phone": phone }), Asked::Pair, minute),
             Command::Connect => self.ask("connect", json!({}), Asked::Action("connect"), minute),
             Command::Logout => {

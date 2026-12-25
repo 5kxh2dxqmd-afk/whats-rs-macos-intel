@@ -10,7 +10,7 @@ mod widgets;
 use crate::engine::{self, Command, Update};
 use crate::platform;
 use crate::protocol::Link;
-use crate::store::{ChatRow, Flag, MessageRow, Store};
+use crate::store::{ChatRow, Flag, Found, MessageRow, Store};
 use iced::widget::operation::AbsoluteOffset;
 use iced::widget::{image, operation, text_editor};
 use iced::{Point, Subscription, Task, keyboard, window};
@@ -28,6 +28,9 @@ pub type Element<'a> = iced::Element<'a, Message>;
 pub const SEARCH: &str = "search";
 pub const COMPOSER: &str = "composer";
 pub const FORWARD: &str = "forward";
+pub const FIND: &str = "find";
+/// Loading more than this to reach an old message would make the chat slow.
+const REACH: usize = 1500;
 pub const ROW: f32 = 76.0;
 const PAGE: usize = 60;
 /// Within this many pixels of the newest message the thread follows arrivals.
@@ -41,6 +44,8 @@ const AVATAR_PX: u32 = 96;
 const AVATAR_CACHE: usize = 96;
 /// Bridge lookups allowed to wait at once; scrolling never queues more.
 const AVATAR_REQUESTS: usize = 4;
+/// Photos shown beside a group's messages, for this many recent writers.
+const GROUP_FACES: usize = 24;
 /// Concurrent blocking decodes; decode is bounded work, not done in `view`.
 const AVATAR_DECODES: usize = 2;
 /// Read/decode guard rails for a file picked by the bridge.
@@ -66,7 +71,13 @@ pub enum Chrome { Drag, Resize(window::Direction), Minimize, Maximize, Maximized
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look { System, Dark, Light }
 #[derive(Debug, Clone, PartialEq)]
-pub enum Menu { App, Chat { id: String, y: f32 }, Message(String), React(String), Delete(String), Forward(String), Emoji, LogOut }
+pub enum Menu { App, Chat { id: String, y: f32 }, Message(String), React(String), Delete(Vec<String>), Forward(Vec<String>), Emoji, LogOut,
+    /// The rest is about the open chat: the menu behind its three dots, and what that opens.
+    Thread, Info, Find, Disappearing, CallLink, Sure(Sure) }
+
+/// What to ask about before doing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sure { Block, Clear, Delete, Leave }
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -77,6 +88,9 @@ pub enum Message {
     Search(String),
     Filter(Filter),
     ListScrolled(f32),
+    /// The edge between the list and the chat was dragged, or let go.
+    ListWidth(f32),
+    ListWidthDone,
     ThreadScrolled { from_top: f32, overflow: f32 },
     ThreadScrollInput { from_top: f32, overflow: f32 },
     JumpLatest,
@@ -93,7 +107,24 @@ pub enum Message {
     Emoji(&'static str),
     Star(String),
     PinMessage(String),
-    Remove { id: String, everyone: bool },
+    Remove { ids: Vec<String>, everyone: bool },
+    /// Starts or ends selecting messages, and ticks one.
+    Select(bool),
+    Tick(String),
+    /// Show every photo of an album.
+    Unfold(String),
+    StarTicked,
+    Find(String),
+    /// Shows a message in the open chat; its position comes back in `Found`.
+    Jump(String),
+    Located(f32),
+    Unlight(String),
+    Export,
+    Exported(String, Option<PathBuf>),
+    Disappearing(i64),
+    CallLink(bool),
+    Unblock,
+    Sure(Sure),
     ForwardQuery(String),
     ForwardTo(String),
     Copy(String),
@@ -139,6 +170,12 @@ pub struct Thread {
     /// should be offered.
     pub show_jump: bool,
     scroll: Scroll,
+    /// Ticked messages, while selecting.
+    pub ticked: Option<Vec<String>>,
+    /// The message a jump landed on, lit for a moment.
+    pub lit: Option<String>,
+    /// Albums showing all their photos instead of the first four.
+    pub unfolded: HashSet<String>,
 }
 
 /// What the renderer last told us about the history viewport. `from_top` and
@@ -191,6 +228,21 @@ fn offset_from_bottom(pixels: f32) -> Task<Message> {
     operation::scroll_to(view::THREAD, offset)
 }
 
+/// A chat as text, one message per line, the way WhatsApp exports it.
+fn transcript(messages: &[MessageRow]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for m in messages {
+        let at = chrono::DateTime::from_timestamp(m.ts, 0).unwrap_or_default().with_timezone(&chrono::Local).format("%d/%m/%Y, %-I:%M %P");
+        let text = match m.text.trim() {
+            "" => format!("<{}>", m.file_name.as_deref().unwrap_or(crate::store::label(&m.kind))),
+            text => text.to_owned(),
+        };
+        let _ = writeln!(out, "{at} - {}: {text}", m.sender_name);
+    }
+    out
+}
+
 fn latest() -> Task<Message> { offset_from_bottom(0.0) }
 
 impl Thread {
@@ -205,6 +257,8 @@ impl Thread {
             decoding: HashSet::new(),
             show_jump: false,
             scroll: Scroll::default(),
+            ticked: None,
+            lit: None, unfolded: HashSet::new(),
         }
     }
 
@@ -542,6 +596,8 @@ pub struct App {
     pub filter: Filter,
     pub search: String,
     pub list_y: f32,
+    /// How wide the chat list was dragged; see `list_width` for what fits.
+    list_w: f32,
     pub thread: Option<Thread>,
     pub draft: text_editor::Content,
     pub menu: Option<Menu>,
@@ -549,6 +605,7 @@ pub struct App {
     menu_at: Point,
     menu_more: bool,
     forward_query: String,
+    pub find: (String, Vec<Found>),
     pub problem: Option<String>,
     pub fetching: HashSet<String>,
     unavailable: HashSet<String>,
@@ -603,6 +660,7 @@ pub fn run(store: Store, commands: UnboundedSender<Command>, updates: UnboundedR
     .executor::<Small>()
     .font(include_bytes!("../../assets/fonts/Roboto-Regular.ttf").as_slice())
     .font(include_bytes!("../../assets/fonts/Roboto-Medium.ttf").as_slice())
+    .font(include_bytes!("../../assets/fonts/Roboto-Italic.ttf").as_slice())
     .default_font(widgets::REGULAR)
     .window(window::Settings { size: iced::Size::new(1180.0, 760.0), min_size: Some(iced::Size::new(420.0, 480.0)), position: window::Position::Centered, icon, exit_on_close_request: false, decorations: !cfg!(windows), platform_specific: borderless(), ..Default::default() })
     .run()
@@ -633,10 +691,11 @@ impl App {
         let meta = |k| store.meta(k).ok().flatten();
         let look = match meta("look").as_deref() { Some("dark") => Look::Dark, Some("light") => Look::Light, _ => Look::System };
         let (pattern, linked) = (meta("pattern").as_deref() != Some("off"), meta("me").is_some());
+        let list_w = meta("list_w").and_then(|w| w.parse().ok()).unwrap_or(view::LIST_W);
         let mut app = Self {
             store, commands, p: &DARK, look, system_dark: true, pattern, link: Link::Connecting, linked, qr: None, by_phone: false, phone: String::new(), code: None, history: None,
-            baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, thread: None,
-            draft: text_editor::Content::new(), menu: None, menu_at: Point::ORIGIN, menu_more: false, forward_query: String::new(), problem: None, fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
+            baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, list_w, thread: None,
+            draft: text_editor::Content::new(), menu: None, menu_at: Point::ORIGIN, menu_more: false, forward_query: String::new(), find: Default::default(), problem: None, fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
         };
         app.repaint();
         app.load_chats();
@@ -720,6 +779,10 @@ impl App {
         (phone && self.shown.is_empty()).then_some(digits)
     }
 
+    /// The chat list's width in a window that shows both sides. Each side
+    /// keeps enough room to be usable, also after the window shrinks.
+    pub fn list_width(&self) -> f32 { self.list_w.min(self.size.0 - view::RAIL_W - 380.0).clamp(280.0, 640.0) }
+
     pub fn chat(&self, id: &str) -> Option<&ChatRow> { self.chats.iter().find(|c| c.id == id) }
 
     /// The decoded avatar ready for `chat`, if any. `view` only reads this; all
@@ -774,6 +837,17 @@ impl App {
             && !targets.contains(&thread.chat)
         {
             targets.push(thread.chat.clone());
+        }
+        // In a group, the people who wrote last are shown beside their messages.
+        if let Some(thread) = self.thread.as_ref().filter(|t| t.chat.ends_with("@g.us")) {
+            let mut people = 0;
+            for sender in thread.messages.iter().rev().filter(|m| !m.from_me).filter_map(|m| m.sender.as_ref()) {
+                if people == GROUP_FACES { break; }
+                if !sender.is_empty() && !targets.contains(sender) {
+                    targets.push(sender.clone());
+                    people += 1;
+                }
+            }
         }
         targets
     }
@@ -889,8 +963,16 @@ impl App {
         let mut pictures = Vec::new();
         // Prefetch only the photos most likely to be visible on opening. The
         // remaining media can still be opened from its message.
-        let recent = t.messages.iter().rev().take(20).filter(|m| m.kind == "image").take(4);
-        for m in recent {
+        let mut room = 8;
+        for (i, m) in t.messages.iter().enumerate().rev() {
+            if m.kind != "image" { continue; }
+            let open = m.album.as_ref().is_some_and(|a| t.unfolded.contains(a));
+            if !open {
+                // An album shows four, so the others can wait.
+                let hidden = m.album.is_some() && t.messages[..i].iter().filter(|o| o.pictured() && o.album == m.album).count() >= 4;
+                if hidden || room == 0 || i + 20 < t.messages.len() { continue; }
+                room -= 1;
+            }
             if t.pictures.contains_key(&m.id) || self.unavailable.contains(&m.id) {
                 continue;
             }
@@ -947,6 +1029,30 @@ impl App {
         Task::batch([self.load_thread(), latest(), operation::focus(COMPOSER), self.pump_avatars()])
     }
 
+    /// Puts `text` where the cursor is in the message bar.
+    fn type_in(&mut self, text: String) -> Task<Message> {
+        self.menu = None;
+        Task::batch([self.update(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))))), operation::focus(COMPOSER)])
+    }
+
+    /// The ticked messages, oldest first.
+    pub fn ticked(&self) -> Vec<String> {
+        let Some(t) = &self.thread else { return vec![] };
+        t.ticked.as_ref().map_or_else(Vec::new, |ids| t.messages.iter().filter(|m| ids.contains(&m.id)).map(|m| m.id.clone()).collect())
+    }
+
+    /// The messages shown in one bubble with this one: its album, or only itself.
+    pub fn together(&self, id: &str) -> Vec<String> {
+        let album = self.message(id).filter(|m| m.pictured()).and_then(|m| m.album.as_ref());
+        let (Some(album), Some(t)) = (album, &self.thread) else { return vec![id.to_owned()] };
+        t.messages.iter().filter(|m| m.pictured() && m.album.as_ref() == Some(album)).map(|m| m.id.clone()).collect()
+    }
+
+    /// Reactions to an album go to the album itself, as on the phone.
+    pub fn react_to(&self, id: &str) -> String {
+        self.message(id).filter(|m| m.pictured()).and_then(|m| m.album.clone()).filter(|a| self.message(a).is_some_and(|m| m.kind == "album")).unwrap_or_else(|| id.to_owned())
+    }
+
     fn message(&self, id: &str) -> Option<&MessageRow> { self.thread.as_ref()?.messages.iter().find(|m| m.id == id) }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -957,6 +1063,8 @@ impl App {
             Message::Close => { self.save_draft(); self.thread = None; self.thread_scroll.reset(); self.thread_glide.stop(); self.draft = text_editor::Content::new(); self.menu = None; return self.pump_avatars(); }
             Message::Search(q) => { self.search = q; self.sift(); return self.pump_avatars(); }
             Message::Filter(f) => { self.list_glide.stop(); self.filter = f; self.menu = None; self.search.clear(); self.sift(); return self.pump_avatars(); }
+            Message::ListWidth(w) => { self.list_w = w; self.list_w = self.list_width(); }
+            Message::ListWidthDone => { let _ = self.store.set_meta("list_w", &self.list_w.to_string()); }
             Message::ListScrolled(y) => {
                 self.list_y = y;
                 self.list_y_live.store(y.to_bits(), Ordering::Relaxed);
@@ -1029,31 +1137,131 @@ impl App {
                         let at = self.thread_glide.pressed();
                         self.menu_at = Point::new(at.x, at.y - frame::BAR_H);
                     }
+                    Some(Menu::Find) => { self.find = Default::default(); return operation::focus(FIND); }
                     Some(Menu::Forward(_)) => { self.forward_query.clear(); return operation::focus(FORWARD); }
                     _ => {}
                 }
             }
             Message::MoreReactions => self.menu_more = true,
-            Message::Emoji(e) => {
-                self.menu = None;
-                return Task::batch([self.update(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(e.to_owned()))))), operation::focus(COMPOSER)]);
-            }
+            Message::Emoji(e) => return self.type_in(e.to_owned()),
             Message::Star(id) => {
                 self.menu = None;
-                if let (Some(t), Some(m)) = (&self.thread, self.message(&id)) { self.tell(Command::Star { chat: t.chat.clone(), starred: !m.starred, id }); }
+                if let (Some(t), Some(m)) = (&self.thread, self.message(&id)) {
+                    let (chat, starred) = (t.chat.clone(), !m.starred);
+                    for id in self.together(&id) { self.tell(Command::Star { chat: chat.clone(), starred, id }); }
+                }
             }
             Message::PinMessage(id) => {
                 self.menu = None;
                 if let (Some(t), Some(m)) = (&self.thread, self.message(&id)) { self.tell(Command::Pin { chat: t.chat.clone(), pinned: !m.pinned, id }); }
             }
-            Message::Remove { id, everyone } => {
+            Message::Remove { mut ids, everyone } => {
                 self.menu = None;
-                if let Some(t) = &self.thread { self.tell(Command::Remove { chat: t.chat.clone(), id, everyone }); }
+                // An album without photos has nothing left to show.
+                let gone: HashSet<String> = ids.iter().filter(|id| self.together(id).iter().all(|m| ids.contains(m))).map(|id| self.react_to(id)).collect();
+                ids.extend(gone.into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>());
+                if let Some(t) = &mut self.thread {
+                    t.ticked = None;
+                    let chat = t.chat.clone();
+                    for id in ids { self.tell(Command::Remove { chat: chat.clone(), id, everyone }); }
+                }
+            }
+            Message::Select(on) => {
+                self.menu = None;
+                if let Some(t) = &mut self.thread { t.ticked = on.then(Vec::new); t.reply = None; }
+            }
+            Message::Tick(id) => {
+                let ids = self.together(&id);
+                if let Some(ticked) = self.thread.as_mut().and_then(|t| t.ticked.as_mut()) {
+                    if ticked.contains(&id) { ticked.retain(|t| !ids.contains(t)); } else { ticked.extend(ids); }
+                }
+            }
+            Message::Unfold(album) => {
+                if let Some(t) = &mut self.thread { t.unfolded.insert(album); }
+                return self.load_thread();
+            }
+            Message::StarTicked => {
+                let ids = self.ticked();
+                let starred = !ids.iter().all(|id| self.message(id).is_some_and(|m| m.starred));
+                if let Some(t) = &mut self.thread {
+                    t.ticked = None;
+                    let chat = t.chat.clone();
+                    for id in ids { self.tell(Command::Star { chat: chat.clone(), id, starred }); }
+                }
+            }
+            Message::Find(q) => {
+                let found = match &self.thread {
+                    Some(t) if !q.trim().is_empty() => self.store.find(&t.chat, q.trim(), 50).unwrap_or_default(),
+                    _ => vec![],
+                };
+                self.find = (q, found);
+            }
+            Message::Jump(id) => {
+                self.menu = None;
+                let Some(chat) = self.thread.as_ref().map(|t| t.chat.clone()) else { return Task::none() };
+                let depth = self.store.depth(&chat, &id).unwrap_or(0);
+                if depth == 0 || depth > REACH {
+                    self.problem = Some(if depth == 0 { "That message is not on this computer." } else { "That message is too far back to show here." }.into());
+                    return Task::none();
+                }
+                self.thread_glide.stop();
+                if let Some(t) = &mut self.thread {
+                    t.limit = t.limit.max(depth + 20);
+                    t.scroll.following = false;
+                    t.scroll.settling = false;
+                    t.scroll.hold_top = None;
+                }
+                // Its old position no longer counts; reading it again would undo the above.
+                self.thread_scroll.reset();
+                let load = self.load_thread();
+                let id = self.together(&id).swap_remove(0);
+                if let Some(t) = &mut self.thread { t.lit = Some(id.clone()); }
+                let dim = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1600)).await }, { let id = id.clone(); move |()| Message::Unlight(id.clone()) });
+                return Task::batch([load, iced::advanced::widget::operate(view::Locate::new(&id)).map(Message::Located), dim]);
+            }
+            Message::Located(offset) => return offset_from_bottom(offset),
+            Message::Unlight(id) => if let Some(t) = &mut self.thread && t.lit.as_ref() == Some(&id) { t.lit = None },
+            Message::Export => {
+                self.menu = None;
+                let Some(t) = &self.thread else { return Task::none() };
+                let (chat, name) = (t.chat.clone(), self.chat(&t.chat).map_or_else(String::new, |c| c.name.clone()));
+                let safe: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+                return Task::perform(
+                    async move { rfd::AsyncFileDialog::new().set_title("Export chat").set_file_name(format!("Chat with {safe}.txt")).add_filter("Text", &["txt"]).save_file().await.map(|f| f.path().to_owned()) },
+                    move |path| Message::Exported(chat.clone(), path),
+                );
+            }
+            Message::Exported(chat, Some(path)) => {
+                let written = self.store.messages(&chat, i64::MAX as usize).map_err(|e| e.to_string()).and_then(|m| std::fs::write(&path, transcript(&m)).map_err(|e| e.to_string()));
+                if let Err(e) = written { self.problem = Some(format!("Could not export the chat: {e}")); }
+            }
+            Message::Exported(_, None) => {}
+            Message::Disappearing(seconds) => {
+                self.menu = None;
+                if let Some(t) = &self.thread { self.tell(Command::Disappearing { chat: t.chat.clone(), seconds }); }
+            }
+            Message::CallLink(video) => {
+                self.menu = None;
+                if let Some(t) = &self.thread { self.tell(Command::CallLink { chat: t.chat.clone(), video }); }
+            }
+            Message::Unblock => if let Some(t) = &self.thread { self.tell(Command::Block { chat: t.chat.clone(), blocked: false }) },
+            Message::Sure(what) => {
+                self.menu = None;
+                let Some(chat) = self.thread.as_ref().map(|t| t.chat.clone()) else { return Task::none() };
+                match what {
+                    Sure::Block => self.tell(Command::Block { chat, blocked: true }),
+                    Sure::Clear => self.tell(Command::Clear { chat }),
+                    Sure::Leave => self.tell(Command::Leave { chat }),
+                    Sure::Delete => {
+                        self.tell(Command::DeleteChat { chat });
+                        return self.update(Message::Close);
+                    }
+                }
             }
             Message::ForwardQuery(q) => self.forward_query = q,
             Message::ForwardTo(to) => {
-                if let (Some(Menu::Forward(id)), Some(t)) = (self.menu.take(), &self.thread) {
-                    self.tell(Command::Forward { chat: t.chat.clone(), id, to: to.clone() });
+                if let (Some(Menu::Forward(ids)), Some(t)) = (self.menu.take(), &self.thread) {
+                    for id in ids { self.tell(Command::Forward { chat: t.chat.clone(), id, to: to.clone() }); }
                     return self.open(to);
                 }
             }
@@ -1184,6 +1392,7 @@ impl App {
             Message::Key(Shortcut::Search) => { self.screen = Screen::Chats; return Task::batch([operation::focus(SEARCH), operation::select_all(SEARCH), self.pump_avatars()]); }
             Message::Key(Shortcut::Escape) => {
                 if self.menu.take().is_some() {
+                } else if self.thread.as_mut().is_some_and(|t| t.ticked.take().is_some()) {
                 } else if self.thread.as_mut().is_some_and(|t| t.reply.take().is_some()) {
                 } else if !self.search.is_empty() { self.search.clear(); self.sift(); return self.pump_avatars(); }
                 else if self.screen == Screen::Settings { self.screen = Screen::Chats; return self.pump_avatars(); }
@@ -1245,6 +1454,10 @@ impl App {
             Update::History(p) => self.history = (p < 100.0).then_some(p),
             Update::Typing { chat, active } => if let Some(t) = &mut self.thread && t.chat == chat { t.typing = active },
             Update::PairCode(c) => self.code = Some(c),
+            // Left in the message bar, so that sending it stays a choice.
+            Update::CallLink { chat, url } => if self.thread.as_ref().is_some_and(|t| t.chat == chat) {
+                return self.type_in(url);
+            },
             Update::DownloadFailed { id } => { self.fetching.remove(&id); self.unavailable.insert(id); }
             Update::ProfilePhoto { chat, path } => {
                 // Only answers we are still waiting for in this session count;
@@ -1432,6 +1645,7 @@ mod tests {
             edited: false,
             starred: false, pinned: false,
             reactions: String::new(),
+            forwarded: 0, album: None,
         }
     }
 
@@ -1814,7 +2028,7 @@ mod tests {
     fn avatar_store(count: usize) -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("dak.db")).unwrap();
-        let chats: Vec<crate::protocol::Chat> = (0..count).map(|i| crate::protocol::Chat {
+        let chats: Vec<crate::protocol::Chat> = (0..count).map(|i| crate::protocol::Chat { blocked: None, disappearing: None,
             id: format!("{}@s.whatsapp.net", 1000 + i),
             name: Some(format!("Person {i}")),
             ts: Some(1000 + i as i64),
@@ -2155,7 +2369,7 @@ mod tests {
         let mut store = Store::open(&dir.path().join("dak.db")).unwrap();
         let chat = "1@s.whatsapp.net".to_owned();
         let messages = |range: std::ops::RangeInclusive<i64>| -> Vec<crate::protocol::Message> {
-            range.map(|n| crate::protocol::Message {
+            range.map(|n| crate::protocol::Message { forwarded: None, album: None,
                 id: format!("m{n}"), chat: chat.clone(), sender: None, sender_name: None, from_me: false, ts: n, kind: "text".into(), text: format!("t{n}"), status: 3, quote: None, media: None,
             }).collect()
         };

@@ -9,11 +9,12 @@ import { createWriteStream } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import makeWASocket, {
+  CALL_AUDIO_PREFIX, CALL_VIDEO_PREFIX,
   Browsers, DisconnectReason, areJidsSameUser, defaultReconnectPolicy, downloadMediaMessage, isJidBroadcast, isJidGroup, isJidNewsletter,
   isLidUser, isPnUser, jidNormalizedUser, normalizeMessageContent, proto, useSqliteAuthState,
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket } from 'baileys';
-import { body, message, muteSeconds, num, status } from './convert.ts';
+import { album, body, forwarded, message, muteSeconds, num, status } from './convert.ts';
 import { log, waLogger } from './log.ts';
 import type { Chat, Contact, DurableEvent, LiveEvent, Message, Methods } from './protocol.ts';
 import { reactionAuthor, reactionPairs, reactionText } from './reactions.ts';
@@ -251,6 +252,7 @@ export class WhatsApp {
       if (c.pinned !== undefined) chat.pinned = !!c.pinned;
       if (c.muteEndTime !== undefined) chat.mutedUntil = muteSeconds(c.muteEndTime as never);
       if (c.archived != null) chat.archived = c.archived;
+      if (c.ephemeralExpiration !== undefined && this.#store.setExpiry(chat.id, c.ephemeralExpiration ?? 0)) chat.disappearing = c.ephemeralExpiration ?? 0;
       if (full || Object.keys(chat).length > 1) out.push(chat);
     }
     if (out.length) this.#store.push({ event: 'chats', chats: out });
@@ -280,9 +282,10 @@ export class WhatsApp {
   }
 
   #groupNames(groups: Partial<GroupMetadata>[]) {
-    const chats = groups.flatMap(g => {
+    const chats = groups.flatMap((g): Chat[] => {
       const name = g.id ? cleanName(g.subject) : undefined;
-      return name ? [{ id: g.id!, name }] : [];
+      const changed = !!g.id && 'ephemeralDuration' in g && this.#store.setExpiry(g.id, g.ephemeralDuration ?? 0);
+      return name || changed ? [{ id: g.id!, ...(name ? { name } : {}), ...(changed ? { disappearing: g.ephemeralDuration ?? 0 } : {}) }] : [];
     });
     if (chats.length) this.#store.push({ event: 'chats', chats });
   }
@@ -357,6 +360,8 @@ export class WhatsApp {
         this.#announce(sock);
         this.#refreshNames(sock).catch(e => log('warn', 'refreshing names', e));
         this.#loadGroups(sock).catch(e => log('warn', 'loading groups', e));
+        sock.fetchBlocklist().catch(e => log('warn', 'loading blocked contacts', e));
+        this.#backfill().catch(e => log('warn', 'reading stored messages', e));
       } else if (u.connection === 'close') {
         const err = u.lastDisconnect?.error as (Error & { output?: { statusCode?: number } }) | undefined;
         const code = err?.output?.statusCode;
@@ -384,6 +389,8 @@ export class WhatsApp {
     on('chats.upsert', c => this.#commit(() => this.#chats(c, true)));
     on('chats.update', c => this.#commit(() => this.#chats(c as Partial<WAChat>[], false)));
     on('chats.delete', ids => this.#commit(() => ids.forEach(c => this.#store.push({ event: 'chatGone', chat: this.id(c) }))));
+    on('blocklist.set', b => this.#commit(() => this.#store.push({ event: 'blocklist', chats: b.blocklist.map(this.id) })));
+    on('blocklist.update', b => this.#commit(() => this.#store.push({ event: 'chats', chats: b.blocklist.map(c => ({ id: this.id(c), blocked: b.type === 'add' })) })));
     on('contacts.upsert', c => this.#commit(() => this.#contacts(c)));
     on('contacts.update', c => this.#commit(() => this.#contacts(c)));
     on('groups.upsert', g => this.#commit(() => { g.forEach(x => this.#groups.set(x.id, x)); this.#groupNames(g) }));
@@ -474,6 +481,41 @@ export class WhatsApp {
     if (got) this.#store.setDone('names');
   }
 
+  /** Once per account: what older versions left out of messages they stored. */
+  async #backfill() {
+    if (this.#store.isDone('context2')) return;
+    const newest = new Map<string, { ts: number; seconds: number }>();
+    for (let at = { chat: '', id: '' }; ;) {
+      const page = this.#store.rawAfter(at.chat, at.id, 300);
+      if (this.#closing) return;
+      if (!page.length) break;
+      const messages: { chat: string; id: string; count: number }[] = [];
+      const hidden: { chat: string; id: string }[] = [];
+      const albums: { chat: string; id: string; album?: string }[] = [];
+      for (const { chat, id, ts, body: bytes } of page) {
+        const content = proto.WebMessageInfo.decode(bytes).message;
+        const b = body(content);
+        if (!b) continue;
+        if (b.kind === 'viewOnce') hidden.push({ chat, id });
+        const parent = album(content);
+        if (parent) albums.push({ chat, id, album: parent });
+        else if (b.kind === 'album') albums.push({ chat, id });
+        const count = forwarded(b.context);
+        if (count) messages.push({ chat, id, count });
+        if (ts >= (newest.get(chat)?.ts ?? 0)) newest.set(chat, { ts, seconds: b.context?.expiration ?? 0 });
+      }
+      if (messages.length || hidden.length || albums.length) this.#commit(() => this.#store.push({ event: 'forwarded', messages, viewOnce: hidden, albums }));
+      at = page[page.length - 1]!;
+      await new Promise(r => setImmediate(r));
+    }
+    this.#commit(() => {
+      // Groups say so themselves, see #groupNames.
+      const chats = [...newest].filter(([id, { seconds }]) => !isJidGroup(id) && this.#store.setExpiry(id, seconds)).map(([id, { seconds }]) => ({ id, disappearing: seconds }));
+      if (chats.length) this.#store.push({ event: 'chats', chats });
+      this.#store.setDone('context2');
+    });
+  }
+
   async #loadGroups(sock: WASocket) {
     const groups = Object.values(await sock.groupFetchAllParticipating());
     if (this.#sock !== sock || sock.getStatus() !== 'open') return;
@@ -523,8 +565,13 @@ export class WhatsApp {
     return { code: await this.#sock.requestPairingCode(phone.replace(/\D/g, '')) };
   }
 
+  #lasting(chat: string): { ephemeralExpiration?: number } {
+    const seconds = this.#store.expiry(chat);
+    return seconds ? { ephemeralExpiration: seconds } : {};
+  }
+
   async #deliver(chat: string, id: string, content: AnyMessageContent, options: object = {}) {
-    const sent = await this.#live().sendMessage(chat, content, { messageId: id, ...options });
+    const sent = await this.#live().sendMessage(chat, content, { messageId: id, ...this.#lasting(chat), ...options });
     if (!sent) throw new Error('not sent');
     return { ts: num(sent.messageTimestamp as never) };
   }
@@ -570,7 +617,7 @@ export class WhatsApp {
   }
 
   async forward({ chat, id, to }: P<'forward'>): R<'forward'> {
-    if (!await this.#live().sendMessage(to, { forward: this.#known(chat, id) })) throw new Error('not sent');
+    if (!await this.#live().sendMessage(to, { forward: this.#known(chat, id) }, this.#lasting(to))) throw new Error('not sent');
     return null;
   }
 
@@ -615,14 +662,63 @@ export class WhatsApp {
   async modify({ chat, pinned, archived, mutedUntil }: P<'modify'>): R<'modify'> {
     const s = this.#live();
     if (pinned !== undefined) await s.chatModify({ pin: pinned }, chat);
-    if (mutedUntil !== undefined) await s.chatModify({ mute: mutedUntil ? mutedUntil * 1000 : null }, chat);
+    if (mutedUntil !== undefined) await s.chatModify({ mute: !mutedUntil ? null : mutedUntil >= Number.MAX_SAFE_INTEGER ? -1 : mutedUntil * 1000 }, chat);
     if (archived !== undefined) {
-      const bytes = this.#store.lastRaw(chat);
-      if (!bytes) throw new Error('no messages to archive');
-      const { key, messageTimestamp } = proto.WebMessageInfo.decode(bytes) as WAMessage;
-      await s.chatModify({ archive: archived, lastMessages: [{ key, messageTimestamp }] }, chat);
+      const lastMessages = this.#newest(chat);
+      if (!lastMessages.length) throw new Error('no messages to archive');
+      await s.chatModify({ archive: archived, lastMessages }, chat);
     }
     return null;
+  }
+
+  /** Tells WhatsApp up to where a change to a whole chat goes. */
+  #newest(chat: string): Pick<WAMessage, 'key' | 'messageTimestamp'>[] {
+    const bytes = this.#store.lastRaw(chat);
+    if (!bytes) return [];
+    const { key, messageTimestamp } = proto.WebMessageInfo.decode(bytes) as WAMessage;
+    return [{ key, messageTimestamp }];
+  }
+
+  async disappearing({ chat, seconds }: P<'disappearing'>): R<'disappearing'> {
+    await this.#live().sendMessage(chat, { disappearingMessagesInChat: seconds });
+    this.#commit(() => {
+      this.#store.setExpiry(chat, seconds);
+      this.#store.push({ event: 'chats', chats: [{ id: chat, disappearing: seconds }] });
+    });
+    return null;
+  }
+
+  async block({ chat, blocked }: P<'block'>): R<'block'> {
+    await this.#live().updateBlockStatus(chat, blocked ? 'block' : 'unblock');
+    this.#commit(() => this.#store.push({ event: 'chats', chats: [{ id: chat, blocked }] }));
+    return null;
+  }
+
+  async clear({ chat }: P<'clear'>): R<'clear'> {
+    const s = this.#live();
+    const lastMessages = this.#newest(chat);
+    if (lastMessages.length) await s.chatModify({ clear: true, lastMessages }, chat);
+    this.#commit(() => { this.#store.dropRaw(chat); this.#store.push({ event: 'chatCleared', chat }) });
+    return null;
+  }
+
+  async deleteChat({ chat }: P<'deleteChat'>): R<'deleteChat'> {
+    const s = this.#live();
+    const lastMessages = this.#newest(chat);
+    if (lastMessages.length) await s.chatModify({ delete: true, lastMessages }, chat);
+    this.#commit(() => { this.#store.dropRaw(chat); this.#store.push({ event: 'chatGone', chat }) });
+    return null;
+  }
+
+  async leave({ chat }: P<'leave'>): R<'leave'> {
+    await this.#live().groupLeave(chat);
+    return null;
+  }
+
+  async callLink({ video }: P<'callLink'>): R<'callLink'> {
+    const token = await this.#live().createCallLink(video ? 'video' : 'audio');
+    if (!token) throw new Error('WhatsApp did not return a link');
+    return { url: `${video ? CALL_VIDEO_PREFIX : CALL_AUDIO_PREFIX}${token}` };
   }
 
   async download({ chat, id, dir }: P<'download'>): R<'download'> {

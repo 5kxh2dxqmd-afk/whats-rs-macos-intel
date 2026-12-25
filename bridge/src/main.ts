@@ -71,6 +71,12 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'download': return wa.download(params);
     case 'profilePhoto': return wa.profilePhoto(params);
     case 'modify': return wa.modify(params);
+    case 'disappearing': return wa.disappearing(params);
+    case 'block': return wa.block(params);
+    case 'clear': return wa.clear(params);
+    case 'deleteChat': return wa.deleteChat(params);
+    case 'leave': return wa.leave(params);
+    case 'callLink': return wa.callLink(params);
     case 'logout': return wa.logout();
     case 'shutdown': setImmediate(() => void shutdown()); return null;
     default: throw new Error(`unknown method ${String(method satisfies never)}`);

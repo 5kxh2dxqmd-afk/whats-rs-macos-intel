@@ -1,4 +1,5 @@
 // Shim for production ui/bubble.rs, like widgets.rs.
+use super::widgets;
 pub use super::{Element, Message};
 
 #[path = "../../../src/ui/bubble.rs"]

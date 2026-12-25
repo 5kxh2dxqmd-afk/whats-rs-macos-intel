@@ -12,6 +12,10 @@ pub struct Palette {
     pub bubble_in: Color,
     pub bubble_out: Color,
     pub bubble_inset: Color,
+    /// Behind a quote in a message we received.
+    pub quote_in: Color,
+    /// Our own name in quotes.
+    pub you: Color,
     pub ink: Color,
     pub ink_muted: Color,
     pub line: Color,
@@ -28,7 +32,7 @@ pub struct Palette {
     pub danger: Color,
     pub danger_ground: Color,
     /// (mark, ground) pairs that tell people apart.
-    pub person: [(Color, Color); 4],
+    pub person: [(Color, Color); 8],
 }
 
 pub static DARK: Palette = Palette {
@@ -42,6 +46,8 @@ pub static DARK: Palette = Palette {
     bubble_in: color!(0x242626),
     bubble_out: color!(0x0a3e3e),
     bubble_inset: color!(0x083232),
+    quote_in: color!(0x1d1e1e),
+    you: color!(0xdba685),
     ink: color!(0xfafafa),
     ink_muted: color!(0xa9adad),
     line: color!(0x313333),
@@ -57,7 +63,7 @@ pub static DARK: Palette = Palette {
     read: color!(0x53a6fd),
     danger: color!(0xff9b8f),
     danger_ground: color!(0x3d1f1b),
-    person: [(color!(0xa791ff), color!(0x242447)), (color!(0x53bdeb), color!(0x092c3d)), (color!(0xffb84d), color!(0x3a2a0f)), (color!(0xff8fb1), color!(0x421c2a))],
+    person: [(color!(0xa791ff), color!(0x242447)), (color!(0x53bdeb), color!(0x092c3d)), (color!(0xffb84d), color!(0x3a2a0f)), (color!(0xff8fb1), color!(0x421c2a)), (color!(0x3ddc97), color!(0x0c3324)), (color!(0xff8a65), color!(0x43210f)), (color!(0x5ad1d6), color!(0x0b3335)), (color!(0xe58cf0), color!(0x3a1a40))],
 };
 
 pub static LIGHT: Palette = Palette {
@@ -71,6 +77,8 @@ pub static LIGHT: Palette = Palette {
     bubble_in: color!(0xffffff),
     bubble_out: color!(0xd5f5df),
     bubble_inset: color!(0xc1e8cf),
+    quote_in: color!(0xf4f5f5),
+    you: color!(0x9a5230),
     ink: color!(0x0f1613),
     ink_muted: color!(0x4d5753),
     line: color!(0xd9dedb),
@@ -86,5 +94,5 @@ pub static LIGHT: Palette = Palette {
     read: color!(0x0b62a8),
     danger: color!(0xa8261a),
     danger_ground: color!(0xfde6e2),
-    person: [(color!(0x5a3fd0), color!(0xe6e0ff)), (color!(0x0a5c85), color!(0xd8eefa)), (color!(0x7a4700), color!(0xfcebcd)), (color!(0xa11c4b), color!(0xfde1e9))],
+    person: [(color!(0x5a3fd0), color!(0xe6e0ff)), (color!(0x0a5c85), color!(0xd8eefa)), (color!(0x7a4700), color!(0xfcebcd)), (color!(0xa11c4b), color!(0xfde1e9)), (color!(0x0b6b45), color!(0xd3f3e3)), (color!(0x9c3a14), color!(0xfde3d8)), (color!(0x0a6266), color!(0xd2f1f2)), (color!(0x86209a), color!(0xf6def9))],
 };
