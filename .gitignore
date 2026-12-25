@@ -1,0 +1,9 @@
+/target
+/dist
+/runtime
+node_modules
+bridge/dist
+*.log
+*.db
+*.db-*
+.env*

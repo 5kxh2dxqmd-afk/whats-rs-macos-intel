@@ -1,0 +1,510 @@
+//! Runs the bridge as a child process and keeps it running. Owns all writes to
+//! the store. The interface sends `Command`s and receives `Update`s.
+use crate::protocol::{self, Event, Hello, Line, Link};
+use crate::store::{Changes, Flag, Store, Waiting};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command as Process};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::{Instant, sleep_until};
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    Send { chat: String, text: String, quote: Option<String> },
+    SendFile { chat: String, path: PathBuf },
+    Retry { chat: String, id: String },
+    Read { chat: String },
+    React { chat: String, id: String, emoji: String },
+    Typing { chat: String, active: bool },
+    Download { chat: String, id: String },
+    Flag { chat: String, flag: Flag },
+    Pair { phone: String },
+    Connect,
+    Logout,
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum Update {
+    Link { state: Link, qr: Option<String> },
+    Changed { chats: bool, in_chats: Vec<String>, merged: Vec<(String, String)> },
+    Notify { chat: String, id: String },
+    History(f64),
+    Typing { chat: String, active: bool },
+    PairCode(Result<String, String>),
+    DownloadFailed { id: String },
+    Problem(String),
+    Versions { baileys: String },
+    Wiped,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub data: PathBuf,
+    /// How long the bridge may ignore us before it is considered stuck.
+    pub patience: Duration,
+    pub first_backoff: Duration,
+}
+
+impl Config {
+    /// The installed layout first, then the source tree.
+    pub fn locate(data: PathBuf) -> Self {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let here = exe.parent().unwrap_or(Path::new("."));
+        let node = if cfg!(windows) { "node.exe" } else { "node" };
+        let bundled = here.join("runtime").join(node);
+        let program = if bundled.exists() { bundled } else { PathBuf::from(node) };
+        let installed = here.join("bridge").join("bridge.mjs");
+        let script = if installed.exists() { installed } else { PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../bridge/dist/bridge.mjs")) };
+        // Smallest footprint measured; see docs/PERFORMANCE.md.
+        let args = ["--max-semi-space-size=1", "--optimize-for-size", "--max-old-space-size=256", "--no-warnings"].map(String::from).into_iter().chain([script.to_string_lossy().into_owned(), data.to_string_lossy().into_owned()]).collect();
+        Self { program, args, data, patience: Duration::from_secs(30), first_backoff: Duration::from_secs(1) }
+    }
+}
+
+enum Asked {
+    Hello,
+    Ping,
+    Pair,
+    Send { chat: String, id: String },
+    Read { chat: String, ids: Vec<String> },
+    Download { chat: String, id: String },
+    Action(&'static str),
+    Quiet,
+}
+
+struct Bridge {
+    child: Child,
+    lines: Lines<BufReader<ChildStdout>>,
+    out: UnboundedSender<String>,
+    born: Instant,
+}
+
+struct Engine {
+    config: Config,
+    store: Store,
+    ui: UnboundedSender<Update>,
+    bridge: Option<Bridge>,
+    asked: HashMap<u64, (Asked, Instant)>,
+    next: u64,
+    link: Link,
+    busy: HashSet<String>,
+    reading: HashSet<String>,
+    changes: Changes,
+    flush_at: Option<Instant>,
+    start_at: Option<Instant>,
+    backoff: Duration,
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The id is chosen here and reused on every retry, so WhatsApp drops duplicates.
+fn message_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("3EB0{:016X}{:02X}", random() ^ now() as u64, random() as u8)
+}
+
+/// Problems that pass on their own once the connection is back.
+fn temporary(e: &str) -> bool {
+    ["offline", "Connection", "Timed Out", "timed out"].iter().any(|t| e.contains(t))
+}
+
+/// Blocks until `Shutdown`, or until the interface is gone.
+pub fn run(config: Config, store: Store, ui: UnboundedSender<Update>, commands: UnboundedReceiver<Command>) {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    let backoff = config.first_backoff;
+    let engine = Engine {
+        config, store, ui, bridge: None, asked: HashMap::new(), next: 1, link: Link::Connecting, busy: HashSet::new(), reading: HashSet::new(),
+        changes: Changes::default(), flush_at: None, start_at: Some(Instant::now()), backoff,
+    };
+    runtime.block_on(engine.main(commands));
+}
+
+async fn at(when: Option<Instant>) {
+    match when {
+        Some(t) => sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn line(bridge: &mut Option<Bridge>) -> std::io::Result<Option<String>> {
+    match bridge {
+        Some(b) => b.lines.next_line().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Engine {
+    async fn main(mut self, mut commands: UnboundedReceiver<Command>) {
+        let mut ping = tokio::time::interval(self.config.patience * 2);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let deadline = self.asked.values().map(|(_, t)| *t).min();
+            tokio::select! {
+                got = line(&mut self.bridge) => match got {
+                    Ok(Some(l)) => self.line(&l),
+                    _ => self.lost("stopped").await,
+                },
+                command = commands.recv() => match command {
+                    None | Some(Command::Shutdown) => return self.shutdown().await,
+                    Some(c) => self.command(c),
+                },
+                _ = at(self.start_at) => { self.start_at = None; self.spawn(); }
+                _ = at(self.flush_at) => self.flush(),
+                _ = at(deadline) => if self.expire() { self.lost("stopped responding").await },
+                _ = ping.tick() => if self.bridge.is_some() { self.ask("ack", json!({ "seq": 0 }), Asked::Ping, self.config.patience) },
+            }
+        }
+    }
+
+    fn tell(&self, u: Update) {
+        let _ = self.ui.send(u);
+    }
+
+    /// The store failing means a full or broken disk. Say so and stop taking events, so none are lost.
+    fn stored<T>(&self, r: crate::store::Result<T>) -> Option<T> {
+        r.map_err(|e| self.tell(Update::Problem(format!("Dak could not save to disk: {e}")))).ok()
+    }
+
+    // --- process --------------------------------------------------------------
+
+    fn spawn(&mut self) {
+        let log = self.log().map_or(Stdio::null(), Stdio::from);
+        let mut p = Process::new(&self.config.program);
+        p.args(&self.config.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).kill_on_drop(true);
+        #[cfg(windows)]
+        p.creation_flags(0x0800_0000); // no console window
+        let mut child = match p.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.tell(Update::Problem(format!("Dak could not start its connection service: {e}")));
+                return self.again();
+            }
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return self.again() };
+        // A separate writer: if both sides waited on a full pipe, neither would move.
+        let (out, mut lines) = unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(l) = lines.recv().await {
+                if stdin.write_all(l.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.bridge = Some(Bridge { child, lines: BufReader::new(stdout).lines(), out, born: Instant::now() });
+        self.ask("hello", json!({ "protocol": protocol::VERSION }), Asked::Hello, self.config.patience);
+    }
+
+    fn log(&self) -> Option<File> {
+        let path = self.config.data.join("bridge.log");
+        let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000);
+        OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(path).ok()
+    }
+
+    fn again(&mut self) {
+        self.start_at = Some(Instant::now() + self.backoff);
+        self.backoff = (self.backoff * 2).min(Duration::from_secs(30));
+    }
+
+    async fn lost(&mut self, _why: &str) {
+        if let Some(mut b) = self.bridge.take() {
+            let _ = b.child.kill().await;
+            if b.born.elapsed() > Duration::from_secs(60) {
+                self.backoff = self.config.first_backoff;
+            }
+        }
+        for (_, (asked, _)) in std::mem::take(&mut self.asked) {
+            self.failed(asked, "offline");
+        }
+        self.set_link(Link::Offline, None);
+        self.again();
+    }
+
+    async fn shutdown(mut self) {
+        self.flush();
+        self.ask("shutdown", json!({}), Asked::Quiet, self.config.patience);
+        if let Some(mut b) = self.bridge.take()
+            && tokio::time::timeout(Duration::from_secs(4), b.child.wait()).await.is_err()
+        {
+            let _ = b.child.kill().await;
+        }
+    }
+
+    // --- questions and answers ------------------------------------------------
+
+    fn ask(&mut self, method: &str, params: Value, asked: Asked, wait: Duration) {
+        let id = self.next;
+        self.next += 1;
+        let line = json!({ "id": id, "method": method, "params": params }).to_string() + "\n";
+        match &self.bridge {
+            Some(b) if b.out.send(line).is_ok() => {
+                self.asked.insert(id, (asked, Instant::now() + wait));
+            }
+            _ => self.failed(asked, "offline"),
+        }
+    }
+
+    /// True when the bridge itself seems stuck, rather than one slow request.
+    fn expire(&mut self) -> bool {
+        let t = Instant::now();
+        let late: Vec<u64> = self.asked.iter().filter(|(_, (_, d))| *d <= t).map(|(id, _)| *id).collect();
+        let mut stuck = false;
+        for id in late {
+            if let Some((asked, _)) = self.asked.remove(&id) {
+                stuck |= matches!(asked, Asked::Hello | Asked::Ping);
+                self.failed(asked, "timed out");
+            }
+        }
+        stuck
+    }
+
+    fn line(&mut self, line: &str) {
+        match protocol::parse(line) {
+            Ok(Line::Reply { id, result }) => {
+                if let Some((asked, _)) = self.asked.remove(&id) {
+                    match result {
+                        Ok(v) => self.answered(asked, v),
+                        Err(e) => self.failed(asked, &e),
+                    }
+                }
+            }
+            Ok(Line::Event { seq: Some(seq), event }) => {
+                let applied = self.store.apply(seq, &event, now());
+                if let Some(changes) = self.stored(applied) {
+                    self.ask("ack", json!({ "seq": seq }), Asked::Quiet, self.config.patience * 4);
+                    self.changes.absorb(changes);
+                    // Gather a burst into one redraw.
+                    self.flush_at.get_or_insert(Instant::now() + Duration::from_millis(40));
+                }
+            }
+            Ok(Line::Event { seq: None, event }) => self.live(event),
+            Err(_) => {} // Not ours; a library may print to stdout.
+        }
+    }
+
+    fn live(&mut self, event: Event) {
+        match event {
+            Event::Connection { state, qr, user } => {
+                if let Some(u) = user {
+                    let _ = self.store.set_meta("me", &u.id);
+                    if let Some(n) = u.name {
+                        let _ = self.store.set_meta("me_name", &n);
+                    }
+                }
+                if state == Link::Unlinked {
+                    self.changes = Changes::default();
+                    let wiped = self.store.wipe();
+                    self.stored(wiped);
+                    self.busy.clear();
+                    self.tell(Update::Wiped);
+                    self.set_link(Link::Unlinked, None);
+                    return self.ask("connect", json!({}), Asked::Quiet, self.config.patience);
+                }
+                self.set_link(state, qr);
+                if state == Link::Open {
+                    self.pump();
+                    self.send_receipts();
+                }
+            }
+            Event::History { progress } => self.tell(Update::History(progress)),
+            Event::Typing { chat, active } => self.tell(Update::Typing { chat, active }),
+            _ => {}
+        }
+    }
+
+    fn set_link(&mut self, state: Link, qr: Option<String>) {
+        self.link = state;
+        self.tell(Update::Link { state, qr });
+    }
+
+    fn answered(&mut self, asked: Asked, v: Value) {
+        match asked {
+            Asked::Hello => match serde_json::from_value::<Hello>(v) {
+                Ok(h) => {
+                    let bound = self.store.bind_bridge(&h.store);
+                    self.stored(bound);
+                    self.tell(Update::Versions { baileys: h.baileys });
+                    self.ask("connect", json!({}), Asked::Quiet, self.config.patience);
+                }
+                Err(e) => self.tell(Update::Problem(format!("The connection service gave an unexpected answer: {e}"))),
+            },
+            Asked::Send { chat, id } => {
+                self.busy.remove(&chat);
+                let saved = self.store.set_status(&chat, &id, 2);
+                self.stored(saved);
+                self.touch(&chat);
+                self.pump();
+            }
+            Asked::Read { chat, ids } => {
+                self.reading.remove(&chat);
+                let saved = self.store.receipts_sent(&chat, &ids);
+                self.stored(saved);
+            }
+            Asked::Download { chat, id } => {
+                if let Some(path) = v["path"].as_str() {
+                    let saved = self.store.set_path(&chat, &id, path);
+                    self.stored(saved);
+                    self.touch(&chat);
+                }
+            }
+            Asked::Pair => self.tell(Update::PairCode(Ok(v["code"].as_str().unwrap_or_default().to_owned()))),
+            Asked::Ping | Asked::Action(_) | Asked::Quiet => {}
+        }
+    }
+
+    fn failed(&mut self, asked: Asked, e: &str) {
+        match asked {
+            // Stays queued when the connection was the problem; `pump` sends it again.
+            Asked::Send { chat, id } => {
+                self.busy.remove(&chat);
+                if !temporary(e) {
+                    let saved = self.store.set_status(&chat, &id, 0);
+                    self.stored(saved);
+                    self.touch(&chat);
+                    self.pump();
+                }
+            }
+            Asked::Read { chat, .. } => {
+                self.reading.remove(&chat);
+            }
+            Asked::Download { id, .. } => self.tell(Update::DownloadFailed { id }),
+            Asked::Pair => self.tell(Update::PairCode(Err(e.to_owned()))),
+            Asked::Action(what) => self.tell(Update::Problem(format!("Could not {what}. {}", if temporary(e) { "Check your connection and try again." } else { e }))),
+            Asked::Hello if !temporary(e) => self.tell(Update::Problem(format!("The app and its connection service do not match: {e}. Reinstall Dak."))),
+            Asked::Hello | Asked::Ping | Asked::Quiet => {}
+        }
+    }
+
+    fn touch(&mut self, chat: &str) {
+        self.changes.absorb(Changes { chats: true, in_chats: vec![chat.to_owned()], ..Changes::default() });
+        self.flush_at.get_or_insert(Instant::now());
+    }
+
+    fn flush(&mut self) {
+        self.flush_at = None;
+        let c = std::mem::take(&mut self.changes);
+        if c == Changes::default() {
+            return;
+        }
+        self.tell(Update::Changed { chats: c.chats, in_chats: c.in_chats, merged: c.merged });
+        for (chat, id) in c.notify {
+            self.tell(Update::Notify { chat, id });
+        }
+    }
+
+    // --- outgoing -------------------------------------------------------------
+
+    /// Sends what is waiting, one at a time per chat to keep the order.
+    fn pump(&mut self) {
+        if self.link != Link::Open {
+            return;
+        }
+        let waiting = self.store.waiting();
+        for w in self.stored(waiting).unwrap_or_default() {
+            if !self.busy.insert(w.chat.clone()) {
+                continue;
+            }
+            let asked = Asked::Send { chat: w.chat.clone(), id: w.id.clone() };
+            match w.path {
+                Some(path) => self.ask("sendFile", json!({ "chat": w.chat, "id": w.id, "path": path, "caption": w.text }), asked, Duration::from_secs(900)),
+                None => {
+                    let mut p = json!({ "chat": w.chat, "id": w.id, "text": w.text });
+                    if let Some(q) = w.quote {
+                        p["quote"] = q.into();
+                    }
+                    self.ask("send", p, asked, Duration::from_secs(90));
+                }
+            }
+        }
+    }
+
+    fn send_receipts(&mut self) {
+        if self.link != Link::Open {
+            return;
+        }
+        let owed = self.store.receipts();
+        for (chat, ids) in self.stored(owed).unwrap_or_default() {
+            if self.reading.insert(chat.clone()) {
+                self.ask("read", json!({ "chat": chat, "ids": ids }), Asked::Read { chat: chat.clone(), ids }, Duration::from_secs(60));
+            }
+        }
+    }
+
+    fn command(&mut self, c: Command) {
+        let minute = Duration::from_secs(60);
+        match c {
+            Command::Send { chat, text, quote } => self.queue(Waiting { chat, id: message_id(), text, quote, path: None }, "text"),
+            Command::SendFile { chat, path } => {
+                let kind = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+                    Some("jpg" | "jpeg" | "png") => "image",
+                    Some("mp4") => "video",
+                    _ => "document",
+                };
+                self.queue(Waiting { chat, id: message_id(), text: String::new(), quote: None, path: Some(path.to_string_lossy().into_owned()) }, kind);
+            }
+            Command::Retry { chat, id } => {
+                let saved = self.store.set_status(&chat, &id, 1);
+                self.stored(saved);
+                self.touch(&chat);
+                self.pump();
+            }
+            Command::Read { chat } => {
+                let marked = self.store.mark_read(&chat);
+                if self.stored(marked) == Some(true) {
+                    self.touch(&chat);
+                    self.send_receipts();
+                }
+            }
+            Command::React { chat, id, emoji } => {
+                self.ask("react", json!({ "chat": chat, "id": id, "emoji": emoji }), Asked::Action("add the reaction"), minute);
+            }
+            Command::Typing { chat, active } => {
+                if self.link == Link::Open {
+                    self.ask("typing", json!({ "chat": chat, "active": active }), Asked::Quiet, minute);
+                }
+            }
+            Command::Download { chat, id } => {
+                let dir = self.config.data.join("media");
+                self.ask("download", json!({ "chat": chat, "id": id, "dir": dir }), Asked::Download { chat, id }, Duration::from_secs(900));
+            }
+            Command::Flag { chat, flag } => {
+                if self.link != Link::Open {
+                    return self.failed(Asked::Action("change the chat"), "offline");
+                }
+                let saved = self.store.set_flag(&chat, flag);
+                self.stored(saved);
+                self.touch(&chat);
+                let mut p = json!({ "chat": chat });
+                match flag {
+                    Flag::Pinned(v) => p["pinned"] = v.into(),
+                    Flag::Archived(v) => p["archived"] = v.into(),
+                    Flag::MutedUntil(v) => p["mutedUntil"] = v.into(),
+                }
+                self.ask("modify", p, Asked::Action("change the chat"), minute);
+            }
+            Command::Pair { phone } => self.ask("pair", json!({ "phone": phone }), Asked::Pair, minute),
+            Command::Connect => self.ask("connect", json!({}), Asked::Action("connect"), minute),
+            Command::Logout => {
+                self.ask("logout", json!({}), Asked::Action("log out"), minute);
+            }
+            Command::Shutdown => {}
+        }
+    }
+
+    fn queue(&mut self, w: Waiting, kind: &str) {
+        let queued = self.store.queue(&w, kind, now());
+        self.stored(queued);
+        self.touch(&w.chat);
+        self.pump();
+    }
+}

@@ -1,0 +1,91 @@
+/**
+ * The contract between the Rust app and the bridge: one JSON object per line
+ * over stdio. Nothing here may mention Baileys types. Bump PROTOCOL_VERSION
+ * only for a change an older app could not read; adding optional fields is not
+ * such a change. The Rust mirror is crates/dak/src/protocol.rs.
+ */
+export const PROTOCOL_VERSION = 1;
+
+export type Kind =
+  | 'text' | 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker'
+  | 'location' | 'contact' | 'poll' | 'deleted' | 'unsupported';
+
+/** Status: 0 failed, 1 sending, 2 sent, 3 delivered, 4 read. */
+export type Status = 0 | 1 | 2 | 3 | 4;
+
+export interface Media { mime?: string; name?: string; size?: number; width?: number; height?: number; seconds?: number }
+export interface Quote { id: string; sender?: string; text: string }
+
+export interface Message {
+  id: string;
+  chat: string;
+  sender?: string;
+  senderName?: string;
+  fromMe: boolean;
+  /** Unix seconds. */
+  ts: number;
+  kind: Kind;
+  text: string;
+  status: Status;
+  quote?: Quote;
+  media?: Media;
+}
+
+/** Absent means unchanged. */
+export interface Chat {
+  id: string;
+  name?: string;
+  ts?: number;
+  unread?: number;
+  pinned?: boolean;
+  mutedUntil?: number;
+  archived?: boolean;
+}
+
+export interface Contact { id: string; name?: string; notify?: string }
+
+export type ConnectionState = 'connecting' | 'pairing' | 'open' | 'offline' | 'unlinked' | 'replaced';
+
+/** Kept until the app confirms them, so a crash on either side loses nothing. */
+export type DurableEvent =
+  | { event: 'chats'; chats: Chat[] }
+  | { event: 'contacts'; contacts: Contact[] }
+  /** `origin` history is old news; offline and live messages count as unread, only live ones notify. */
+  | { event: 'messages'; messages: Message[]; origin: 'history' | 'offline' | 'live' }
+  | { event: 'status'; updates: { chat: string; id: string; status: Status }[] }
+  | { event: 'edit'; chat: string; id: string; text: string }
+  | { event: 'delete'; chat: string; id: string }
+  | { event: 'reaction'; chat: string; id: string; sender: string; emoji: string }
+  | { event: 'chatGone'; chat: string }
+  | { event: 'merge'; from: string; to: string };
+
+export type LiveEvent =
+  | { event: 'connection'; state: ConnectionState; qr?: string; user?: { id: string; name?: string }; detail?: string }
+  | { event: 'history'; progress: number }
+  | { event: 'typing'; chat: string; active: boolean };
+
+export type Outgoing =
+  | (DurableEvent & { seq: number })
+  | LiveEvent
+  | { id: number; ok: unknown }
+  | { id: number; error: string };
+
+/** `store` changes when event numbering starts over. */
+export interface Hello { protocol: number; store: string; bridge: string; baileys: string; node: string }
+
+export interface Methods {
+  hello: { params: { protocol: number }; result: Hello };
+  ack: { params: { seq: number }; result: null };
+  connect: { params: Record<string, never>; result: null };
+  pair: { params: { phone: string }; result: { code: string } };
+  send: { params: { chat: string; id: string; text: string; quote?: string; at?: number }; result: { ts: number } };
+  sendFile: { params: { chat: string; id: string; path: string; caption?: string }; result: { ts: number } };
+  react: { params: { chat: string; id: string; emoji: string }; result: null };
+  read: { params: { chat: string; ids: string[] }; result: null };
+  typing: { params: { chat: string; active: boolean }; result: null };
+  download: { params: { chat: string; id: string; dir: string }; result: { path: string } };
+  modify: { params: { chat: string; pinned?: boolean; archived?: boolean; mutedUntil?: number }; result: null };
+  logout: { params: Record<string, never>; result: null };
+  shutdown: { params: Record<string, never>; result: null };
+}
+export type Method = keyof Methods;

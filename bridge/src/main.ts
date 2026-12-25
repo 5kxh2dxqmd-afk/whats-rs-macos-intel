@@ -1,0 +1,91 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { log } from './log.ts';
+import { PROTOCOL_VERSION } from './protocol.ts';
+import type { Method, Outgoing } from './protocol.ts';
+import { Store } from './store.ts';
+import { WhatsApp } from './wa.ts';
+
+declare const BAILEYS_VERSION: string;
+declare const BRIDGE_VERSION: string;
+
+const dir = process.argv[2];
+if (!dir) {
+  process.stderr.write('usage: bridge <data folder>\n');
+  process.exit(2);
+}
+mkdirSync(dir, { recursive: true });
+
+const write = (o: Outgoing) => { process.stdout.write(`${JSON.stringify(o)}\n`) };
+const store = new Store(join(dir, 'bridge.db'));
+
+// At most WINDOW events are in flight, so a huge history sync cannot pile up in memory on either side.
+const WINDOW = 50;
+let ready = false;
+let sent = 0;
+let acked = 0;
+const flush = () => {
+  while (ready && sent - acked < WINDOW) {
+    const page = store.pending(sent);
+    if (!page.length) return;
+    for (const e of page) { write(e); sent = e.seq }
+  }
+};
+
+const wa = new WhatsApp(dir, store, write, flush);
+
+let closing = false;
+const shutdown = async (code = 0) => {
+  if (closing) return;
+  closing = true;
+  setTimeout(() => process.exit(code), 3000).unref();
+  await wa.close();
+  store.close();
+  process.exit(code);
+};
+
+const call = async (method: Method, params: never): Promise<unknown> => {
+  switch (method) {
+    case 'hello':
+      if ((params as { protocol: number }).protocol !== PROTOCOL_VERSION) throw new Error(`protocol ${PROTOCOL_VERSION} required`);
+      ready = true;
+      queueMicrotask(flush);
+      return { protocol: PROTOCOL_VERSION, store: store.id, bridge: BRIDGE_VERSION, baileys: BAILEYS_VERSION, node: process.versions.node };
+    case 'ack':
+      acked = Math.max(acked, (params as { seq: number }).seq);
+      store.ack(acked);
+      flush();
+      return null;
+    case 'connect': return wa.connect();
+    case 'pair': return wa.pair(params);
+    case 'send': return wa.send(params);
+    case 'sendFile': return wa.sendFile(params);
+    case 'react': return wa.react(params);
+    case 'read': return wa.read(params);
+    case 'typing': return wa.typing(params);
+    case 'download': return wa.download(params);
+    case 'modify': return wa.modify(params);
+    case 'logout': return wa.logout();
+    case 'shutdown': setImmediate(() => void shutdown()); return null;
+    default: throw new Error(`unknown method ${String(method satisfies never)}`);
+  }
+};
+
+const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+input.on('line', async line => {
+  let id = 0;
+  try {
+    const m = JSON.parse(line) as { id: number; method: Method; params: never };
+    id = m.id;
+    write({ id, ok: (await call(m.method, m.params ?? ({} as never))) ?? null });
+  } catch (e) {
+    write({ id, error: e instanceof Error ? e.message : String(e) });
+  }
+});
+// The app closed or died: never linger as an orphan holding the session.
+input.on('close', () => void shutdown());
+process.stdout.on('error', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
+process.on('unhandledRejection', e => log('error', 'unhandled', e));
+process.on('uncaughtException', e => { log('error', 'crashed', e); void shutdown(1) });

@@ -1,0 +1,26 @@
+[package]
+name = "dak"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A small, fast desktop client for WhatsApp"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "svg", "advanced", "advanced-shaping", "crisp", "linux-theme-detection", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+qrcode = { version = "0.14", default-features = false }
+rfd = { version = "0.15", default-features = false, features = ["tokio", "xdg-portal"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+notify-rust = "4"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
