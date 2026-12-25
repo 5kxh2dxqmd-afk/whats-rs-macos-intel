@@ -44,6 +44,24 @@ pub struct Message {
     pub media: Option<Media>,
     pub forwarded: Option<i64>,
     pub album: Option<String>,
+    pub thumb: Option<String>,
+    pub link: Option<LinkCard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct LinkCard {
+    pub url: String,
+    pub title: String,
+    pub text: Option<String>,
+}
+
+/// What a stored message shows before its file or page is here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Preview {
+    pub chat: String,
+    pub id: String,
+    pub thumb: Option<String>,
+    pub link: Option<LinkCard>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,7 +159,10 @@ pub enum Event {
         view_once: Vec<MessageId>,
         #[serde(default)]
         albums: Vec<AlbumLink>,
+        #[serde(default)]
+        previews: Vec<Preview>,
     },
+    Members { chat: String, people: Vec<String> },
     Mark { chat: String, id: String, starred: Option<bool>, pinned: Option<bool>, #[serde(default)] gone: bool },
     Merge { from: String, to: String },
     Connection { state: Link, qr: Option<String>, user: Option<User> },

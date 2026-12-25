@@ -34,6 +34,14 @@ pub enum Command {
     DeleteChat { chat: String },
     Leave { chat: String },
     CallLink { chat: String, video: bool },
+    /// Asks for our own profile and privacy choices; the next ones change them.
+    Account,
+    Privacy { name: &'static str, value: String },
+    Timer { seconds: i64 },
+    Profile { name: Option<String>, about: Option<String>, username: Option<String> },
+    /// A square JPEG, or `None` to remove the photo.
+    OwnPhoto { path: Option<PathBuf> },
+    Group { name: String, people: Vec<String> },
     Pair { phone: String },
     Connect,
     Logout,
@@ -57,9 +65,22 @@ pub enum Update {
     /// A lookup could not be answered (offline, bridge restart, timeout). Unlike
     /// `ProfilePhoto { path: None }` this is retryable once the bridge is back.
     ProfilePhotoFailed { chat: String },
+    Account(Account),
+    GroupMade { chat: String },
     Problem(String),
     Versions { baileys: String },
     Wiped,
+}
+
+/// Our own profile and privacy choices.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct Account {
+    pub name: String,
+    pub username: Option<String>,
+    pub about: String,
+    /// Seconds that messages in new chats last, 0 for ever.
+    pub timer: i64,
+    pub privacy: std::collections::HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -99,7 +120,13 @@ enum Asked {
     Download { chat: String, id: String },
     Photo { chat: String },
     CallLink { chat: String },
+    Account,
+    /// A change to the account, which is read again either way.
+    Change(&'static str),
+    Group,
     Action(&'static str),
+    /// Puts the chat back as it was if WhatsApp refuses.
+    Flag { chat: String, was: Flag },
     Quiet,
 }
 
@@ -427,7 +454,13 @@ impl Engine {
             Asked::Pair => self.tell(Update::PairCode(Ok(v["code"].as_str().unwrap_or_default().to_owned()))),
             Asked::Photo { chat } => self.tell(Update::ProfilePhoto { chat, path: photo_path(&v) }),
             Asked::CallLink { chat } => self.tell(Update::CallLink { chat, url: v["url"].as_str().unwrap_or_default().to_owned() }),
-            Asked::Ping | Asked::Action(_) | Asked::Quiet => {}
+            Asked::Account => match serde_json::from_value(v) {
+                Ok(account) => self.tell(Update::Account(account)),
+                Err(_) => self.failed(Asked::Account, "unreadable"),
+            },
+            Asked::Change(_) => self.command(Command::Account),
+            Asked::Group => self.tell(Update::GroupMade { chat: v["chat"].as_str().unwrap_or_default().to_owned() }),
+            Asked::Ping | Asked::Action(_) | Asked::Flag { .. } | Asked::Quiet => {}
         }
     }
 
@@ -450,7 +483,20 @@ impl Engine {
             Asked::Photo { chat } => self.tell(Update::ProfilePhotoFailed { chat }),
             Asked::Pair => self.tell(Update::PairCode(Err(e.to_owned()))),
             Asked::CallLink { .. } => self.failed(Asked::Action("create a call link"), e),
-            Asked::Action(what) => self.tell(Update::Problem(format!("Could not {what}. {}", if temporary(e) { "Check your connection and try again." } else { e }))),
+            Asked::Account => self.failed(Asked::Action("read your settings"), e),
+            Asked::Change(what) => {
+                self.failed(Asked::Action(what), e);
+                self.command(Command::Account);
+            }
+            Asked::Group => self.failed(Asked::Action("create the group"), e),
+            // The bridge's log has the reason, which would mean little here.
+            Asked::Action(what) => self.tell(Update::Problem(format!("Could not {what}. {}", if temporary(e) { "Check your connection and try again." } else { "Try again in a moment." }))),
+            Asked::Flag { chat, was } => {
+                let saved = self.store.set_flag(&chat, was);
+                self.stored(saved);
+                self.touch(&chat);
+                self.failed(Asked::Action("change the chat"), e);
+            }
             Asked::Hello if !temporary(e) => self.tell(Update::Problem(format!("The app and its connection service do not match: {e}. Reinstall Dak."))),
             Asked::Hello | Asked::Ping | Asked::Quiet => {}
         }
@@ -566,6 +612,8 @@ impl Engine {
                 if self.link != Link::Open {
                     return self.failed(Asked::Action("change the chat"), "offline");
                 }
+                let was = self.store.flag(&chat, flag);
+                let Some(was) = self.stored(was) else { return };
                 let saved = self.store.set_flag(&chat, flag);
                 self.stored(saved);
                 self.touch(&chat);
@@ -575,7 +623,7 @@ impl Engine {
                     Flag::Archived(v) => p["archived"] = v.into(),
                     Flag::MutedUntil(v) => p["mutedUntil"] = v.into(),
                 }
-                self.ask("modify", p, Asked::Action("change the chat"), minute);
+                self.ask("modify", p, Asked::Flag { chat, was }, minute);
             }
             Command::Disappearing { chat, seconds } => self.ask("disappearing", json!({ "chat": chat, "seconds": seconds }), Asked::Action("change disappearing messages"), minute),
             Command::Block { chat, blocked } => self.ask("block", json!({ "chat": chat, "blocked": blocked }), Asked::Action(if blocked { "block this contact" } else { "unblock this contact" }), minute),
@@ -583,6 +631,18 @@ impl Engine {
             Command::DeleteChat { chat } => self.ask("deleteChat", json!({ "chat": chat }), Asked::Action("delete the chat"), minute),
             Command::Leave { chat } => self.ask("leave", json!({ "chat": chat }), Asked::Action("exit the group"), minute),
             Command::CallLink { chat, video } => self.ask("callLink", json!({ "video": video }), Asked::CallLink { chat }, minute),
+            Command::Account => if self.link == Link::Open { self.ask("account", json!({}), Asked::Account, minute) },
+            Command::Privacy { name, value } => self.ask("setPrivacy", json!({ "name": name, "value": value }), Asked::Change("change this setting"), minute),
+            Command::Timer { seconds } => self.ask("setTimer", json!({ "seconds": seconds }), Asked::Change("change the message timer"), minute),
+            Command::Profile { name, about, username } => {
+                let mut p = json!({});
+                for (k, v) in [("name", name), ("about", about), ("username", username)] {
+                    if let Some(v) = v { p[k] = v.into(); }
+                }
+                self.ask("setProfile", p, Asked::Change("change your profile"), minute);
+            }
+            Command::OwnPhoto { path } => self.ask("setPhoto", json!({ "path": path }), Asked::Change("change your photo"), minute),
+            Command::Group { name, people } => self.ask("createGroup", json!({ "name": name, "people": people }), Asked::Group, minute),
             Command::Pair { phone } => self.ask("pair", json!({ "phone": phone }), Asked::Pair, minute),
             Command::Connect => self.ask("connect", json!({}), Asked::Action("connect"), minute),
             Command::Logout => {

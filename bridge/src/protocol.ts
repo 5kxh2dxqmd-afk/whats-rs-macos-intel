@@ -14,6 +14,8 @@ export type Kind =
 export type Status = 0 | 1 | 2 | 3 | 4;
 
 export interface Media { mime?: string; name?: string; size?: number; width?: number; height?: number; seconds?: number }
+/** What a link leads to, as its sender saw it. */
+export interface Link { url: string; title: string; text?: string }
 export interface Quote { id: string; sender?: string; text: string }
 
 export interface Message {
@@ -33,6 +35,9 @@ export interface Message {
   forwarded?: number;
   /** The `album` message this photo or video belongs to. */
   album?: string;
+  /** A tiny JPEG, base64, shown until the file is here, or the picture of `link`. */
+  thumb?: string;
+  link?: Link;
 }
 
 /** Absent means unchanged. */
@@ -71,7 +76,10 @@ export type DurableEvent =
   /** Counts for messages the app stored before it knew about them. */
   | { event: 'forwarded'; messages: { chat: string; id: string; count: number }[]; viewOnce: { chat: string; id: string }[];
       /** Members name their album; an entry without one is an album itself. */
-      albums: { chat: string; id: string; album?: string }[] }
+      albums: { chat: string; id: string; album?: string }[];
+      previews: { chat: string; id: string; thumb?: string; link?: Link }[] }
+  /** Everyone in a group, replacing who was known. */
+  | { event: 'members'; chat: string; people: string[] }
   /** Absent means unchanged. `gone` removes the message from this account only. */
   | { event: 'mark'; chat: string; id: string; starred?: boolean; pinned?: boolean; gone?: boolean }
   | { event: 'merge'; from: string; to: string };
@@ -115,6 +123,15 @@ export interface Methods {
   deleteChat: { params: { chat: string }; result: null };
   leave: { params: { chat: string }; result: null };
   callLink: { params: { video: boolean }; result: { url: string } };
+  /** Our own profile and privacy choices, as WhatsApp has them now. */
+  account: { params: Record<string, never>; result: { name: string; username: string | null; about: string; timer: number; privacy: Record<string, string> } };
+  setPrivacy: { params: { name: string; value: string }; result: null };
+  /** How long messages in new chats last, in seconds; 0 for ever. */
+  setTimer: { params: { seconds: number }; result: null };
+  setProfile: { params: { name?: string; about?: string; username?: string }; result: null };
+  /** `path` is a square JPEG, or null to remove the photo. */
+  setPhoto: { params: { path: string | null }; result: null };
+  createGroup: { params: { name: string; people: string[] }; result: { chat: string } };
   logout: { params: Record<string, never>; result: null };
   shutdown: { params: Record<string, never>; result: null };
 }

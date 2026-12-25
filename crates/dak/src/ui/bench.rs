@@ -161,7 +161,7 @@ fn partial_repaints_match_a_full_one() {
     };
     b.frame(&[mv(5.0, 400.0)]);
     let id = b.app.thread.as_ref().unwrap().messages.last().unwrap().id.clone();
-    b.app.thread_glide.press(Point::new(900.0, 300.0));
+    b.app.pointer.set(Point::new(900.0, 300.0));
     drop(b.app.update(Message::Menu(Some(Menu::Message(id)))));
     b.frame(&[]);
     check(&mut b, "menu open");
@@ -313,6 +313,29 @@ fn shots() {
         b.frame(&[mv(5.0, 300.0)]);
         b.png(&format!("{look}-13-select"));
         drop(b.app.update(Message::Select(false)));
+        b.app.side.account = Some(crate::engine::Account { name: "Asha Rao".into(), username: Some("asha".into()), about: "At the beach".into(), timer: 0, privacy: [("last", "contacts"), ("online", "all"), ("profile", "all"), ("status", "contact_blacklist"), ("readreceipts", "all"), ("groupadd", "contacts"), ("calladd", "all")].map(|(k, v)| (k.to_owned(), v.to_owned())).into() });
+        for (n, screen) in [("18-you", Screen::You(Page::Home)), ("19-profile", Screen::You(Page::Profile)), ("20-privacy", Screen::You(Page::Privacy)), ("21-choose", Screen::You(Page::Choose("last"))), ("22-chats", Screen::You(Page::Chats)), ("23-starred", Screen::Starred), ("24-group", Screen::NewGroup), ("25-lock", Screen::You(Page::Lock))] {
+            drop(b.app.update(Message::Go(screen)));
+            b.frame(&[mv(5.0, 300.0)]);
+            b.png(&format!("{look}-{n}"));
+        }
+        drop(b.app.update(Message::Go(Screen::Chats)));
+        drop(b.app.update(Message::Search("match".into())));
+        let hits = crate::store::search(&b.app.store.path().unwrap(), "match").unwrap();
+        drop(b.app.update(Message::Panel(Do::Searched("match".into(), hits))));
+        b.frame(&[mv(5.0, 300.0)]);
+        b.png(&format!("{look}-26-search"));
+        drop(b.app.update(Message::Search(String::new())));
+        b.app.pointer.set(Point::new(330.0, 70.0));
+        drop(b.app.update(Message::Menu(Some(Menu::App))));
+        b.frame(&[mv(5.0, 300.0)]);
+        b.png(&format!("{look}-27-app"));
+        drop(b.app.update(Message::Menu(None)));
+        drop(b.app.update(Message::Panel(Do::Select(true))));
+        drop(b.app.update(Message::Panel(Do::Tick(g.into()))));
+        b.frame(&[mv(5.0, 300.0)]);
+        b.png(&format!("{look}-28-pick"));
+        drop(b.app.update(Message::Panel(Do::Select(false))));
         let mut n = 0;
         for (album, count) in [("p2", 2), ("p6", 6)] {
             let mut list = vec![format!(r#"{{"id":"{album}","chat":"{g}","sender":"{ann}","fromMe":false,"ts":{},"text":"","status":4,"kind":"album"}}"#, 1_760_099_900 + n)];
@@ -335,6 +358,35 @@ fn shots() {
         b.frame(&[mv(5.0, 300.0)]);
         b.frame(&[]);
         b.png(&format!("{look}-14-album"));
+        // Photos and videos on their own, a link, reactions and the emoji picker.
+        let link = r#""text":"App updated, check https://github.com/dak/docs/MOBILE-API.md for the updated documentation.","kind":"text","link":{"url":"https://github.com/dak/docs/MOBILE-API.md","title":"github.com"}"#;
+        let list: Vec<String> = [
+            (false, r#""text":"","kind":"video","media":{"width":720,"height":1280,"seconds":42,"size":4000000}"#),
+            (false, r#""text":"","kind":"image","media":{"width":720,"height":1280,"size":648000}"#),
+            (true, r#""text":"From the terrace","kind":"image","media":{"width":1600,"height":900}"#),
+            (true, link),
+        ].iter().enumerate().map(|(i, (own, rest))| format!(r#"{{"id":"q{i}","chat":"{g}","sender":"{ann}","fromMe":{own},"ts":{},"status":4,{rest}}}"#, 1_760_103_000 + i)).collect();
+        b.app.store.apply(22_000, &serde_json::from_str(&format!(r#"{{"event":"messages","origin":"history","messages":[{}]}}"#, list.join(","))).unwrap(), 0).unwrap();
+        for (n, (id, e)) in [("q0", "❤️"), ("q2", "😂"), ("q3", "👍")].into_iter().enumerate() {
+            b.app.store.apply(22_001 + n as i64, &serde_json::from_str(&format!(r#"{{"event":"reaction","chat":"{g}","id":"{id}","sender":"{ravi}","emoji":"{e}"}}"#)).unwrap(), 0).unwrap();
+        }
+        drop(b.app.open(g.into()));
+        let px = (0..320 * 180).flat_map(|k: usize| [(k / 320) as u8, 120, (k % 320 / 2) as u8, 255]).collect::<Vec<u8>>();
+        b.app.thread.as_mut().unwrap().pictures.insert("q2".into(), image::Handle::from_rgba(320, 180, px));
+        b.frame(&[mv(5.0, 300.0)]);
+        b.frame(&[]);
+        b.png(&format!("{look}-15-media"));
+        drop(b.app.update(Message::Menu(Some(Menu::React("q3".into())))));
+        b.app.menu_at = Point::new(700.0, 400.0);
+        drop(b.app.update(Message::MoreReactions));
+        b.frame(&[mv(5.0, 300.0)]);
+        b.frame(&[]);
+        b.png(&format!("{look}-16-picker"));
+        drop(b.app.update(Message::Menu(Some(Menu::Reactions("q3".into())))));
+        b.app.menu_at = Point::new(900.0, 500.0);
+        b.frame(&[mv(5.0, 300.0)]);
+        b.png(&format!("{look}-17-reactions"));
+        drop(b.app.update(Message::Menu(None)));
         drop(b.app.update(Message::Select(false)));
         // As long as the codes WhatsApp sends.
         b.app.qr = super::qr_image(&"2@Dak/test+code=".repeat(15));

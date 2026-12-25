@@ -6,20 +6,17 @@ use iced::{
     widget::{button, column, container, image, row, scrollable, stack, text_input},
 };
 pub const THREAD: &str = "thread";
+pub const CHATS: &str = "chats";
 pub const LIST_TOP: f32 = 156.;
 
-fn time(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| {
-            let d = d.with_timezone(&chrono::Local);
-            d.format(if d.date_naive() == chrono::Local::now().date_naive() {
-                "%-I:%M %P"
-            } else {
-                "%d %b %Y"
-            })
-            .to_string()
-        })
-        .unwrap_or_default()
+pub(super) fn time(ts: i64) -> String {
+    let Some(d) = chrono::DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&chrono::Local)) else { return String::new() };
+    match (chrono::Local::now().date_naive() - d.date_naive()).num_days() {
+        ..=0 => d.format("%-I:%M %P").to_string(),
+        1 => "Yesterday".into(),
+        2..=6 => d.format("%A").to_string(),
+        _ => d.format("%d/%m/%Y").to_string(),
+    }
 }
 
 pub fn view(a: &App) -> Element<'_> {
@@ -28,14 +25,29 @@ pub fn view(a: &App) -> Element<'_> {
     let main = (Fill, if a.thread.is_some() { p.surface_rail } else { p.ground });
     let under = if !a.linked {
         vec![(Fill, link_ground(p))]
-    } else if a.screen == Screen::Settings {
-        vec![rail, (Fill, p.surface)]
+    } else if a.side.locked {
+        vec![(Fill, p.surface)]
     } else if a.size.0 >= 800.0 {
         vec![rail, (iced::Length::Fixed(a.list_width()), p.surface), main]
     } else {
-        vec![rail, if a.thread.is_some() { main } else { (Fill, p.surface) }]
+        vec![rail, if a.thread.is_some() && a.screen == Screen::Chats { main } else { (Fill, p.surface) }]
     };
-    frame::framed(p, a.maximized, under, content(a))
+    // Always a stack, so that a notice coming or going leaves the rest alone.
+    let inside = stack![content(a), a.problem.as_ref().map_or_else(|| gap(0.0, 0.0), |s| toast(a, s)), Element::new(Pointer(a.pointer.clone()))];
+    frame::framed(p, a.maximized, under, inside.into())
+}
+
+/// A short notice in the corner, which leaves by itself.
+fn toast<'a>(a: &'a App, words: &'a str) -> Element<'a> {
+    let p = if a.p.dark { a.p } else { &theme::DARK };
+    let close = button(container(draw(&icon::x, 18.0, p.ink_muted)).center(28)).padding(0).on_press(M::Dismiss).style(flat(None, p.line, p.ink, 14.0));
+    let card = container(row![draw(&icon::alert, 20.0, p.danger), container(preview(words, p.ink)).max_width(360), close].spacing(12).align_y(Center))
+        .padding(pad(10.0, 10.0, 10.0, 16.0))
+        .style(move |_| container::Style {
+            shadow: iced::Shadow { color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35), offset: iced::Vector::new(0.0, 4.0), blur_radius: 16.0 },
+            ..fill(p.surface_raised, 14.0)
+        });
+    container(bubble::reveal(card, a.problems, (0.0, 1.0), false)).width(Fill).height(Fill).align_y(iced::alignment::Vertical::Bottom).padding(20).into()
 }
 
 /// A text link, underlined like the ones on the real sign-in page.
@@ -116,102 +128,50 @@ fn link(a: &App) -> Element<'_> {
 
 fn content(a: &App) -> Element<'_> {
     let p = a.p;
-    let mut root = column![];
-    if let Some(err) = &a.problem {
-        root = root.push(
-            boxed(
-                row![
-                    body(err, p.danger).width(Fill),
-                    tool(p, &icon::x, M::Dismiss)
-                ]
-                .align_y(Center),
-                p.danger_ground,
-                0.,
-            )
-            .padding(8),
-        );
-    }
     if !a.linked {
-        return root.push(link(a)).into();
+        return link(a);
     }
-    let rail = boxed(
-        column![
-            tool(p, &icon::chat, M::Go(Screen::Chats)),
-            iced::widget::Space::new().height(Fill),
-            tool(p, &icon::gear, M::Go(Screen::Settings))
-        ]
-        .padding(10),
-        p.surface_rail,
-        0.,
-    );
-    let content: Element = if a.screen == Screen::Settings {
-        let mut choices = row![].spacing(8);
-        for (label, l) in [
-            ("System", Look::System),
-            ("Light", Look::Light),
-            ("Dark", Look::Dark),
-        ] {
-            choices = choices.push(chip(p, label.into(), a.look() == l, M::Look(l)));
-        }
-        boxed(
-            column![
-                title("Settings", p.ink),
-                heading("Appearance", p.ink),
-                choices,
-                chip(
-                    p,
-                    format!("Chat pattern: {}", if a.pattern { "on" } else { "off" }),
-                    a.pattern,
-                    M::Pattern(!a.pattern)
-                ),
-                body(format!("Baileys {}", a.baileys), p.ink_muted),
-                outline(p, "Log out", p.danger, M::Menu(Some(Menu::LogOut))),
-                primary(p, "Back to chats", Some(M::Go(Screen::Chats)))
-            ]
-            .spacing(18)
-            .padding(32),
-            p.surface,
-            0.,
-        )
-        .width(Fill)
-        .height(Fill)
-        .into()
+    let content: Element = if a.side.locked {
+        boxed(panels::locked(a), p.surface, 0.).width(Fill).height(Fill).into()
     } else {
-        if a.size.0 < 800. {
-            if a.thread.is_some() {
-                thread(a)
-            } else {
-                list(a)
-            }
+        let chats = round(&icon::chat, M::Go(Screen::Chats), matches!(a.screen, Screen::Chats).then_some(p.surface_raised), p.surface_raised, p.ink);
+        let rail = boxed(column![chats, iced::widget::Space::new().height(Fill), panels::rail_face(a)].padding(10), p.surface_rail, 0.);
+        let content: Element = if a.size.0 >= 800. {
+            stack![row![panels::side(a), thread(a)], frame::Divider { at: a.list_width(), color: p.accent }].into()
+        } else if a.thread.is_some() && a.screen == Screen::Chats {
+            thread(a)
         } else {
-            stack![row![list(a), thread(a)], frame::Divider { at: a.list_width(), color: p.accent }].into()
-        }
+            panels::side(a)
+        };
+        row![rail, content].height(Fill).into()
     };
-    let base = root.push(row![rail, content].height(Fill));
-    let Some(menu) = &a.menu else {
+    let base = column![content];
+    // One that just closed stays a moment longer, to fade out.
+    let gone = a.closing.as_ref().filter(|(_, at)| at.elapsed().as_millis() < 250).map(|(m, _)| m);
+    let leaving = a.menu.is_none();
+    let Some(menu) = a.menu.as_ref().or(gone) else {
         // Keep the same root and base child when adding a popup. Replacing the
         // root would discard the scrollables' state and reset their offsets.
         return stack![base].into();
     };
     // Dismissing sits on its own full-window layer, so a press outside the
     // popup closes the menu and never reaches the controls underneath it.
-    let dismiss = button(iced::widget::Space::new().width(Fill).height(Fill))
+    let dismiss: Element = if leaving { iced::widget::Space::new().into() } else { button(iced::widget::Space::new().width(Fill).height(Fill))
         .width(Fill)
         .height(Fill)
         .padding(0)
         .style(flat(None, iced::Color::TRANSPARENT, p.ink, 0.))
-        .on_press(M::Menu(None));
+        .on_press(M::Menu(None)).into() };
     let desktop = a.size.0 >= 800.0;
     // A menu that opens another one starts the movement again.
     let key = {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
         std::mem::discriminant(menu).hash(&mut hasher);
+        (a.menu_more && matches!(menu, Menu::Message(_) | Menu::React(_))).hash(&mut hasher);
         hasher.finish()
     };
-    let show = Show(key);
-    let list_right = if desktop { RAIL_W + a.list_width() } else { a.size.0 };
-    let list_left = (list_right - BOX_W - 8.0).max(8.0);
+    let show = Show(key, leaving);
     match menu {
         // Logging out stays a confirmation, centred over the window.
         Menu::LogOut => {
@@ -219,20 +179,19 @@ fn content(a: &App) -> Element<'_> {
                 .push(heading("Log out of Dak?", p.ink), 22.0)
                 .item(p, &icon::logout, "Confirm logout", M::LogOut)
                 .item(p, &icon::x, "Cancel", M::Menu(None));
-            stack![base, dismiss, show.on(container(body.panel(p)).center(Fill).into())].into()
+            stack![base, dismiss, container(show.on(body.panel(p), MIDDLE)).center(Fill)].into()
         }
         // Opened from the down button in the chat list header.
         Menu::App => {
             let mut body = MenuBody::new();
-            if a.chats.iter().any(|c| c.unread > 0) {
-                body = body.item(p, &icon::delivered, "Mark all read", M::MarkAllRead);
+            for entry in panels::app_menu() {
+                body = match entry { Some((i, s, m)) => body.item(p, i, s, m), None => body.rule(p) };
             }
-            body = body.item(p, &icon::gear, "Settings", M::Go(Screen::Settings));
-            let top = clamp_top(60.0, body.h, a.size);
-            stack![base, dismiss, show.on(anchored(top, list_left, body.panel(p)))].into()
+            let (left, top, from) = at_pointer(a.menu_at, body.width(), body.h, a.size);
+            stack![base, dismiss, anchored(top, left, show.on(body.panel(p), from))].into()
         }
-        // Opened from a chat row's down button, level with that row.
-        Menu::Chat { id, y } => {
+        // Opened from a chat row's arrow or by right-click, at the pointer.
+        Menu::Chat { id } => {
             let Some(c) = a.chat(id) else {
                 return stack![base, dismiss].into();
             };
@@ -268,8 +227,8 @@ fn content(a: &App) -> Element<'_> {
             if a.thread.as_ref().is_some_and(|t| &t.chat == id) {
                 body = body.item(p, &icon::x, "Close chat", M::Close);
             }
-            let top = clamp_top(*y, body.h, a.size);
-            stack![base, dismiss, show.on(anchored(top, list_left, body.panel(p)))].into()
+            let (left, top, from) = at_pointer(a.menu_at, body.width(), body.h, a.size);
+            stack![base, dismiss, anchored(top, left, show.on(body.panel(p), from))].into()
         }
         // Opened from a message's arrow or by right-click, at the pointer.
         Menu::Message(id) | Menu::React(id) => {
@@ -279,15 +238,18 @@ fn content(a: &App) -> Element<'_> {
             let at = a.menu_at;
             let cheer = a.react_to(id);
             let whole = a.together(id);
-            let react = container(emoji_tray(p, a.menu_more, |e| M::React(cheer.clone(), e), a.message(&cheer).is_some_and(|m| !m.reactions.is_empty())))
-                .padding(TRAY_PAD)
-                .style(menu_box(p));
-            let tray_h = if a.menu_more { MORE_H } else { EMOJI } + TRAY_PAD * 2.0;
+            let react = container(emoji_tray(p, a.message(&cheer).map_or("", |m| &m.mine), |e| M::React(cheer.clone(), e))).padding(TRAY_PAD).style(move |t| { let mut s = menu_box(p)(t); s.border.radius = (EMOJI / 2.0 + TRAY_PAD).into(); s });
+            let tray_h = EMOJI + TRAY_PAD * 2.0;
             let tray_w = EMOJI * 7.0 + TRAY_PAD * 2.0;
             let across = |left: f32, w: f32| left.min(a.size.0 - w - 8.0).max(8.0);
-            if a.menu_more || matches!(menu, Menu::React(_)) {
+            if a.menu_more {
+                let top = clamp_top(at.y - emoji::HEIGHT / 2.0, emoji::HEIGHT, a.size);
+                let picker = a.picker.view(p, "Search reaction", |e| M::React(cheer.clone(), e));
+                return stack![base, dismiss, anchored(top, across(at.x - emoji::WIDTH / 2.0, emoji::WIDTH), show.on(picker, MIDDLE))].into();
+            }
+            if matches!(menu, Menu::React(_)) {
                 let top = clamp_top(at.y - tray_h - 14.0, tray_h, a.size);
-                return stack![base, dismiss, show.on(anchored(top, across(at.x - tray_w / 2.0, tray_w), react))].into();
+                return stack![base, dismiss, anchored(top, across(at.x - tray_w / 2.0, tray_w), show.on(react, bubble::POP))].into();
             }
             let mut body = MenuBody::sized(176.0, 8.0, 0.0).item(p, &icon::reply, "Reply", M::Reply(id.clone()));
             if !m.text.trim().is_empty() {
@@ -325,13 +287,15 @@ fn content(a: &App) -> Element<'_> {
                     .rule(p)
                     .item(p, &icon::trash, "Delete", M::Menu(Some(Menu::Delete(whole.clone()))));
             }
-            let above = tray_h + 6.0;
-            let top = clamp_top(at.y - 6.0, body.h, a.size).max(above + 8.0);
-            let left = across(at.x + 8.0, body.width());
+            let (left, top, from) = at_pointer(at, body.width(), body.h, a.size);
+            // The emoji go above the menu, or below it at the top of the window.
+            let above = top - tray_h - 6.0;
+            let tray = if above >= 8.0 { above } else { top + body.h + 6.0 };
             stack![
                 base,
                 dismiss,
-                show.on(stack![anchored(top - above, across(left - 48.0, tray_w), react), anchored(top, left, body.panel(p))].into())
+                anchored(tray, across(left, tray_w), show.on(react, bubble::POP)),
+                anchored(top, left, show.on(body.panel(p), from))
             ]
             .into()
         }
@@ -344,7 +308,7 @@ fn content(a: &App) -> Element<'_> {
             let body = body
                 .item(p, &icon::trash, "Delete for me", M::Remove { ids: ids.clone(), everyone: false })
                 .item(p, &icon::x, "Cancel", M::Menu(None));
-            stack![base, dismiss, show.on(container(body.panel(p)).center(Fill).into())].into()
+            stack![base, dismiss, container(show.on(body.panel(p), MIDDLE)).center(Fill)].into()
         }
         Menu::Forward(_) => {
             let q = a.forward_query.trim().to_lowercase();
@@ -363,33 +327,55 @@ fn content(a: &App) -> Element<'_> {
                     42.0,
                 );
             }
-            stack![base, dismiss, show.on(container(body.panel(p)).center(Fill).into())].into()
+            stack![base, dismiss, container(show.on(body.panel(p), MIDDLE)).center(Fill)].into()
+        }
+        // Who reacted, and with what.
+        Menu::Reactions(id) => {
+            let own = a.message(id).map_or("", |m| &m.mine);
+            let mut list = column![];
+            for (who, name, e) in &a.reactors {
+                let me = !own.is_empty() && name == "You";
+                let mut words = column![line(name, 15.0, 20.0, REGULAR, p.ink)].width(Fill);
+                if me { words = words.push(meta("Click to remove", p.ink_muted)); }
+                let row = row![avatar(p, who, name.trim_start_matches('~'), 36.0, a.avatar(who)), words, iced::widget::text(e).size(22.0)].spacing(12).align_y(Center);
+                list = list.push(button(row).width(Fill).padding([6, 10]).on_press_maybe(me.then(|| M::React(id.clone(), ""))).style(flat(None, p.surface_raised, p.ink, 10.0)));
+            }
+            let rows = a.reactors.len().min(6) as f32 * 50.0;
+            let body = MenuBody::sized(280.0, 8.0, 4.0)
+                .push(container(strong(format!("All {}", a.reactors.len()), p.ink)).padding([4, 10]), 28.0)
+                .push(scrollable(list).height(rows).direction(thin()).style(scroll(p)), rows);
+            let top = clamp_top(a.menu_at.y - body.h - 14.0, body.h, a.size);
+            let left = (a.menu_at.x - 40.0).min(a.size.0 - body.width() - 8.0).max(8.0);
+            stack![base, dismiss, anchored(top, left, show.on(body.panel(p), (0.0, 1.0)))].into()
         }
         Menu::Emoji => {
-            let tray = container(emoji_tray(p, true, M::Emoji, false)).padding(TRAY_PAD).style(menu_box(p));
+            let tray = a.picker.view(p, "Search emoji", M::Emoji);
             let reply = if a.thread.as_ref().is_some_and(|t| t.reply.is_some()) { 60.0 } else { 0.0 };
-            let top = clamp_top(a.size.1 - 74.0 - reply - MORE_H - TRAY_PAD * 2.0, MORE_H, a.size);
+            let top = clamp_top(a.size.1 - 74.0 - reply - emoji::HEIGHT, emoji::HEIGHT, a.size);
             let left = if desktop { RAIL_W + a.list_width() } else { RAIL_W } + 12.0;
-            stack![base, dismiss, show.on(anchored(top, left, tray))].into()
+            stack![base, dismiss, anchored(top, left, show.on(tray, (0.0, 1.0)))].into()
         }
         Menu::Thread | Menu::Info | Menu::Find | Menu::Disappearing | Menu::CallLink | Menu::Sure(_) => {
             let Some(t) = &a.thread else {
                 return stack![base, dismiss].into();
             };
-            stack![base, dismiss, show.on(chat_popup(a, t, menu))].into()
+            stack![base, dismiss, chat_popup(a, t, menu, &show)].into()
         }
     }
 }
 
-struct Show(u64);
+/// Opens and closes popups with movement.
+struct Show(u64, bool);
+/// Where one in the middle of the window grows from.
+const MIDDLE: (f32, f32) = (0.5, 0.5);
 impl Show {
-    fn on<'a>(&self, popup: Element<'a>) -> Element<'a> {
-        bubble::reveal(popup, self.0)
+    fn on<'a>(&self, popup: impl Into<Element<'a>>, from: (f32, f32)) -> Element<'a> {
+        bubble::reveal(popup, self.0, from, self.1)
     }
 }
 
 /// What the open chat's menu shows, and what its entries open.
-fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu) -> Element<'a> {
+fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu, show: &Show) -> Element<'a> {
     let p = a.p;
     let c = a.chat(&t.chat);
     let group = t.chat.ends_with("@g.us");
@@ -399,8 +385,8 @@ fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu) -> Element<'a> {
     let vanish = c.map_or(0, |c| c.disappearing);
     let blocked = c.is_some_and(|c| c.blocked);
     // Under the three dots.
-    let corner = |popup: Element<'a>| -> Element<'a> { container(popup).width(Fill).height(Fill).align_x(Right).padding(pad(54.0, 12.0, 0.0, 0.0)).into() };
-    let centre = |body: MenuBody<'a>| -> Element<'a> { container(body.panel(p)).center(Fill).into() };
+    let corner = |popup: Element<'a>| -> Element<'a> { container(show.on(popup, (1.0, 0.0))).width(Fill).height(Fill).align_x(Right).padding(pad(54.0, 12.0, 0.0, 0.0)).into() };
+    let centre = |body: MenuBody<'a>| -> Element<'a> { container(show.on(body.panel(p), MIDDLE)).center(Fill).into() };
     let open = |menu| M::Menu(Some(menu));
     match menu {
         Menu::Thread => {
@@ -440,7 +426,7 @@ fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu) -> Element<'a> {
                     .item(p, &icon::clock, "8 hours", until(28_800))
                     .item(p, &icon::clock, "1 week", until(604_800))
                     .item(p, &icon::belloff, "Always", M::Flag(t.chat.clone(), Flag::MutedUntil(FOREVER)));
-                both = both.push(container(times.panel(p)).padding(pad(MENU_ROW * 3.0, 0.0, 0.0, 0.0)));
+                both = both.push(container(show.on(times.panel(p), (1.0, 0.0))).padding(pad(MENU_ROW * 3.0, 0.0, 0.0, 0.0)));
             }
             corner(both.push(body.panel(p)).into())
         }
@@ -578,26 +564,52 @@ impl iced::advanced::widget::Operation<f32> for Locate {
 // As measured in WhatsApp Web.
 const MENU_W: f32 = 208.0;
 const MENU_PAD: f32 = 6.0;
-const BOX_W: f32 = MENU_W + MENU_PAD * 2.0;
 const MENU_ROW: f32 = 36.0;
 const MENU_GAP: f32 = 0.0;
 pub const RAIL_W: f32 = 60.0;
 pub const LIST_W: f32 = 380.0;
 const EMOJI: f32 = 34.0;
 const TRAY_PAD: f32 = 5.0;
-const MORE_H: f32 = EMOJI * 6.0 + TRAY_GAP * 5.0;
-const TRAY_GAP: f32 = 2.0;
 const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "😮", "😢", "🙏"];
-const MORE_REACTIONS: &[&[&str]] = &[
-    &["👍", "❤️", "😂", "😮", "😢", "🙏", "🎉"],
-    &["😍", "🥰", "😘", "😁", "😆", "😊", "😅"],
-    &["🤣", "😇", "🙂", "😉", "😔", "😭", "😎"],
-    &["🤯", "😱", "🤔", "👏", "🔥", "💯", "✨"],
-    &["😡", "🙄", "😴", "🤗", "🤝", "💪", "👀"],
-    &["👋", "👌", "✅", "❌", "💔", "🎂", "🎄"],
-];
 
 /// Keeps a popup inside the window, with a little air around it.
+/// Puts a menu's top left corner at `at`, or another corner where it would not
+/// fit. Returns left and top, and the corner it grows from.
+pub(super) fn at_pointer(at: iced::Point, w: f32, h: f32, size: (f32, f32)) -> (f32, f32, (f32, f32)) {
+    let side = |at: f32, long: f32, room: f32| {
+        if at + long + 8.0 <= room { (at.max(0.0), 0.0) }
+        else if at - long >= 8.0 { (at - long, 1.0) }
+        else { ((room - long - 8.0).max(8.0), 0.0) }
+    };
+    let ((left, x), (top, y)) = (side(at.x, w, size.0), side(at.y, h, size.1));
+    (left, top, (x, y))
+}
+
+/// Where the mouse last went down, in the window. Widgets inside a scrollable
+/// only see positions within its content.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Pressed(std::sync::Arc<std::sync::Mutex<iced::Point>>);
+
+impl Pressed {
+    pub(super) fn at(&self) -> iced::Point { *self.0.lock().unwrap() }
+    #[cfg(test)]
+    pub(super) fn set(&self, at: iced::Point) { *self.0.lock().unwrap() = at; }
+}
+
+/// Lies over everything, so that it sees each press before what is pressed.
+struct Pointer(Pressed);
+
+impl iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Pointer {
+    fn size(&self) -> iced::Size<iced::Length> { iced::Size::new(iced::Length::Shrink, iced::Length::Shrink) }
+    fn layout(&mut self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, _: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node { iced::advanced::layout::Node::new(iced::Size::ZERO) }
+    fn update(&mut self, _: &mut iced::advanced::widget::Tree, event: &iced::Event, _: iced::advanced::Layout<'_>, cursor: iced::mouse::Cursor, _: &iced::Renderer, _: &mut dyn iced::advanced::Clipboard, _: &mut iced::advanced::Shell<'_, M>, _: &iced::Rectangle) {
+        if let (iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)), Some(at)) = (event, cursor.position()) {
+            *self.0.0.lock().unwrap() = at;
+        }
+    }
+    fn draw(&self, _: &iced::advanced::widget::Tree, _: &mut iced::Renderer, _: &iced::Theme, _: &iced::advanced::renderer::Style, _: iced::advanced::Layout<'_>, _: iced::mouse::Cursor, _: &iced::Rectangle) {}
+}
+
 fn clamp_top(top: f32, height: f32, size: (f32, f32)) -> f32 {
     top.max(8.0).min((size.1 - height - 8.0).max(8.0))
 }
@@ -666,9 +678,6 @@ struct ScrollGate<'a> {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Glide(
     std::sync::Arc<std::sync::Mutex<(f32, Option<std::time::Instant>)>>,
-    /// Where the mouse last went down, in the window. Widgets inside a
-    /// scrollable only see positions within its content.
-    std::sync::Arc<std::sync::Mutex<iced::Point>>,
     /// When a touchpad last scrolled.
     std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 );
@@ -685,15 +694,6 @@ impl Glide {
         *self.0.lock().unwrap() = (0.0, None);
     }
 
-    pub(super) fn pressed(&self) -> iced::Point {
-        *self.1.lock().unwrap()
-    }
-
-    #[cfg(test)]
-    pub(super) fn press(&self, at: iced::Point) {
-        *self.1.lock().unwrap() = at;
-    }
-
     #[cfg(test)]
     pub(super) fn remaining(&self) -> f32 {
         self.0.lock().unwrap().0
@@ -704,7 +704,7 @@ impl Glide {
     /// arrive as parts of a notch; a fast swipe has whole ones in between.
     pub(super) fn is_touchpad(&self, lines: f32, now: std::time::Instant) -> bool {
         const SWIPE: std::time::Duration = std::time::Duration::from_millis(400);
-        let mut last = self.2.lock().unwrap();
+        let mut last = self.1.lock().unwrap();
         let touchpad = lines.fract() != 0.0 || last.is_some_and(|t| now.saturating_duration_since(t) < SWIPE);
         if touchpad {
             *last = Some(now);
@@ -821,10 +821,6 @@ impl<'a> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for ScrollGate<'
             shell.capture_event();
             shell.request_redraw();
             return;
-        }
-
-        if let (iced::Event::Mouse(Mouse::ButtonPressed(_)), Some(at)) = (event, cursor.position()) {
-            *self.glide.1.lock().unwrap() = at;
         }
 
         let mut messages = Vec::new();
@@ -966,29 +962,108 @@ impl<'a> MenuBody<'a> {
     }
 }
 
-/// The six usual emoji and a "+", or the whole grid. `clear` offers to take
-/// our reaction back.
-fn emoji_tray<'a>(p: &'static Palette, more: bool, pick: impl Fn(&'static str) -> M, clear: bool) -> Element<'a> {
-    let cell = |e: &'static str| {
-        button(container(iced::widget::text(e).size(22.0).line_height(iced::Pixels(28.0))).center(EMOJI))
-            .padding(0)
-            .on_press(pick(e))
-            .style(flat(None, p.surface_raised, p.ink, EMOJI / 2.0))
-    };
-    let icon = |i, m| button(container(draw(i, 20.0, p.ink)).center(EMOJI)).padding(0).on_press(m).style(flat(None, p.surface_raised, p.ink, EMOJI / 2.0));
-    if more {
-        let mut grid = column![].spacing(TRAY_GAP);
-        for emojis in MORE_REACTIONS {
-            grid = grid.push(iced::widget::Row::with_children(emojis.iter().map(|&e| cell(e).into())));
-        }
-        return grid.into();
+/// The six usual emoji and a "+". Our own reaction is marked, and picking it again takes it back.
+fn emoji_tray<'a>(p: &'static Palette, mine: &str, pick: impl Fn(&'static str) -> M) -> Element<'a> {
+    let plain = |e: &str| e.trim_end_matches('\u{fe0f}').to_owned();
+    let other = emojis::get(mine).map(|e| e.as_str()).filter(|m| !QUICK_REACTIONS.iter().any(|e| plain(e) == plain(m)));
+    let mut line = row![].align_y(Center);
+    for &e in QUICK_REACTIONS.iter().take(if other.is_some() { 5 } else { 6 }).chain(&other) {
+        let on = plain(e) == plain(mine);
+        line = line.push(
+            button(container(iced::widget::text(e).size(22.0).line_height(iced::Pixels(28.0))).center(EMOJI))
+                .padding(0)
+                .on_press(pick(if on { "" } else { e }))
+                .style(flat(on.then_some(p.surface_raised), p.surface_raised, p.ink, EMOJI / 2.0)),
+        );
     }
-    let mut line = iced::widget::Row::with_children(QUICK_REACTIONS.iter().map(|&e| cell(e).into())).align_y(Center);
-    line = line.push(if clear { icon(&icon::x, pick("")) } else { icon(&icon::plus, M::MoreReactions) });
-    line.into()
+    line.push(button(container(draw(&icon::plus, 20.0, p.ink)).center(EMOJI)).padding(0).on_press(M::MoreReactions).style(flat(None, p.surface_raised, p.ink, EMOJI / 2.0))).into()
 }
 
-fn list(a: &App) -> Element<'_> {
+/// Splits text into what is and is not a web address.
+pub(super) fn web_links(text: &str) -> Vec<(&str, bool)> {
+    let mut parts = vec![];
+    let mut plain = 0;
+    let mut at = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let from = at + word.find(|c: char| !"([{<\"'*_~".contains(c)).unwrap_or(0);
+        at += word.len();
+        let link = text[from..at].trim_end().trim_end_matches(|c: char| ".,;:!?)]}>\"'*_~".contains(c));
+        let start = link.get(..8).unwrap_or(link).to_ascii_lowercase();
+        let host = ["https://", "http://", "www."].iter().find(|s| start.starts_with(**s)).map(|s| &link[s.len()..]);
+        if host.is_some_and(|h| h.starts_with(char::is_alphanumeric)) {
+            if plain < from { parts.push((&text[plain..from], false)); }
+            parts.push((link, true));
+            plain = from + link.len();
+        }
+    }
+    if plain < text.len() { parts.push((&text[plain..], false)); }
+    parts
+}
+
+/// What a link leads to: a title, a few words and the site.
+fn link_card<'a>(p: &'static Palette, l: &'a crate::protocol::LinkCard, thumb: Option<&image::Handle>, ground: iced::Color) -> Element<'a> {
+    let site = l.url.split("://").last().unwrap_or(&l.url).split(['/', '?', '#']).next().unwrap_or_default().trim_start_matches("www.");
+    let cut = |s: &'a str, most: usize| -> std::borrow::Cow<'a, str> { s.char_indices().nth(most).map_or_else(|| s.into(), |(end, _)| format!("{}…", s[..end].trim_end()).into()) };
+    let glyph = iced::widget::text::Wrapping::WordOrGlyph;
+    let words = column![
+        strong(cut(&l.title, 90), p.ink).wrapping(glyph),
+        preview(cut(l.text.as_deref().unwrap_or(&l.url), 120), p.ink_muted).size(13.0).line_height(iced::Pixels(18.0)).wrapping(glyph),
+        meta(site.to_owned(), p.ink_muted),
+    ]
+    .spacing(3)
+    .padding(pad(8.0, 10.0, 8.0, 10.0));
+    let mut card = row![];
+    if let Some(thumb) = thumb {
+        card = card.push(image(thumb.clone()).width(84).height(84).content_fit(iced::ContentFit::Cover).border_radius(iced::border::left(9.0)));
+    }
+    button(card.push(words)).width(Fill).padding(0).on_press(M::Browse(l.url.clone())).style(flat(Some(ground), ground, p.ink, 9.0)).into()
+}
+
+/// A photo, video or sticker at the size it will have, whether or not it is here yet.
+fn picture<'a>(a: &'a App, t: &'a Thread, m: &'a crate::store::MessageRow, most: f32, over: bool, ground: iced::Color) -> Element<'a> {
+    let p = a.p;
+    let sticker = m.kind == "sticker";
+    let shape = match (m.width, m.height) { (Some(w), Some(h)) if w > 0 && h > 0 => h as f32 / w as f32, _ => 1.0 };
+    let w = if sticker { 150.0 } else if shape > 1.0 { 240.0_f32.min(most) } else { 320.0_f32.min(most) };
+    let h = if sticker { w } else { (w * shape).clamp(110.0, w * 1.42) };
+    let white = iced::Color::WHITE;
+    let shade = |k| iced::Color::from_rgba(0.0, 0.0, 0.0, k);
+    let photo = t.pictures.get(&m.id);
+    let fit = if sticker { iced::ContentFit::Contain } else { iced::ContentFit::Cover };
+    let mut face = stack![match photo.or_else(|| t.thumbs.get(&m.id)) {
+        Some(pic) => Element::from(image(pic.clone()).width(w).height(h).content_fit(fit).border_radius(if sticker { 0.0 } else { 9.0 })),
+        None => boxed(gap(1.0, 1.0), ground, 9.0).width(w).height(h).into(),
+    }];
+    let pill = |inside: Element<'a>| container(boxed(inside, shade(0.55), 18.0).padding([8, 14])).center_x(w).center_y(h);
+    let video = m.kind == "video";
+    if a.fetching.contains(&m.id) {
+        face = face.push(pill(meta("Loading…", white).into()));
+    } else if video {
+        face = face.push(container(boxed(draw(&icon::play, 34.0, white), shade(0.55), 26.0).center(52)).center_x(w).center_y(h));
+    } else if photo.is_none() && (m.path.is_none() || a.failed_to_load(&m.id)) {
+        let label = if a.failed_to_load(&m.id) { "Try again".to_owned() } else { m.size.map_or_else(|| "Download".to_owned(), file_size) };
+        face = face.push(pill(row![draw(&icon::download, 18.0, white), meta(label, white).size(13.0)].spacing(6).align_y(Center).into()));
+    }
+    if (over || video) && !sticker {
+        // Keeps the time readable on a bright picture.
+        let dim = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI)).add_stop(0.0, shade(0.0)).add_stop(1.0, shade(0.5));
+        let dim = container(gap(1.0, 1.0)).width(w).height(44).style(move |_| container::Style { background: Some(dim.into()), border: iced::Border { radius: iced::border::bottom(9.0), ..iced::Border::default() }, ..container::Style::default() });
+        face = face.push(container(dim).width(w).height(h).align_y(iced::alignment::Vertical::Bottom));
+    }
+    if video {
+        let mut mark = row![draw(&icon::video, 16.0, white)].spacing(5).align_y(Center);
+        if let Some(s) = m.seconds { mark = mark.push(meta(format!("{}:{:02}", s / 60, s % 60), white)); }
+        face = face.push(container(mark).width(w).height(h).padding(pad(0.0, 0.0, 5.0, 8.0)).align_y(iced::alignment::Vertical::Bottom));
+    }
+    button(face).padding(0).on_press(M::File(m.id.clone())).style(flat(None, iced::Color::TRANSPARENT, p.ink, 9.0)).into()
+}
+
+fn file_size(bytes: i64) -> String {
+    let kb = bytes as f64 / 1024.0;
+    if kb < 1000.0 { format!("{kb:.0} kB") } else { format!("{:.1} MB", kb / 1024.0) }
+}
+
+pub(super) fn list(a: &App) -> Element<'_> {
     static MORE: std::sync::LazyLock<iced::widget::svg::Handle> = std::sync::LazyLock::new(|| {
         iced::widget::svg::Handle::from_memory(include_bytes!("../../assets/icons/more.svg"))
     });
@@ -999,9 +1074,11 @@ fn list(a: &App) -> Element<'_> {
         i: usize,
         active: bool,
         photo: Option<&image::Handle>,
+        q: &str,
+        tick: Option<Element<'a>>,
     ) -> Element<'a> {
         let first = row![
-            line(c.name.as_str(), 16.0, 22.0, REGULAR, p.ink),
+            panels::lit(p, &c.name, q, 16.0, 22.0, p.ink),
             meta(
                 time(c.ts),
                 if c.unread > 0 { p.accent } else { p.ink_muted }
@@ -1019,7 +1096,7 @@ fn list(a: &App) -> Element<'_> {
             lead = lead.push(quiet(format!("Draft: {line}").into(), p.accent));
         } else if let Some(l) = &c.last {
             if l.from_me {
-                lead = lead.push(ticks(p, l.status));
+                lead = lead.push(ticks(p, l.status, p.ink_muted));
             }
             let line = l.text.trim().lines().next().unwrap_or_default();
             let body = if line.is_empty() {
@@ -1070,10 +1147,13 @@ fn list(a: &App) -> Element<'_> {
             .align_y(Center)
             .width(Fill)
             .height(22.0);
-        let main = row![
+        let picking = tick.is_some();
+        let main = row![].push(tick).push(row![
             avatar(p, &c.id, &c.name, 48.0, photo),
             column![first, second].spacing(4).width(Fill),
         ]
+        .spacing(12)
+        .align_y(Center))
         .spacing(12)
         .align_y(Center)
         .width(Fill);
@@ -1083,8 +1163,9 @@ fn list(a: &App) -> Element<'_> {
         let whole = button(main)
             .width(Fill)
             .padding(pad(12.0, 15.0, 12.0, 12.0))
-            .on_press(M::Open(c.id.clone()))
+            .on_press(if picking { M::Panel(Do::Tick(c.id.clone())) } else { M::Open(c.id.clone()) })
             .style(flat(active.then_some(p.surface_raised), p.surface_raised, p.ink, 12.0));
+        if picking { return whole.into(); }
         let lane = container(boxed(arrow, p.surface_raised, 0.0).padding(pad(0.0, 0.0, 0.0, 6.0)))
             .width(Fill)
             .height(Fill)
@@ -1130,13 +1211,15 @@ fn list(a: &App) -> Element<'_> {
     .align_y(Center)
     .width(Fill);
 
+    let header: Element = match &a.side.picked { Some(picked) => panels::picking(a, picked), None => header.into() };
+    let wipe = (!a.search.is_empty()).then(|| button(container(draw(&icon::x, 18.0, p.ink_muted)).center(28)).padding(0).on_press(M::Search(String::new())).style(flat(None, p.surface_input, p.ink, 14.0)));
     let search = stack![
-        text_input("Search or enter a phone number", &a.search)
+        text_input("Search or start a new chat", &a.search)
             .id(SEARCH)
             .on_input(M::Search)
             .size(15.0)
             .line_height(iced::Pixels(20.0))
-            .padding(pad(10.0, 14.0, 10.0, 36.0))
+            .padding(pad(10.0, 40.0, 10.0, 40.0))
             .style(move |_, status| {
                 let edge = match status {
                     iced::widget::text_input::Status::Focused { .. } => p.accent,
@@ -1158,8 +1241,9 @@ fn list(a: &App) -> Element<'_> {
         container(draw(&icon::search, 18.0, p.ink_muted))
             .width(Fill)
             .height(Fill)
-            .padding([0, 12])
+            .padding([0, 14])
             .align_y(Center),
+        container(row![].push(wipe)).width(Fill).height(Fill).padding([0, 6]).align_x(Right).align_y(Center),
     ]
     .width(Fill)
     .height(40.0);
@@ -1230,28 +1314,33 @@ fn list(a: &App) -> Element<'_> {
             &a.search,
             M::Open(format!("{n}@s.whatsapp.net")),
         ));
-    } else if a.shown.is_empty() {
-        rows = rows.push(container(body("No chats found", p.ink_muted)).padding(16));
+    } else if a.shown.is_empty() && a.search.trim().is_empty() {
+        rows = rows.push(container(body(match a.filter { Filter::Archived => "No archived chats", Filter::Unread => "No unread chats", _ => "No chats yet" }, p.ink_muted)).padding(16));
     }
-    let rendered = rendered_rows(a.list_y, a.size.1, a.shown.len());
-    let (start, end) = (rendered.start, rendered.end);
-    rows = rows.push(gap(1., start as f32 * ROW));
-    for i in start..end {
+    let chat = |i: usize| -> Element<'_> {
         let c = &a.chats[a.shown[i]];
         let active = a.thread.as_ref().is_some_and(|t| t.chat == c.id);
         // One stable row tree per chat. The row button handles its own hover
         // highlight; rebuilding a second "hovered" row here was what made
         // sliding between chats lag.
-        let row = iced::widget::mouse_area(
-            container(chat_row(p, c, i, active, a.avatar(&c.id)))
+        iced::widget::mouse_area(
+            container(chat_row(p, c, i, active, a.avatar(&c.id), a.search.trim(), panels::tick(a, &c.id)))
                 .width(Fill)
                 .height(ROW)
                 .align_y(Center),
         )
-        .on_right_press(M::ChatMenu(i));
-        rows = rows.push(row);
+        .on_right_press(M::ChatMenu(i))
+        .into()
+    };
+    if a.search.trim().is_empty() {
+        let rendered = rendered_rows(a.list_y, a.size.1, a.shown.len());
+        let (start, end) = (rendered.start, rendered.end);
+        rows = rows.push(gap(1., start as f32 * ROW));
+        for i in start..end { rows = rows.push(chat(i)); }
+        rows = rows.push(gap(1., (a.shown.len() - end) as f32 * ROW));
+    } else {
+        rows = rows.push(panels::results(a, chat));
     }
-    rows = rows.push(gap(1., (a.shown.len() - end) as f32 * ROW));
 
     let top = column![header, search, filters]
         .spacing(10)
@@ -1275,6 +1364,7 @@ fn list(a: &App) -> Element<'_> {
     }
     let live_y = a.list_y_live.clone();
     let scroller = scrollable(rows)
+        .id(CHATS)
         .height(Fill)
         .direction(thin())
         .style(scroll(p))
@@ -1347,7 +1437,6 @@ fn thread(a: &App) -> Element<'_> {
     let group = t.chat.ends_with("@g.us");
     let face = if group { FACE + 10.0 } else { 0.0 };
     let bubble_max = ((pane_w - 44.0 - face - bubble::LANE) * 0.78).clamp(220.0, 620.0);
-    let photo_w = (bubble_max - 18.0).clamp(140.0, 210.0);
 
     let mut messages = column![]
         .spacing(2)
@@ -1408,24 +1497,25 @@ fn thread(a: &App) -> Element<'_> {
         if let Some((_, sender, s, q)) = &m.quote {
             let (tint, _) = person(p, sender.as_deref().unwrap_or(s));
             let tint = if s == "You" { p.you } else { tint };
-            b.push((Piece::Wide, quoted(tint, s, q, p.ink_muted, if out { inset } else { p.quote_in }, iced::Shrink)));
+            b.push((Piece::Wide, quoted(tint, s, q, p.ink_muted, if out { inset } else { p.quote_in }, Fill)));
         }
         let caption = album.iter().map(|m| m.text.as_str()).find(|s| !s.trim().is_empty()).unwrap_or(&m.text);
         let captioned = !caption.trim().is_empty();
+        // The time goes on the picture when there are no words below it.
+        let over = !captioned && album.len() < 2 && m.pictured();
+        let parts = if captioned && m.kind != "deleted" { web_links(caption) } else { vec![] };
+        let linked = m.link.is_some() || parts.iter().any(|(_, link)| *link);
+        if let Some(l) = &m.link {
+            b.push((Piece::Wide, link_card(p, l, t.thumbs.get(&m.id), inset)));
+        }
         if album.len() > 1 {
             let open = m.album.as_ref().is_some_and(|id| t.unfolded.contains(id));
             b.push((Piece::Media, album_grid(a, t, album, open, (bubble_max - 18.0).clamp(140.0, 330.0), inset)));
-        } else if let Some(pic) = t.pictures.get(&m.id) {
-            b.push((Piece::Media,
-                button(image(pic.clone()).width(photo_w))
-                    .padding(0)
-                    .on_press(M::File(m.id.clone()))
-                    .style(flat(None, p.surface_raised, p.ink, 8.0))
-                    .into(),
-            ));
+        } else if m.pictured() || m.kind == "sticker" {
+            b.push((if over { Piece::Over } else { Piece::Media }, picture(a, t, m, bubble_max - 18.0, over, inset)));
         } else if matches!(
             m.kind.as_str(),
-            "image" | "video" | "audio" | "voice" | "document" | "sticker" | "file"
+            "audio" | "voice" | "document" | "file"
         ) {
             let label = if a.fetching.contains(&m.id) {
                 "Downloading…"
@@ -1450,7 +1540,10 @@ fn thread(a: &App) -> Element<'_> {
         } else if !captioned {
             b.push((Piece::Text, body(crate::store::label(&m.kind), p.ink_muted).into()));
         }
-        if captioned {
+        if captioned && parts.iter().any(|(_, link)| *link) {
+            let parts = parts.into_iter().map(|(s, link)| (s, link.then_some(p.link), link.then(|| s.to_owned()))).collect();
+            b.push((Piece::Words, bubble::words(parts, 15.0, 20.0, p.ink)));
+        } else if captioned {
             b.push((Piece::Text, body(caption, p.ink).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into()));
         }
         let parent = m.album.as_deref().filter(|_| m.pictured()).and_then(|id| a.message(id));
@@ -1460,28 +1553,27 @@ fn thread(a: &App) -> Element<'_> {
             if !reactions.is_empty() { reactions.push(' '); }
             reactions.push_str(r);
         }
-        if !reactions.is_empty() {
-            b.push((Piece::Flow,
-                button(preview(reactions, p.ink))
-                    .padding([1.0, 6.0])
-                    .style(flat(Some(inset), p.surface_raised, p.ink, 10.0))
-                    .on_press(M::Menu(Some(Menu::React(m.id.clone()))))
-                    .into(),
-            ));
-        }
+        let cheers = (!reactions.is_empty()).then(|| {
+            button(iced::widget::text(reactions).size(15.0).line_height(iced::Pixels(20.0)).color(p.ink))
+                .padding(pad(3.0, 7.0, 3.0, 7.0))
+                .style(move |t, st| button::Style { border: iced::Border { color: if p.dark { p.ground } else { p.line }, width: 1.0, radius: 13.0.into() }, ..flat(Some(p.bubble_in), p.surface_raised, p.ink, 13.0)(t, st) })
+                .on_press(M::Menu(Some(Menu::Reactions(m.id.clone()))))
+                .into()
+        });
+        let faint = if over { iced::Color::WHITE } else { p.ink_muted };
         let mut foot = row![].spacing(4).align_y(Center).height(16.0);
         if m.pinned {
-            foot = foot.push(draw(&icon::pin, 13.0, p.ink_muted));
+            foot = foot.push(draw(&icon::pin, 13.0, faint));
         }
         if m.starred {
-            foot = foot.push(draw(&icon::star, 13.0, p.ink_muted));
+            foot = foot.push(draw(&icon::star, 13.0, faint));
         }
         if m.edited {
-            foot = foot.push(meta("Edited", p.ink_muted));
+            foot = foot.push(meta("Edited", faint));
         }
-        foot = foot.push(meta(clock_time(newest.ts), p.ink_muted));
+        foot = foot.push(meta(clock_time(newest.ts), faint));
         if out {
-            foot = foot.push(ticks(p, newest.status));
+            foot = foot.push(ticks(p, newest.status, faint));
             if m.status == 0 {
                 foot = foot.push(
                     button(meta("Retry", p.danger))
@@ -1491,7 +1583,8 @@ fn thread(a: &App) -> Element<'_> {
                 );
             }
         }
-        let fill = if out { p.bubble_out } else { p.bubble_in };
+        let sticker = m.kind == "sticker";
+        let fill = if sticker { iced::Color::TRANSPARENT } else if out { p.bubble_out } else { p.bubble_in };
         let small = |i: &'static Icon, size: f32, icon: f32, idle, menu| -> Element {
             button(container(draw(i, icon, p.ink)).center(size))
                 .padding(0)
@@ -1501,6 +1594,9 @@ fn thread(a: &App) -> Element<'_> {
         };
         let held = matches!(&a.menu, Some(Menu::Message(id) | Menu::React(id)) if *id == m.id);
         let live = m.kind != "deleted" && t.ticked.is_none();
+        let open = m.album.as_ref().is_some_and(|id| t.unfolded.contains(id));
+        let shown = if album.len() < 2 { &alone[..] } else if open { album } else { &album[..album.len().min(4)] };
+        let fetch = shown.iter().any(|m| a.wants(t, m));
         let bubble = Bubble::new(
             b,
             foot.into(),
@@ -1514,7 +1610,12 @@ fn thread(a: &App) -> Element<'_> {
             live.then(|| M::Reply(m.id.clone())),
             held,
         )
-        .tail(first)
+        .tail(first && !sticker)
+        .want(fetch.then(|| M::Want(m.id.clone())))
+        .forward(((m.pictured() || linked) && live && m.status >= 2).then(|| {
+            button(container(draw(&icon::forward, 18.0, p.ink_muted)).center(28)).padding(0).on_press(M::Menu(Some(Menu::Forward(a.together(&m.id))))).style(flat(Some(p.surface), p.surface_raised, p.ink, 14.0)).into()
+        }))
+        .hang(cheers)
         .named(&m.id, (t.lit.as_ref() == Some(&m.id)).then(|| p.accent.scale_alpha(0.18)));
         let bubble: Element = if group && !out {
             let photo: Element = match m.sender.as_deref().filter(|_| first) {
@@ -1603,7 +1704,8 @@ fn thread(a: &App) -> Element<'_> {
         .style(editor_style(p))
         .on_action(M::Edit)
         .key_binding(|k| {
-            if k.key == keyboard::Key::Named(keyboard::key::Named::Enter) && !k.modifiers.shift() {
+            let send = if a.side.on("enter_sends") { !k.modifiers.shift() } else { k.modifiers.command() };
+            if k.key == keyboard::Key::Named(keyboard::key::Named::Enter) && send {
                 Some(text_editor::Binding::Custom(M::Submit))
             } else {
                 text_editor::Binding::from_key_press(k)

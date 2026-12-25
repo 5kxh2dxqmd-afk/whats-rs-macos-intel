@@ -120,8 +120,8 @@ impl Probe {
     }
 
     pub fn list_scroll(&self) -> Option<&ScrollInfo> {
-        // The chat list scrollable has no explicit id. It is the unnamed one.
-        self.scrollables.iter().find(|s| s.id.is_none())
+        // Settings pages scroll too, so the chat list is found by its id.
+        self.scrollables.iter().find(|s| s.id == Some(Id::new(view::CHATS)))
     }
 
     pub fn input(&self, id: &str) -> Option<&InputInfo> {
@@ -453,7 +453,7 @@ fn seed_store(store: &mut Store) {
     for i in 1..=SHORT_TOTAL {
         let from_me = i % 3 == 0;
         messages.push(BridgeMessage {
-            forwarded: None, album: None,
+            forwarded: None, album: None, thumb: None, link: None,
             id: format!("short-{i:03}"),
             chat: SHORT_ID.into(),
             sender: Some(if from_me { ME } else { SHORT_ID }.into()),
@@ -481,7 +481,7 @@ fn seed_store(store: &mut Store) {
             format!("long message {i:03}")
         };
         messages.push(BridgeMessage {
-            forwarded: None, album: None,
+            forwarded: None, album: None, thumb: None, link: None,
             id: format!("long-{i:03}"),
             chat: LONG_ID.into(),
             sender: Some(if from_me { ME } else { LONG_ID }.into()),
@@ -497,7 +497,7 @@ fn seed_store(store: &mut Store) {
     }
     for i in 1..=3 {
         messages.push(BridgeMessage {
-            forwarded: None, album: None,
+            forwarded: None, album: None, thumb: None, link: None,
             id: format!("unread-{i:03}"),
             chat: UNREAD_ID.into(),
             sender: Some(UNREAD_ID.into()),
@@ -545,6 +545,11 @@ impl Harness {
         // A linked profile whose fake bridge is currently offline.
         harness.system(Message::Engine(Update::Link { state: Link::Offline, qr: None }));
         harness
+    }
+
+    pub fn app_store_contact(&mut self, id: &str, name: &str) {
+        let e = serde_json::from_str(&format!(r##"{{"event":"contacts","contacts":[{{"id":"{id}","name":"{name}"}}]}}"##)).unwrap();
+        self.app.store.apply(900_000, &e, 0).unwrap();
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
@@ -675,7 +680,7 @@ impl Harness {
     fn in_scope(scope: Scope, entry: &TextEntry) -> bool {
         match scope {
             Scope::Window => true,
-            Scope::List => entry.scroll.as_ref().is_some_and(|s| s.is_none()),
+            Scope::List => entry.scroll.as_ref().is_some_and(|s| s.as_ref() == Some(&Id::new(view::CHATS))),
             Scope::Thread => entry
                 .scroll
                 .as_ref()

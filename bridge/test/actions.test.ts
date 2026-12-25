@@ -39,6 +39,18 @@ class FakeSocket extends EventEmitter {
   async updateBlockStatus(...a: any[]) { this.calls.push(['block', ...a]) }
   async groupLeave(...a: any[]) { this.calls.push(['leave', ...a]) }
   async createCallLink(type: string) { return `T-${type}` }
+  async fetchPrivacySettings() { return { last: 'all', readreceipts: 'none', odd: undefined } }
+  async fetchStatus() { return [{ id: ME, status: { status: 'Busy', setAt: new Date(0) } }] }
+  async fetchDisappearingDuration() { throw new Error('not now') }
+  updateLastSeenPrivacy = async (...a: any[]) => { this.calls.push(['last', ...a]) };
+  updateOnlinePrivacy() {} updateProfilePicturePrivacy() {} updateStatusPrivacy() {} updateReadReceiptsPrivacy() {} updateGroupsAddPrivacy() {} updateCallPrivacy() {} updateMessagesPrivacy() {}
+  async updateDefaultDisappearingMode(...a: any[]) { this.calls.push(['timer', ...a]) }
+  async updateProfileName(...a: any[]) { this.calls.push(['name', ...a]) }
+  async updateProfileStatus(...a: any[]) { this.calls.push(['about', ...a]) }
+  async removeUsername() { this.calls.push(['noUsername']) }
+  async removeProfilePicture(...a: any[]) { this.calls.push(['noPhoto', ...a]) }
+  async query(...a: any[]) { this.calls.push(['query', ...a]) }
+  async groupCreate(subject: string, people: string[]) { this.calls.push(['group', subject, people]); return { id: '77@g.us', subject, participants: people.map(id => ({ id })) } }
 }
 
 let dir: string, store: Store, sock: FakeSocket, wa: WhatsApp, live: any[];
@@ -134,6 +146,34 @@ test('forwarded messages say so, also those stored before', async () => {
   assert.equal(sock.calls[0][3].ephemeralExpiration, 86400, 'our messages vanish there too');
 });
 
+test('a synced group message without a sender in its key does not stop archiving', async () => {
+  const group = '5@g.us';
+  sock.emit('messages.upsert', { type: 'append', messages: [{ key: { remoteJid: group, id: 'G1', fromMe: false }, participant: PEER, messageTimestamp: 1_700_000_100, message: { conversation: 'hi' } }] });
+  await wa.modify({ chat: group, archived: false });
+  const [, mod] = sock.calls.pop()!;
+  assert.equal(mod.archive, false);
+  assert.equal(mod.lastMessages[0].key.participant, PEER);
+});
+
+test('our own account', async () => {
+  assert.deepEqual(await wa.account(), { name: 'Me', username: (await sock.getUsername()).username, about: 'Busy', timer: 0, privacy: { last: 'all', readreceipts: 'none' } });
+  await wa.setPrivacy({ name: 'last', value: 'none' });
+  assert.deepEqual(sock.calls.pop(), ['last', 'none']);
+  await assert.rejects(wa.setPrivacy({ name: 'constructor', value: 'x' }));
+  await wa.setTimer({ seconds: 86400 });
+  assert.deepEqual(sock.calls.pop(), ['timer', 86400]);
+  await wa.setProfile({ about: '', username: '' });
+  assert.deepEqual(sock.calls.splice(-2), [['about', ''], ['noUsername']]);
+  await wa.setPhoto({ path: null });
+  assert.equal(sock.calls.pop()[0], 'noPhoto');
+  await wa.setPhoto({ path: import.meta.filename });
+  const [, iq] = sock.calls.pop()!;
+  assert.equal(iq.attrs.xmlns, 'w:profile:picture');
+  assert.ok(Buffer.isBuffer(iq.content[0].content));
+  assert.deepEqual(await wa.createGroup({ name: 'Trip', people: [PEER] }), { chat: '77@g.us' });
+  assert.ok(drain().some((e: any) => e.event === 'chats' && e.chats[0].id === '77@g.us' && e.chats[0].name === 'Trip'));
+});
+
 test('whole-chat actions', async () => {
   receive();
   await wa.modify({ chat: PEER, mutedUntil: Number.MAX_SAFE_INTEGER });
@@ -178,4 +218,14 @@ test('photos sent together name their album', () => {
     assert.equal(receive({ message })[0].messages[0].album, 'A1');
   }
   assert.equal(receive({ message: picture })[0].messages[0].album, undefined);
+});
+
+test('pictures bring a small preview and links a card', () => {
+  const jpegThumbnail = new Uint8Array([1, 2, 3]);
+  const read = (message: object) => receive({ message })[0].messages[0];
+  assert.equal(read({ imageMessage: { mimetype: 'image/jpeg', jpegThumbnail } }).thumb, 'AQID');
+  assert.equal(read({ viewOnceMessage: { message: { imageMessage: { mimetype: 'image/jpeg', jpegThumbnail } } } }).thumb, undefined);
+  const m = read({ extendedTextMessage: { text: 'see https://a.example/b', matchedText: 'https://a.example/b', title: 'A page', description: 'About it', jpegThumbnail } });
+  assert.deepEqual([m.link, m.thumb], [{ url: 'https://a.example/b', title: 'A page', text: 'About it' }, 'AQID']);
+  assert.equal(read({ extendedTextMessage: { text: 'plain' } }).link, undefined);
 });

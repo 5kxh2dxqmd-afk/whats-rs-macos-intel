@@ -19,7 +19,7 @@ macro_rules! icons {
 #[allow(non_upper_case_globals)]
 pub mod icon {
     use super::*;
-    icons!(alert archive arrow belloff bell block check checkbox clear link timer uncheck chat clip clock closec copy delivered down download file forward gear group info lock logout maximize media mic minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
+    icons!(add back edit shield key keyboard help at phone person next bellring alert archive arrow belloff bell block check checkbox clear link timer uncheck recent face animal food sport travel object symbol flag video chat clip clock closec copy delivered down download file forward group info lock logout maximize media mic minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
 }
 pub type Icon = LazyLock<svg::Handle>;
 
@@ -82,10 +82,6 @@ pub fn outline<'a>(p: &'static Palette, s: &'a str, ink: Color, m: Message) -> b
     let edge = if ink == p.danger { p.danger } else { p.line_strong };
     button(strong(s, ink)).padding([10, 24]).on_press(m).style(move |t, st| button::Style { border: Border { color: edge, width: 1.0, radius: 20.0.into() }, ..flat(None, p.surface_raised, ink, 20.0)(t, st) })
 }
-pub fn chip<'a>(p: &'static Palette, s: String, on: bool, m: Message) -> button::Button<'a, Message> {
-    let ink = if on { p.on_accent_soft } else { p.ink_muted };
-    button(strong(s, ink)).padding([5, 12]).on_press(m).style(move |t, st| button::Style { border: Border { color: p.line, width: 1.0, radius: 16.0.into() }, ..flat(on.then_some(p.accent_soft), if on { p.accent_soft } else { p.surface_raised }, ink, 16.0)(t, st) })
-}
 pub fn item<'a>(p: &'static Palette, i: &'static Icon, s: &'a str, m: Message) -> Element<'a> {
     button(row![draw(i, 20.0, p.ink), preview(s, p.ink)].spacing(12).align_y(Center)).width(Length::Fill).padding(8).on_press(m).style(flat(None, p.surface_raised, p.ink, 12.0)).into()
 }
@@ -133,11 +129,11 @@ pub fn thin() -> scrollable::Direction {
     scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2))
 }
 
-pub fn ticks<'a>(p: &'static Palette, status: u8) -> Element<'a> {
+pub fn ticks<'a>(p: &'static Palette, status: u8, ink: Color) -> Element<'a> {
     match status {
-        1 => draw(&icon::clock, 14.0, p.ink_muted).into(),
-        2 => draw(&icon::sent, 16.0, p.ink_muted).into(),
-        3 => draw(&icon::delivered, 16.0, p.ink_muted).into(),
+        1 => draw(&icon::clock, 14.0, ink).into(),
+        2 => draw(&icon::sent, 16.0, ink).into(),
+        3 => draw(&icon::delivered, 16.0, ink).into(),
         4 => draw(&icon::delivered, 16.0, p.read).into(),
         _ => row![draw(&icon::alert, 14.0, p.danger), meta("Not sent", p.danger)].spacing(4).align_y(Center).into(),
     }

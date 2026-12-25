@@ -3,7 +3,7 @@
  * contract events; everything the app wants arrives as contract methods.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { createWriteStream } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -11,12 +11,12 @@ import { pipeline } from 'node:stream/promises';
 import makeWASocket, {
   CALL_AUDIO_PREFIX, CALL_VIDEO_PREFIX,
   Browsers, DisconnectReason, areJidsSameUser, defaultReconnectPolicy, downloadMediaMessage, isJidBroadcast, isJidGroup, isJidNewsletter,
-  isLidUser, isPnUser, jidNormalizedUser, normalizeMessageContent, proto, useSqliteAuthState,
+  isLidUser, isPnUser, jidNormalizedUser, normalizeMessageContent, proto, S_WHATSAPP_NET, useSqliteAuthState,
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket } from 'baileys';
-import { album, body, forwarded, message, muteSeconds, num, status } from './convert.ts';
+import { album, body, forwarded, message, muteSeconds, num, preview, status } from './convert.ts';
 import { log, waLogger } from './log.ts';
-import type { Chat, Contact, DurableEvent, LiveEvent, Message, Methods } from './protocol.ts';
+import type { Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods } from './protocol.ts';
 import { reactionAuthor, reactionPairs, reactionText } from './reactions.ts';
 import type { ReactionKey } from './reactions.ts';
 import { Store } from './store.ts';
@@ -290,6 +290,12 @@ export class WhatsApp {
     if (chats.length) this.#store.push({ event: 'chats', chats });
   }
 
+  #members(g: GroupMetadata) {
+    if (!g.participants?.length) return;
+    const people = [...new Set(g.participants.map(p => this.id(p.phoneNumber || p.id)))].sort();
+    if (this.#store.setMembers(g.id, createHash('sha1').update(people.join()).digest('base64'))) this.#store.push({ event: 'members', chat: g.id, people });
+  }
+
   // --- connection -----------------------------------------------------------
 
   async connect(): R<'connect'> {
@@ -483,7 +489,7 @@ export class WhatsApp {
 
   /** Once per account: what older versions left out of messages they stored. */
   async #backfill() {
-    if (this.#store.isDone('context2')) return;
+    if (this.#store.isDone('context3')) return;
     const newest = new Map<string, { ts: number; seconds: number }>();
     for (let at = { chat: '', id: '' }; ;) {
       const page = this.#store.rawAfter(at.chat, at.id, 300);
@@ -492,11 +498,14 @@ export class WhatsApp {
       const messages: { chat: string; id: string; count: number }[] = [];
       const hidden: { chat: string; id: string }[] = [];
       const albums: { chat: string; id: string; album?: string }[] = [];
+      const previews: { chat: string; id: string; thumb?: string; link?: Link }[] = [];
       for (const { chat, id, ts, body: bytes } of page) {
         const content = proto.WebMessageInfo.decode(bytes).message;
         const b = body(content);
         if (!b) continue;
         if (b.kind === 'viewOnce') hidden.push({ chat, id });
+        const seen = preview(content);
+        if (seen.thumb || seen.link) previews.push({ chat, id, ...seen });
         const parent = album(content);
         if (parent) albums.push({ chat, id, album: parent });
         else if (b.kind === 'album') albums.push({ chat, id });
@@ -504,7 +513,7 @@ export class WhatsApp {
         if (count) messages.push({ chat, id, count });
         if (ts >= (newest.get(chat)?.ts ?? 0)) newest.set(chat, { ts, seconds: b.context?.expiration ?? 0 });
       }
-      if (messages.length || hidden.length || albums.length) this.#commit(() => this.#store.push({ event: 'forwarded', messages, viewOnce: hidden, albums }));
+      if (messages.length || hidden.length || albums.length || previews.length) this.#commit(() => this.#store.push({ event: 'forwarded', messages, viewOnce: hidden, albums, previews }));
       at = page[page.length - 1]!;
       await new Promise(r => setImmediate(r));
     }
@@ -512,7 +521,7 @@ export class WhatsApp {
       // Groups say so themselves, see #groupNames.
       const chats = [...newest].filter(([id, { seconds }]) => !isJidGroup(id) && this.#store.setExpiry(id, seconds)).map(([id, { seconds }]) => ({ id, disappearing: seconds }));
       if (chats.length) this.#store.push({ event: 'chats', chats });
-      this.#store.setDone('context2');
+      this.#store.setDone('context3');
     });
   }
 
@@ -523,6 +532,7 @@ export class WhatsApp {
       this.#groups.clear();
       for (const g of groups) this.#groups.set(g.id, g);
       this.#groupNames(groups);
+      groups.forEach(g => this.#members(g));
     });
   }
 
@@ -673,10 +683,16 @@ export class WhatsApp {
 
   /** Tells WhatsApp up to where a change to a whole chat goes. */
   #newest(chat: string): Pick<WAMessage, 'key' | 'messageTimestamp'>[] {
-    const bytes = this.#store.lastRaw(chat);
-    if (!bytes) return [];
-    const { key, messageTimestamp } = proto.WebMessageInfo.decode(bytes) as WAMessage;
-    return [{ key, messageTimestamp }];
+    for (const bytes of this.#store.lastRaw(chat)) {
+      const { key, messageTimestamp, participant } = proto.WebMessageInfo.decode(bytes) as WAMessage;
+      // Synced history names a group message's sender beside the key, where WhatsApp does not look.
+      if (isJidGroup(chat) && !key.fromMe && !key.participant) {
+        if (!participant) continue;
+        key.participant = participant;
+      }
+      return [{ key, messageTimestamp }];
+    }
+    return [];
   }
 
   async disappearing({ chat, seconds }: P<'disappearing'>): R<'disappearing'> {
@@ -719,6 +735,63 @@ export class WhatsApp {
     const token = await this.#live().createCallLink(video ? 'video' : 'audio');
     if (!token) throw new Error('WhatsApp did not return a link');
     return { url: `${video ? CALL_VIDEO_PREFIX : CALL_AUDIO_PREFIX}${token}` };
+  }
+
+  async account(): R<'account'> {
+    const s = this.#live();
+    const me = jidNormalizedUser(s.user!.id);
+    // Each is worth showing without the others.
+    const or = async <T>(what: Promise<T>, instead: T) => what.catch(e => { log('warn', 'reading account', e); return instead; });
+    const [privacy, status, timer, handle] = await Promise.all([
+      s.fetchPrivacySettings(true),
+      or(s.fetchStatus(me), undefined),
+      or(s.fetchDisappearingDuration(me), undefined),
+      or(s.getUsername().then(u => u.username), s.user?.username ?? null),
+    ]);
+    const about = (status?.[0] as { status?: { status?: unknown } } | undefined)?.status?.status;
+    const seconds = (timer?.[0] as { disappearing_mode?: { duration?: unknown } } | undefined)?.disappearing_mode?.duration;
+    return {
+      name: s.user?.name ?? '', username: handle ?? null, about: typeof about === 'string' ? about : '', timer: Number(seconds) || 0,
+      privacy: Object.fromEntries(Object.entries(privacy).filter((e): e is [string, string] => typeof e[1] === 'string')),
+    };
+  }
+
+  async setPrivacy({ name, value }: P<'setPrivacy'>): R<'setPrivacy'> {
+    const s = this.#live();
+    const set: Record<string, (value: never) => Promise<void>> = {
+      last: s.updateLastSeenPrivacy, online: s.updateOnlinePrivacy, profile: s.updateProfilePicturePrivacy, status: s.updateStatusPrivacy,
+      readreceipts: s.updateReadReceiptsPrivacy, groupadd: s.updateGroupsAddPrivacy, calladd: s.updateCallPrivacy, messages: s.updateMessagesPrivacy,
+    };
+    if (!Object.hasOwn(set, name)) throw new Error('unknown privacy setting');
+    await set[name]!(value as never);
+    return null;
+  }
+
+  async setTimer({ seconds }: P<'setTimer'>): R<'setTimer'> {
+    await this.#live().updateDefaultDisappearingMode(seconds);
+    return null;
+  }
+
+  async setProfile({ name, about, username }: P<'setProfile'>): R<'setProfile'> {
+    const s = this.#live();
+    if (name !== undefined) await s.updateProfileName(name);
+    if (about !== undefined) await s.updateProfileStatus(about);
+    if (username !== undefined) await (username ? s.setUsername(username) : s.removeUsername());
+    return null;
+  }
+
+  async setPhoto({ path }: P<'setPhoto'>): R<'setPhoto'> {
+    const s = this.#live();
+    if (path === null) await s.removeProfilePicture(jidNormalizedUser(s.user!.id));
+    // Baileys' own function needs an image library; Dak has already made the picture.
+    else await s.query({ tag: 'iq', attrs: { to: S_WHATSAPP_NET, type: 'set', xmlns: 'w:profile:picture' }, content: [{ tag: 'picture', attrs: { type: 'image' }, content: readFileSync(path) }] });
+    return null;
+  }
+
+  async createGroup({ name, people }: P<'createGroup'>): R<'createGroup'> {
+    const g = await this.#live().groupCreate(name, people);
+    this.#commit(() => { this.#groups.set(g.id, g); this.#groupNames([g]); this.#members(g); });
+    return { chat: g.id };
   }
 
   async download({ chat, id, dir }: P<'download'>): R<'download'> {

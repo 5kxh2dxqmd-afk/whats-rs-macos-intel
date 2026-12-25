@@ -3,7 +3,9 @@ mod theme;
 #[cfg(test)]
 mod bench;
 mod bubble;
+mod emoji;
 mod frame;
+mod panels;
 mod view;
 mod widgets;
 
@@ -20,10 +22,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use panels::{Do, Page, Side};
 use theme::{DARK, LIGHT, Palette};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub type Element<'a> = iced::Element<'a, Message>;
+
+/// How many decoded photos an open chat keeps. Others load again when seen.
+const PICTURES: usize = 48;
 
 pub const SEARCH: &str = "search";
 pub const COMPOSER: &str = "composer";
@@ -58,7 +64,7 @@ const ITEM_H: f32 = 36.0;
 const NOTICE_H: f32 = 68.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Screen { Chats, Settings }
+pub enum Screen { Chats, Starred, NewGroup, You(Page) }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter { All, Unread, Groups, Archived }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,8 +77,10 @@ pub enum Chrome { Drag, Resize(window::Direction), Minimize, Maximize, Maximized
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look { System, Dark, Light }
 #[derive(Debug, Clone, PartialEq)]
-pub enum Menu { App, Chat { id: String, y: f32 }, Message(String), React(String), Delete(Vec<String>), Forward(Vec<String>), Emoji, LogOut,
+pub enum Menu { App, Chat { id: String }, Message(String), React(String), Delete(Vec<String>), Forward(Vec<String>), Emoji, LogOut,
     /// The rest is about the open chat: the menu behind its three dots, and what that opens.
+    /// Who reacted to a message.
+    Reactions(String),
     Thread, Info, Find, Disappearing, CallLink, Sure(Sure) }
 
 /// What to ask about before doing it.
@@ -83,6 +91,7 @@ pub enum Sure { Block, Clear, Delete, Leave }
 pub enum Message {
     Engine(Update),
     Go(Screen),
+    Panel(Do),
     Open(String),
     Close,
     Search(String),
@@ -99,12 +108,23 @@ pub enum Message {
     Attach,
     Attached(Option<PathBuf>),
     Menu(Option<Menu>),
+    /// The last menu has faded out.
+    Closed,
     ChatMenu(usize),
     Reply(String),
     Unreply,
     React(String, &'static str),
     MoreReactions,
     Emoji(&'static str),
+    /// The emoji picker: searching, scrolling and its tabs.
+    PickSearch(String),
+    PickScroll(f32),
+    PickTab(usize),
+    /// Opens a link from a message.
+    Browse(String),
+    /// A message came into view without its picture.
+    Want(String),
+    Thumbs(String, Vec<(String, Option<image::Handle>)>),
     Star(String),
     PinMessage(String),
     Remove { ids: Vec<String>, everyone: bool },
@@ -146,6 +166,8 @@ pub enum Message {
     /// The connection has been down for a while, counted per outage.
     StillDown { outage: u32, notice: Notice },
     Dismiss,
+    /// This problem has been shown for long enough.
+    Settled(u64),
     Focus(bool),
     Resized(f32, f32),
     Key(Shortcut),
@@ -166,6 +188,11 @@ pub struct Thread {
     pub typing: bool,
     pub pictures: HashMap<String, image::Handle>,
     decoding: HashSet<String>,
+    /// `pictures`, oldest first, so that the ones seen last are kept.
+    kept: std::collections::VecDeque<String>,
+    /// Tiny previews, and the messages whose preview was looked for.
+    pub thumbs: HashMap<String, image::Handle>,
+    thumbed: HashSet<String>,
     /// The thread is scrolled up far enough that jumping to the newest message
     /// should be offered.
     pub show_jump: bool,
@@ -255,6 +282,9 @@ impl Thread {
             typing: false,
             pictures: HashMap::new(),
             decoding: HashSet::new(),
+            kept: Default::default(),
+            thumbs: HashMap::new(),
+            thumbed: HashSet::new(),
             show_jump: false,
             scroll: Scroll::default(),
             ticked: None,
@@ -601,12 +631,19 @@ pub struct App {
     pub thread: Option<Thread>,
     pub draft: text_editor::Content,
     pub menu: Option<Menu>,
+    /// The menu that closed last, and when.
+    closing: Option<(Menu, std::time::Instant)>,
     /// Where a message menu was opened, and whether its emoji are expanded.
     menu_at: Point,
     menu_more: bool,
+    picker: emoji::Picker,
+    reactors: Vec<(String, String, String)>,
     forward_query: String,
     pub find: (String, Vec<Found>),
+    side: Side,
     pub problem: Option<String>,
+    /// Counts them, so that each leaves by itself in time.
+    problems: u64,
     pub fetching: HashSet<String>,
     unavailable: HashSet<String>,
     avatars: Avatars,
@@ -617,6 +654,8 @@ pub struct App {
     thread_scroll: ScrollMeter,
     list_glide: view::Glide,
     thread_glide: view::Glide,
+    /// Where the mouse last went down.
+    pointer: view::Pressed,
     /// What the list says about the connection, and which outage it is about.
     notice: Notice,
     outage: u32,
@@ -688,14 +727,16 @@ fn updates() -> impl iced::futures::Stream<Item = Message> {
 
 impl App {
     fn new(store: Store, commands: UnboundedSender<Command>) -> Self {
-        let meta = |k| store.meta(k).ok().flatten();
+        let meta = |k: &str| store.meta(k).ok().flatten();
         let look = match meta("look").as_deref() { Some("dark") => Look::Dark, Some("light") => Look::Light, _ => Look::System };
+        let picker = emoji::Picker::load(meta("emoji_recent"));
+        let side = Side::load(meta);
         let (pattern, linked) = (meta("pattern").as_deref() != Some("off"), meta("me").is_some());
         let list_w = meta("list_w").and_then(|w| w.parse().ok()).unwrap_or(view::LIST_W);
         let mut app = Self {
             store, commands, p: &DARK, look, system_dark: true, pattern, link: Link::Connecting, linked, qr: None, by_phone: false, phone: String::new(), code: None, history: None,
             baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, list_w, thread: None,
-            draft: text_editor::Content::new(), menu: None, menu_at: Point::ORIGIN, menu_more: false, forward_query: String::new(), find: Default::default(), problem: None, fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
+            draft: text_editor::Content::new(), menu: None, closing: None, menu_at: Point::ORIGIN, menu_more: false, picker, reactors: vec![], forward_query: String::new(), find: Default::default(), problem: None, problems: 0, side, fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), pointer: Default::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
         };
         app.repaint();
         app.load_chats();
@@ -750,7 +791,10 @@ impl App {
 
     fn load_chats(&mut self) {
         match self.store.chats(engine::now()) {
-            Ok(c) => self.chats = c,
+            Ok(c) => {
+                self.chats = c;
+                if self.side.me.is_none() { self.side.me = self.store.meta("me").ok().flatten(); }
+            }
             Err(e) => self.problem = Some(format!("Dak could not read its files: {e}")),
         }
         self.sift();
@@ -811,7 +855,7 @@ impl App {
         if viewport <= 0.0 {
             return 0..0;
         }
-        let lead = if self.new_number().is_some() { ITEM_H } else { 0.0 };
+        let lead = if self.new_number().is_some() { ITEM_H } else if self.search.trim().is_empty() { 0.0 } else { panels::HEAD };
         let top = self.live_list_y();
         let first = (((top - lead).max(0.0) / ROW).floor() as usize).min(total);
         let last = (((top + viewport - lead).max(0.0) / ROW).ceil() as usize).max(first).min(total);
@@ -821,7 +865,7 @@ impl App {
     /// Avatars worth loading right now: visible chat rows first (viewport
     /// priority), then the active thread's header. Nothing off-screen.
     fn avatar_targets(&self) -> Vec<String> {
-        if self.screen != Screen::Chats || !self.linked {
+        if !self.linked || (self.screen != Screen::Chats && self.size.0 < 800.0) {
             return Vec::new();
         }
         let mut targets = Vec::new();
@@ -857,10 +901,11 @@ impl App {
     /// Recomputing targets on every call means a scroll immediately gives the
     /// remaining slots to rows now on screen instead of an old queue.
     fn pump_avatars(&mut self) -> Task<Message> {
-        if self.screen != Screen::Chats || !self.linked {
+        if !self.linked || self.side.locked {
             return Task::none();
         }
-        let targets = self.avatar_targets();
+        let mut targets = self.avatar_targets();
+        for who in self.panel_faces() { if !targets.contains(&who) { targets.push(who); } }
         let mut want_paths: Vec<String> = Vec::new();
         for chat in &targets {
             let Some(path) = self.avatars.known.get(chat).cloned() else { continue };
@@ -965,9 +1010,11 @@ impl App {
         // remaining media can still be opened from its message.
         let mut room = 8;
         for (i, m) in t.messages.iter().enumerate().rev() {
-            if m.kind != "image" { continue; }
+            if !matches!(m.kind.as_str(), "image" | "sticker") { continue; }
             let open = m.album.as_ref().is_some_and(|a| t.unfolded.contains(a));
-            if !open {
+            // Asked for when it came into view, and here now.
+            let arrived = m.path.is_some() && self.fetching.contains(&m.id);
+            if !open && !arrived {
                 // An album shows four, so the others can wait.
                 let hidden = m.album.is_some() && t.messages[..i].iter().filter(|o| o.pictured() && o.album == m.album).count() >= 4;
                 if hidden || room == 0 || i + 20 < t.messages.len() { continue; }
@@ -987,6 +1034,14 @@ impl App {
             }
         }
         let decode = if pictures.is_empty() { Task::none() } else { decode(chat.clone(), pictures) };
+        let mut small = vec![];
+        for id in self.store.thumbed(&t.chat).unwrap_or_default() {
+            if t.messages.iter().any(|m| m.id == id) && !t.thumbed.contains(&id) {
+                if let Ok(Some(jpeg)) = self.store.thumb(&t.chat, &id) { small.push((id.clone(), jpeg)); }
+                t.thumbed.insert(id);
+            }
+        }
+        let small = if small.is_empty() { Task::none() } else { thumbs(chat.clone(), small) };
         if self.focused {
             self.tell(Command::Read { chat });
         }
@@ -995,7 +1050,7 @@ impl App {
             ScrollEffect::Offset(offset) => offset_from_bottom(offset),
             ScrollEffect::None | ScrollEffect::HoldTop => Task::none(),
         };
-        Task::batch([scroll, decode])
+        Task::batch([scroll, decode, small])
     }
 
     fn save_draft(&mut self) {
@@ -1016,7 +1071,10 @@ impl App {
         }
     }
 
-    fn open(&mut self, id: String) -> Task<Message> {
+    fn open(&mut self, id: String) -> Task<Message> { self.enter(id, true) }
+
+    /// Opens a chat, at its newest message or wherever a jump goes next.
+    fn enter(&mut self, id: String, newest: bool) -> Task<Message> {
         self.save_draft();
         let draft = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
         self.draft = text_editor::Content::with_text(&draft);
@@ -1025,14 +1083,49 @@ impl App {
         self.fetching.clear();
         self.unavailable.clear();
         self.menu = None;
-        self.screen = Screen::Chats;
-        Task::batch([self.load_thread(), latest(), operation::focus(COMPOSER), self.pump_avatars()])
+        // The panel stays beside the chat where there is room for both.
+        if self.size.0 < 800.0 || self.screen == Screen::NewGroup { self.screen = Screen::Chats; }
+        Task::batch([self.load_thread(), if newest { latest() } else { Task::none() }, operation::focus(COMPOSER), self.pump_avatars()])
     }
 
     /// Puts `text` where the cursor is in the message bar.
     fn type_in(&mut self, text: String) -> Task<Message> {
         self.menu = None;
         Task::batch([self.update(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))))), operation::focus(COMPOSER)])
+    }
+
+    /// Whether a photo or sticker should be loaded once it is on screen.
+    pub fn wants(&self, t: &Thread, m: &MessageRow) -> bool {
+        matches!(m.kind.as_str(), "image" | "sticker")
+            && !t.pictures.contains_key(&m.id) && !t.decoding.contains(&m.id) && !self.fetching.contains(&m.id) && !self.unavailable.contains(&m.id)
+            && (m.path.is_some() || (self.link == Link::Open && self.side.on("auto_photos")))
+    }
+
+    /// Loads what one bubble shows: a photo, a sticker, or the first four of an album.
+    fn load_pictures(&mut self, id: &str) -> Task<Message> {
+        let mut ids = self.together(id);
+        let Some(t) = &self.thread else { return Task::none() };
+        if !self.message(id).and_then(|m| m.album.as_ref()).is_some_and(|a| t.unfolded.contains(a)) { ids.truncate(4); }
+        let wanted: Vec<_> = ids.iter().filter_map(|id| self.message(id)).filter(|m| self.wants(t, m)).map(|m| (m.id.clone(), m.path.clone())).collect();
+        let chat = t.chat.clone();
+        let mut here = vec![];
+        for (id, path) in wanted {
+            match path {
+                Some(path) => {
+                    if let Some(t) = &mut self.thread { t.decoding.insert(id.clone()); }
+                    here.push((id, path));
+                }
+                None => {
+                    self.tell(Command::Download { chat: chat.clone(), id: id.clone() });
+                    self.fetching.insert(id);
+                }
+            }
+        }
+        if here.is_empty() { Task::none() } else { decode(chat, here) }
+    }
+
+    fn used(&mut self, emoji: &str) {
+        if let Some(all) = self.picker.used(emoji) { let _ = self.store.set_meta("emoji_recent", &all); }
     }
 
     /// The ticked messages, oldest first.
@@ -1056,13 +1149,40 @@ impl App {
     fn message(&self, id: &str) -> Option<&MessageRow> { self.thread.as_ref()?.messages.iter().find(|m| m.id == id) }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let was = self.menu.clone();
+        let trouble = self.problem.clone();
+        let mut task = self.apply(message);
+        if self.problem.is_some() && self.problem != trouble {
+            self.problems += 1;
+            let n = self.problems;
+            task = Task::batch([task, Task::perform(async { tokio::time::sleep(std::time::Duration::from_secs(7)).await }, move |()| Message::Settled(n))]);
+        }
+        // What just closed fades out first.
+        if self.menu.is_some() {
+            self.closing = None;
+        } else if let Some(menu) = was && !cfg!(test) {
+            self.closing = Some((menu, std::time::Instant::now()));
+        }
+        task
+    }
+
+    fn apply(&mut self, message: Message) -> Task<Message> {
+        if !self.allowed(&message) { return Task::none(); }
         match message {
+            Message::Panel(act) => return self.panel(act),
             Message::Engine(u) => return self.engine(u),
-            Message::Go(s) => { self.screen = s; self.menu = None; return self.pump_avatars(); }
+            Message::Go(s) => return self.go(s),
             Message::Open(id) => return self.open(id),
             Message::Close => { self.save_draft(); self.thread = None; self.thread_scroll.reset(); self.thread_glide.stop(); self.draft = text_editor::Content::new(); self.menu = None; return self.pump_avatars(); }
-            Message::Search(q) => { self.search = q; self.sift(); return self.pump_avatars(); }
-            Message::Filter(f) => { self.list_glide.stop(); self.filter = f; self.menu = None; self.search.clear(); self.sift(); return self.pump_avatars(); }
+            Message::Search(q) => {
+                self.search = q;
+                self.sift();
+                self.list_glide.stop();
+                self.list_y = 0.0;
+                self.list_y_live.store(0, Ordering::Relaxed);
+                return Task::batch([operation::scroll_to(view::CHATS, AbsoluteOffset { x: None, y: Some(0.0) }), self.seek(), self.pump_avatars()]);
+            }
+            Message::Filter(f) => { self.screen = Screen::Chats; self.list_glide.stop(); self.filter = f; self.menu = None; self.search.clear(); self.sift(); return self.pump_avatars(); }
             Message::ListWidth(w) => { self.list_w = w; self.list_w = self.list_width(); }
             Message::ListWidthDone => { let _ = self.store.set_meta("list_w", &self.list_w.to_string()); }
             Message::ListScrolled(y) => {
@@ -1133,17 +1253,51 @@ impl App {
                 self.menu_more = false;
                 match &self.menu {
                     // These open where the pointer is.
-                    Some(Menu::Message(_) | Menu::React(_)) => {
-                        let at = self.thread_glide.pressed();
+                    Some(Menu::App | Menu::Message(_) | Menu::React(_) | Menu::Reactions(_)) => {
+                        let at = self.pointer.at();
                         self.menu_at = Point::new(at.x, at.y - frame::BAR_H);
+                        if let (Some(Menu::Reactions(id)), Some(t)) = (&self.menu, &self.thread) {
+                            // Reactions to an album may be on it or on one of its photos.
+                            let mut ids = self.together(id);
+                            let whole = self.react_to(id);
+                            if !ids.contains(&whole) { ids.insert(0, whole); }
+                            self.reactors = ids.iter().flat_map(|id| self.store.reactors(&t.chat, id).unwrap_or_default()).collect();
+                        }
                     }
+                    Some(Menu::Emoji) => { self.picker.reset(); return operation::focus(emoji::SEARCH); }
                     Some(Menu::Find) => { self.find = Default::default(); return operation::focus(FIND); }
                     Some(Menu::Forward(_)) => { self.forward_query.clear(); return operation::focus(FORWARD); }
                     _ => {}
                 }
             }
-            Message::MoreReactions => self.menu_more = true,
-            Message::Emoji(e) => return self.type_in(e.to_owned()),
+            Message::Closed => self.closing = None,
+            Message::MoreReactions => {
+                self.menu_more = true;
+                if matches!(self.menu, Some(Menu::Message(_) | Menu::React(_))) { self.picker.reset(); return operation::focus(emoji::SEARCH); }
+            }
+            Message::Emoji(e) => {
+                self.used(e);
+                let typed = self.type_in(e.to_owned());
+                // Stays open, to pick more than one.
+                self.menu = Some(Menu::Emoji);
+                return typed;
+            }
+            Message::PickSearch(q) => {
+                self.picker.query = q;
+                self.picker.y = 0.0;
+                return operation::scroll_to(emoji::LIST, AbsoluteOffset { x: None, y: Some(0.0) });
+            }
+            Message::PickScroll(y) => self.picker.y = y,
+            Message::PickTab(i) => {
+                self.picker.query.clear();
+                self.picker.y = self.picker.start(i);
+                return operation::scroll_to(emoji::LIST, AbsoluteOffset { x: None, y: Some(self.picker.y) });
+            }
+            Message::Browse(url) => if let Err(e) = platform::browse(&url) { self.problem = Some(format!("Could not open the link: {e}")); },
+            Message::Want(id) => return self.load_pictures(&id),
+            Message::Thumbs(chat, all) => if let Some(t) = self.thread.as_mut().filter(|t| t.chat == chat) {
+                t.thumbs.extend(all.into_iter().filter_map(|(id, h)| Some((id, h?))));
+            },
             Message::Star(id) => {
                 self.menu = None;
                 if let (Some(t), Some(m)) = (&self.thread, self.message(&id)) {
@@ -1267,8 +1421,9 @@ impl App {
             }
             Message::ChatMenu(i) => {
                 if let Some(&c) = self.shown.get(i) {
-                    let top = view::LIST_TOP + i as f32 * ROW - self.live_list_y() + ROW * 0.6;
-                    self.menu = Some(Menu::Chat { id: self.chats[c].id.clone(), y: top.min(self.size.1 - 200.0).max(0.0) });
+                    let at = self.pointer.at();
+                    self.menu_at = Point::new(at.x, at.y - frame::BAR_H);
+                    self.menu = Some(Menu::Chat { id: self.chats[c].id.clone() });
                 }
             }
             Message::Reply(id) => {
@@ -1285,6 +1440,7 @@ impl App {
             Message::Unreply => if let Some(t) = &mut self.thread { t.reply = None },
             Message::React(id, emoji) => {
                 self.menu = None;
+                self.used(emoji);
                 // An empty emoji is deliberate: it removes our reaction.
                 if let Some(t) = &self.thread { self.tell(Command::React { chat: t.chat.clone(), id, emoji: emoji.to_owned() }); }
             }
@@ -1317,7 +1473,10 @@ impl App {
                         if !t.decoding.remove(&id) { continue; }
                         self.fetching.remove(&id);
                         if let Some(handle) = handle {
-                            t.pictures.insert(id, handle);
+                            t.pictures.insert(id.clone(), handle);
+                            t.kept.retain(|k| *k != id);
+                            t.kept.push_back(id);
+                            if t.kept.len() > PICTURES && let Some(old) = t.kept.pop_front() { t.pictures.remove(&old); }
                             resized = true;
                         } else {
                             self.unavailable.insert(id);
@@ -1368,9 +1527,11 @@ impl App {
                 if outage == self.outage && self.link != Link::Open { self.notice = notice; }
             }
             Message::Dismiss => self.problem = None,
+            Message::Settled(n) => if n == self.problems { self.problem = None },
             Message::Focus(on) => {
                 self.focused = on;
-                if on { return Task::batch([self.load_thread(), self.pump_avatars()]); }
+                let lock = self.seen(on);
+                if on { return Task::batch([lock, self.load_thread(), self.pump_avatars()]); }
                 self.save_draft();
             }
             Message::Resized(w, h) => {
@@ -1389,13 +1550,14 @@ impl App {
                 Chrome::Close => Task::done(Message::CloseWindow(id)),
                 Chrome::Maximized(_) => Task::none(),
             }),
-            Message::Key(Shortcut::Search) => { self.screen = Screen::Chats; return Task::batch([operation::focus(SEARCH), operation::select_all(SEARCH), self.pump_avatars()]); }
+            Message::Key(Shortcut::Search) => { self.screen = Screen::Chats; self.side.picked = None; return Task::batch([operation::focus(SEARCH), operation::select_all(SEARCH), self.pump_avatars()]); }
             Message::Key(Shortcut::Escape) => {
                 if self.menu.take().is_some() {
                 } else if self.thread.as_mut().is_some_and(|t| t.ticked.take().is_some()) {
                 } else if self.thread.as_mut().is_some_and(|t| t.reply.take().is_some()) {
                 } else if !self.search.is_empty() { self.search.clear(); self.sift(); return self.pump_avatars(); }
-                else if self.screen == Screen::Settings { self.screen = Screen::Chats; return self.pump_avatars(); }
+                else if self.side.picked.take().is_some() {}
+                else if self.screen != Screen::Chats { return self.update(panels::back(self.screen)); }
                 else { return self.update(Message::Close); }
             }
             Message::CloseWindow(id) => { self.save_draft(); return window::close(id); }
@@ -1418,6 +1580,7 @@ impl App {
                     // Lookups that failed while the connection was down can be
                     // tried again now; confirmed "no photo" answers stay cached.
                     self.avatars.failed.clear();
+                    self.unavailable.clear();
                     return Task::batch([self.load_thread(), self.pump_avatars()]);
                 }
                 if state == Link::Pairing { self.linked = false; }
@@ -1446,9 +1609,11 @@ impl App {
             }
             Update::Notify { chat, id } => {
                 let watching = self.focused && self.thread.as_ref().is_some_and(|t| t.chat == chat);
-                if !watching && let Ok(Some((kind, text, name))) = self.store.message_text(&chat, &id) {
+                let wanted = self.side.on(if chat.ends_with("@g.us") { "notify_groups" } else { "notify_people" });
+                if !watching && wanted && let Ok(Some((kind, text, name))) = self.store.message_text(&chat, &id) {
                     let name = if name.is_empty() { crate::store::number(&chat) } else { name };
-                    platform::notify(name, if text.is_empty() { crate::store::label(&kind).into() } else { text });
+                    let words = if !self.side.on("notify_words") || self.side.locked { "New message".into() } else if text.is_empty() { crate::store::label(&kind).into() } else { text };
+                    platform::notify(if self.side.locked { "Dak".into() } else { name }, words, self.side.on("notify_sound"));
                 }
             }
             Update::History(p) => self.history = (p < 100.0).then_some(p),
@@ -1484,10 +1649,13 @@ impl App {
                 }
                 return self.pump_avatars();
             }
+            Update::Account(a) => self.side.account = Some(a),
+            Update::GroupMade { chat } => return self.open(chat),
             Update::Problem(s) => self.problem = Some(s),
             Update::Versions { baileys } => self.baileys = baileys,
             Update::Wiped => {
                 self.linked = false;
+                self.side.forget();
                 self.avatars.clear();
                 self.thread_scroll.reset(); self.thread_glide.stop();
                 self.thread = None;
@@ -1503,6 +1671,25 @@ impl App {
     }
 
     pub fn failed_to_load(&self, id: &str) -> bool { self.unavailable.contains(id) }
+}
+
+fn thumbs(chat: String, all: Vec<(String, Vec<u8>)>) -> Task<Message> {
+    Task::perform(
+        async move {
+            let decode = tokio::task::spawn_blocking(move || all.into_iter().map(|(id, jpeg)| {
+                let mut reader = ::image::ImageReader::new(Cursor::new(jpeg)).with_guessed_format().ok();
+                if let Some(r) = &mut reader {
+                    let mut limits = ::image::Limits::default();
+                    (limits.max_image_width, limits.max_image_height) = (Some(1024), Some(1024));
+                    r.limits(limits);
+                }
+                let handle = reader.and_then(|r| r.decode().ok()).map(|i| { let i = i.into_rgba8(); image::Handle::from_rgba(i.width(), i.height(), i.into_raw()) });
+                (id, handle)
+            }).collect());
+            (chat, decode.await.unwrap_or_default())
+        },
+        |(chat, all)| Message::Thumbs(chat, all),
+    )
 }
 
 /// Decodes at display size, so a 12-megapixel photo costs what it shows.
@@ -1527,7 +1714,9 @@ fn decode(chat: String, pictures: Vec<(String, String)>) -> Task<Message> {
 /// centre-square crop, downscale to the avatar size, and a soft circular mask.
 /// Returns `None` for missing or unreadable files so the caller can remember
 /// the bad path instead of retrying it on every frame.
-fn decode_avatar(path: &Path) -> Option<image::Handle> {
+fn decode_avatar(path: &Path) -> Option<image::Handle> { decode_face(path, AVATAR_PX) }
+
+fn decode_face(path: &Path, px: u32) -> Option<image::Handle> {
     let mut file = std::fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > AVATAR_BYTES {
@@ -1552,7 +1741,7 @@ fn decode_avatar(path: &Path) -> Option<image::Handle> {
     let side = width.min(height);
     let square = image
         .crop_imm((width - side) / 2, (height - side) / 2, side, side)
-        .resize_exact(AVATAR_PX, AVATAR_PX, ::image::imageops::FilterType::Triangle);
+        .resize_exact(px, px, ::image::imageops::FilterType::Triangle);
     let mut rgba = square.into_rgba8();
     circular_mask(&mut rgba);
     Some(image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
@@ -1612,7 +1801,7 @@ mod tests {
         let (commands, _) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(store, commands);
 
-        for menu in [Menu::App, Menu::Chat { id: "chat".into(), y: 60.0 }, Menu::Message("msg".into())] {
+        for menu in [Menu::App, Menu::Chat { id: "chat".into() }, Menu::Message("msg".into())] {
             let _ = app.update(Message::Menu(Some(menu.clone())));
             let _ = app.update(Message::ListScrolled(76.0));
             assert_eq!(app.menu, Some(menu));
@@ -1645,7 +1834,7 @@ mod tests {
             edited: false,
             starred: false, pinned: false,
             reactions: String::new(),
-            forwarded: 0, album: None,
+            forwarded: 0, album: None, link: None, mine: String::new(),
         }
     }
 
@@ -2299,7 +2488,7 @@ mod tests {
         assert_eq!(first.len(), 1);
 
         // Settings hides both the list and the thread.
-        let _ = app.update(Message::Go(Screen::Settings));
+        let _ = app.update(Message::Go(Screen::You(Page::Home)));
         assert!(app.avatar_targets().is_empty());
         let _ = app.update(Message::Resized(1180.0, frame::BAR_H + 156.0 + ROW));
         assert!(photo_asks(&mut rx).is_empty());
@@ -2369,7 +2558,7 @@ mod tests {
         let mut store = Store::open(&dir.path().join("dak.db")).unwrap();
         let chat = "1@s.whatsapp.net".to_owned();
         let messages = |range: std::ops::RangeInclusive<i64>| -> Vec<crate::protocol::Message> {
-            range.map(|n| crate::protocol::Message { forwarded: None, album: None,
+            range.map(|n| crate::protocol::Message { forwarded: None, album: None, thumb: None, link: None,
                 id: format!("m{n}"), chat: chat.clone(), sender: None, sender_name: None, from_me: false, ts: n, kind: "text".into(), text: format!("t{n}"), status: 3, quote: None, media: None,
             }).collect()
         };
@@ -2396,20 +2585,18 @@ mod tests {
     }
 
     #[test]
-    fn chat_menu_uses_live_scroll_offset_when_reports_are_gated() {
-        let (dir, store) = avatar_store(20);
-        let _ = dir;
+    fn menus_open_with_a_corner_at_the_pointer() {
+        let (_dir, store) = avatar_store(20);
         let (commands, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(store, commands);
-        assert_eq!(app.list_y, 0.0);
-        // The renderer reported row 1, but the app-level report was gated.
-        app.list_y_live.store((ROW + 20.0).to_bits(), Ordering::Relaxed);
+        app.pointer.set(Point::new(240.0, 300.0));
         let _ = app.update(Message::ChatMenu(3));
-        let expected = (view::LIST_TOP + 3.0 * ROW - (ROW + 20.0) + ROW * 0.6).min(app.size.1 - 200.0).max(0.0);
-        match app.menu {
-            Some(Menu::Chat { y, .. }) => assert!((y - expected).abs() < 0.01, "{y} vs {expected}"),
-            ref other => panic!("unexpected menu {other:?}"),
-        }
+        assert!(matches!(app.menu, Some(Menu::Chat { .. })));
+        assert_eq!(app.menu_at, Point::new(240.0, 300.0 - frame::BAR_H));
+        let put = |x, y| view::at_pointer(Point::new(x, y), 200.0, 300.0, (1000.0, 700.0));
+        assert_eq!(put(240.0, 100.0), (240.0, 100.0, (0.0, 0.0)), "top left at the pointer");
+        assert_eq!(put(950.0, 100.0), (750.0, 100.0, (1.0, 0.0)), "too far right: top right instead");
+        assert_eq!(put(240.0, 650.0), (240.0, 350.0, (0.0, 1.0)), "too far down: bottom left instead");
     }
 
     #[test]

@@ -9,7 +9,10 @@ description = "A small, fast desktop client for WhatsApp"
 preview = []
 
 [dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+emojis = "0.9"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "svg", "advanced", "advanced-shaping", "crisp", "linux-theme-detection", "x11", "wayland"] }
 # Patched in vendor/, for menus that fade in.
 iced_tiny_skia = { version = "0.14", default-features = false, features = ["image", "svg"] }

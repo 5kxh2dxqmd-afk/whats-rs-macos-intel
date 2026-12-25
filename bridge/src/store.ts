@@ -23,6 +23,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS done (task TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS expiry (chat TEXT PRIMARY KEY, seconds INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS members (chat TEXT PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS alias (lid TEXT PRIMARY KEY, pn TEXT NOT NULL) WITHOUT ROWID;`);
     if (!this.#db.prepare('SELECT id FROM identity').get()) this.#db.prepare('INSERT INTO identity VALUES (?)').run(randomUUID());
     this.id = (this.#db.prepare('SELECT id FROM identity').get() as { id: string }).id;
@@ -35,7 +36,7 @@ export class Store {
     this.#getRawAny = p('SELECT body FROM raw WHERE id = ? LIMIT 1');
     this.#putAlias = p('INSERT INTO alias VALUES (?, ?) ON CONFLICT DO UPDATE SET pn = excluded.pn WHERE pn <> excluded.pn');
     this.#getAlias = p('SELECT pn FROM alias WHERE lid = ?');
-    this.#last = p('SELECT body FROM raw WHERE chat = ? ORDER BY ts DESC LIMIT 1');
+    this.#last = p('SELECT body FROM raw WHERE chat = ? ORDER BY ts DESC LIMIT 50');
   }
 
   transaction<T>(run: () => T): T {
@@ -63,7 +64,8 @@ export class Store {
     const row = (this.#getRaw.get(chat, id) ?? this.#getRawAny.get(id)) as { body: Uint8Array } | undefined;
     return row?.body;
   }
-  lastRaw(chat: string): Uint8Array | undefined { return (this.#last.get(chat) as { body: Uint8Array } | undefined)?.body }
+  /** The newest messages of a chat, newest first. */
+  lastRaw(chat: string): Uint8Array[] { return (this.#last.all(chat) as { body: Uint8Array }[]).map(r => r.body) }
 
   /** One-time work already finished for this account. */
   isDone(task: string): boolean { return !!this.#db.prepare('SELECT 1 FROM done WHERE task = ?').get(task) }
@@ -88,6 +90,12 @@ export class Store {
     return true;
   }
 
+  /** Returns true when the group's members are not the ones the app was told. */
+  setMembers(chat: string, digest: string): boolean {
+    const sql = 'INSERT INTO members VALUES (?, ?) ON CONFLICT DO UPDATE SET digest = excluded.digest WHERE digest <> excluded.digest';
+    return Number(this.#db.prepare(sql).run(chat, digest).changes) > 0;
+  }
+
   /** Returns true when this mapping is new. */
   putAlias(lid: string, pn: string): boolean {
     const moved = Number(this.#putAlias.run(lid, pn).changes) > 0;
@@ -96,6 +104,6 @@ export class Store {
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM done;') }
+  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done;') }
   close() { this.#db.close() }
 }

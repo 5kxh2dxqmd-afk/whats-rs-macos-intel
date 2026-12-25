@@ -358,21 +358,28 @@ fn app_menu_settings_search_and_logout_confirmation() {
     // no text, so the equivalent state transition is injected here).
     h.system(Message::Menu(Some(Menu::App)));
     assert_eq!(h.app().menu, Some(Menu::App));
-    assert!(h.has_text("Settings", Scope::Window));
+    for label in ["New group", "Archived", "Starred messages", "Select chats", "Mark all as read", "App lock", "Log out"] {
+        assert!(h.has_text(label, Scope::Window), "app menu should show {label:?}");
+    }
     h.press_escape();
     assert!(h.app().menu.is_none());
 
-    h.system(Message::Menu(Some(Menu::App)));
-    h.click_text("Settings", Scope::Window);
-    assert_eq!(h.app().screen, Screen::Settings);
-    assert!(h.app().menu.is_none());
-    assert!(h.has_text("Appearance", Scope::Window));
-    assert!(h.has_text("Back to chats", Scope::Window));
-    assert!(h.has_text("Log out", Scope::Window));
-
-    h.click_text("Back to chats", Scope::Window);
+    // Our own page takes the list's place; Escape goes back one page at a time.
+    h.system(Message::Go(Screen::You(Page::Home)));
+    h.click_text("Chats", Scope::Window);
+    assert_eq!(h.app().screen, Screen::You(Page::Chats));
+    assert!(h.has_text("System default", Scope::Window));
+    h.click_text("Dark", Scope::Window);
+    assert_eq!(h.app().look(), Look::Dark);
+    h.click_text("Enter is send", Scope::Window);
+    assert!(!h.app().side.on("enter_sends"));
+    assert_eq!(h.app().store.meta("enter_sends").unwrap().as_deref(), Some("off"));
+    h.press_escape();
+    assert_eq!(h.app().screen, Screen::You(Page::Home));
+    assert!(h.has_text("Keyboard shortcuts", Scope::Window));
+    h.press_escape();
     assert_eq!(h.app().screen, Screen::Chats);
-    assert!(h.has_text("Aarav Short", Scope::List));
+    h.take_commands();
 
     // Logout is a confirmation; Escape and Cancel dismiss it without a command.
     h.system(Message::Menu(Some(Menu::LogOut)));
@@ -517,4 +524,106 @@ fn dragging_the_edge_resizes_the_list_and_is_remembered() {
     drag(&mut h, edge + 80.0, 10.0);
     assert_eq!(h.app().list_width(), 280.0, "neither side can vanish");
     assert_eq!(h.thread_chat(), Some(SHORT_ID));
+}
+
+#[test]
+fn profile_and_privacy_changes_are_sent_and_shown_at_once() {
+    let mut h = Harness::new();
+    let account = crate::engine::Account { name: "Asha".into(), about: "Busy".into(), privacy: [("last", "all"), ("online", "all"), ("readreceipts", "all"), ("groupadd", "all")].map(|(k, v)| (k.to_owned(), v.to_owned())).into(), ..Default::default() };
+    h.system(Message::Go(Screen::You(Page::Profile)));
+    assert!(h.take_commands().iter().any(|c| matches!(c, Command::Account)));
+    h.system(Message::Engine(Update::Account(account)));
+    h.click_text("Asha", Scope::Window);
+    h.system(Message::Panel(Do::Type(panels::Field::Name, "Asha K".into())));
+    h.system(Message::Panel(Do::Save));
+    assert!(h.has_text("Asha K", Scope::Window));
+    assert!(matches!(&h.take_commands()[..], [Command::Profile { name: Some(n), about: None, username: None }] if n == "Asha K"));
+
+    h.system(Message::Go(Screen::You(Page::Privacy)));
+    h.click_text("Last seen and online", Scope::Window);
+    h.click_text("Nobody", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Privacy { name: "last", value }] if value == "none"));
+    h.press_escape();
+    assert!(h.has_text("Nobody", Scope::Window), "the choice shows on the page before");
+    h.click_text("Default message timer", Scope::Window);
+    h.click_text("7 days", Scope::Window);
+    assert!(matches!(h.take_commands()[..], [Command::Timer { seconds: 604_800 }]));
+}
+
+#[test]
+fn chats_can_be_selected_and_changed_together() {
+    let mut h = Harness::new();
+    h.system(Message::Panel(Do::Select(true)));
+    h.click_text("Aarav Short", Scope::List);
+    h.click_text("Meera Long", Scope::List);
+    assert!(h.thread_chat().is_none(), "ticking does not open the chat");
+    assert!(h.has_text("2 selected", Scope::Window));
+    h.system(Message::Panel(Do::Bulk(panels::Bulk::Archive)));
+    let sent = h.take_commands();
+    assert_eq!(sent.iter().filter(|c| matches!(c, Command::Flag { flag: Flag::Archived(true), .. })).count(), 2, "{sent:?}");
+    assert!(h.app().side.picked.is_none());
+}
+
+#[test]
+fn search_shows_messages_and_opens_them_where_they_are() {
+    let mut h = Harness::new();
+    h.system(Message::Search("message 040".into()));
+    let path = h.app().store.path().unwrap();
+    let hits = crate::store::search(&path, "message 040").unwrap();
+    assert!(!hits.messages.is_empty());
+    let first = hits.messages[0].clone();
+    h.system(Message::Panel(Do::Searched("other".into(), hits.clone())));
+    assert!(h.app().side.hits.messages.is_empty(), "an answer to older words is dropped");
+    h.system(Message::Panel(Do::Searched("message 040".into(), hits)));
+    assert!(h.has_text("Messages", Scope::List));
+    h.system(Message::Panel(Do::Show(first.chat.clone(), first.id.clone())));
+    assert_eq!(h.thread_chat(), Some(first.chat.as_str()));
+    assert!(h.app().thread.as_ref().unwrap().messages.iter().any(|m| m.id == first.id));
+    h.system(Message::Search("zzzz nothing".into()));
+    h.system(Message::Panel(Do::Searched("zzzz nothing".into(), Default::default())));
+    assert!(h.has_text("No chats, contacts or messages found", Scope::List));
+}
+
+#[test]
+fn a_new_group_needs_a_name_and_people() {
+    let mut h = Harness::new();
+    h.app_store_contact("919833333333@s.whatsapp.net", "Zoya Contact");
+    h.system(Message::Go(Screen::NewGroup));
+    h.click_text("Zoya Contact", Scope::Window);
+    h.system(Message::Panel(Do::Create));
+    assert!(h.take_commands().is_empty(), "no name yet");
+    h.system(Message::Panel(Do::Type(panels::Field::Group, "Trip".into())));
+    h.click_text("Create group", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Group { name, people }] if name == "Trip" && people.len() == 1));
+}
+
+#[test]
+fn the_lock_hides_everything_until_the_password() {
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+    h.system(Message::Panel(Do::Lock));
+    assert_eq!(h.app().screen, Screen::You(Page::Lock), "asks for a password first");
+    let type_in = |h: &mut Harness, f, s: &str| h.system(Message::Panel(Do::Type(f, s.into())));
+    type_in(&mut h, panels::Field::Password, "secret1");
+    type_in(&mut h, panels::Field::Again, "secret2");
+    h.system(Message::Panel(Do::SetLock));
+    assert!(h.has_text("The passwords are not the same", Scope::Window));
+    type_in(&mut h, panels::Field::Again, "secret1");
+    h.system(Message::Panel(Do::SetLock));
+    let kept = h.app().store.meta("lock").unwrap().unwrap();
+    assert!(kept.starts_with("$argon2") && !kept.contains("secret1"));
+
+    h.system(Message::Panel(Do::Lock));
+    assert!(h.app().side.locked && h.thread_chat().is_none());
+    assert!(h.has_text("Dak is locked", Scope::Window) && !h.has_text("Aarav Short", Scope::Window));
+    h.take_commands();
+    h.system(Message::Open(SHORT_ID.into()));
+    h.press_search_shortcut();
+    assert!(h.thread_chat().is_none() && h.take_commands().is_empty(), "nothing works behind the lock");
+    type_in(&mut h, panels::Field::Password, "wrong");
+    h.system(Message::Panel(Do::Unlock));
+    assert!(h.app().side.locked && h.has_text("Wrong password", Scope::Window));
+    type_in(&mut h, panels::Field::Password, "secret1");
+    h.system(Message::Panel(Do::Unlock));
+    assert!(!h.app().side.locked && h.has_text("Aarav Short", Scope::List));
 }

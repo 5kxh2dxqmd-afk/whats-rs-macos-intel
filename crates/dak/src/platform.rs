@@ -45,6 +45,23 @@ pub fn open(path: &str) -> std::io::Result<()> {
     c.spawn().map(drop)
 }
 
+/// Opens a web page in the browser. Anything else a message links to is ignored.
+pub fn browse(url: &str) -> std::io::Result<()> {
+    let url = if url.starts_with("www.") { format!("https://{url}") } else { url.to_owned() };
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"') {
+        return Ok(());
+    }
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
+    };
+    c.arg(url).spawn().map(drop)
+}
+
 #[cfg(windows)]
 const APP_ID: &str = "dev.dak.Dak";
 
@@ -56,11 +73,18 @@ pub fn register() {
     }
 }
 
-pub fn notify(title: String, body: String) {
+pub fn notify(title: String, body: String, sound: bool) {
     let body: String = body.chars().take(200).collect();
     std::thread::spawn(move || {
         #[cfg(windows)]
-        let _ = notify_rust::Notification::new().app_id(APP_ID).summary(&title).body(&body).show();
+        {
+            let mut n = notify_rust::Notification::new();
+            n.app_id(APP_ID).summary(&title).body(&body);
+            if sound { n.sound_name("Default"); }
+            let _ = n.show();
+        }
+        #[cfg(not(windows))]
+        let _ = sound;
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("notify-send").args(["--app-name=Dak", "--", &title, &body]).status();
         #[cfg(target_os = "macos")]

@@ -1,7 +1,7 @@
 /** Pure conversions from Baileys shapes to the contract in protocol.ts. */
 import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType } from 'baileys';
 import type { WAMessage, WAMessageContent } from 'baileys';
-import type { Kind, Media, Message, Quote, Status } from './protocol.ts';
+import type { Kind, Link, Media, Message, Quote, Status } from './protocol.ts';
 
 type Num = number | { toNumber(): number } | null | undefined;
 export const num = (v: Num): number => (v == null ? 0 : typeof v === 'number' ? v : v.toNumber());
@@ -286,6 +286,20 @@ export function album(content: WAMessageContent | null | undefined): string | un
   return undefined;
 }
 
+/** The small picture and the link card that travel inside a message. */
+export function preview(content: WAMessageContent | null | undefined): { thumb?: string; link?: Link } {
+  if (viewOnce(content)) return {};
+  const m = normalizeMessageContent(content);
+  const text = m?.extendedTextMessage;
+  const bytes = m?.imageMessage?.jpegThumbnail ?? m?.videoMessage?.jpegThumbnail ?? text?.jpegThumbnail;
+  const out: { thumb?: string; link?: Link } = {};
+  if (bytes?.length && bytes.length < 60_000) out.thumb = Buffer.from(bytes).toString('base64');
+  if (text?.matchedText && text.title?.trim()) {
+    out.link = { url: text.matchedText, title: text.title.trim(), ...(text.description?.trim() ? { text: text.description.trim() } : {}) };
+  }
+  return out;
+}
+
 /** How often a message was passed on. The flag can come without a count. */
 export const forwarded = (c: Context): number => Math.max(c?.forwardingScore ?? 0, c?.isForwarded ? 1 : 0);
 
@@ -310,6 +324,7 @@ export function message(m: WAMessage, chat: string, id: (jid: string) => string,
   if (count) out.forwarded = count;
   const parent = b.kind === 'image' || b.kind === 'video' ? album(m.message) : undefined;
   if (parent) out.album = parent;
+  Object.assign(out, preview(m.message));
   if (c?.stanzaId && c.quotedMessage) {
     const q = body(c.quotedMessage);
     const quote: Quote = { id: c.stanzaId, text: q ? q.text || label(q.kind) : 'Message' };

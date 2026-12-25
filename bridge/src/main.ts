@@ -77,6 +77,12 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'deleteChat': return wa.deleteChat(params);
     case 'leave': return wa.leave(params);
     case 'callLink': return wa.callLink(params);
+    case 'account': return wa.account();
+    case 'setPrivacy': return wa.setPrivacy(params);
+    case 'setTimer': return wa.setTimer(params);
+    case 'setProfile': return wa.setProfile(params);
+    case 'setPhoto': return wa.setPhoto(params);
+    case 'createGroup': return wa.createGroup(params);
     case 'logout': return wa.logout();
     case 'shutdown': setImmediate(() => void shutdown()); return null;
     default: throw new Error(`unknown method ${String(method satisfies never)}`);
@@ -86,11 +92,14 @@ const call = async (method: Method, params: never): Promise<unknown> => {
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 input.on('line', async line => {
   let id = 0;
+  let method = '';
   try {
     const m = JSON.parse(line) as { id: number; method: Method; params: never };
     id = m.id;
+    method = m.method;
     write({ id, ok: (await call(m.method, m.params ?? ({} as never))) ?? null });
   } catch (e) {
+    log('warn', `${method} failed`, e);
     write({ id, error: e instanceof Error ? e.message : String(e) });
   }
 });

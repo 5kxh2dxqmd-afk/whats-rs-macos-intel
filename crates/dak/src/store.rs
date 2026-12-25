@@ -1,6 +1,6 @@
 //! Everything the app shows lives here, so it opens with full chats before the
 //! network is up.
-use crate::protocol::{Event, Origin};
+use crate::protocol::{Event, LinkCard, Origin};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::Path;
 
@@ -18,7 +18,7 @@ CREATE TABLE messages (
   kind TEXT NOT NULL, text TEXT NOT NULL, status INTEGER NOT NULL, quote_id TEXT, quote_sender TEXT, quote_text TEXT,
   mime TEXT, file_name TEXT, size INTEGER, width INTEGER, height INTEGER, seconds INTEGER,
   path TEXT, edited INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
-  forwarded INTEGER NOT NULL DEFAULT 0, album TEXT, UNIQUE (chat, id)
+  forwarded INTEGER NOT NULL DEFAULT 0, album TEXT, link_url TEXT, link_title TEXT, link_text TEXT, UNIQUE (chat, id)
 );
 CREATE INDEX messages_time ON messages (chat, ts, n);
 CREATE INDEX messages_waiting ON messages (status) WHERE status = 1;
@@ -26,6 +26,16 @@ CREATE TABLE reactions (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NU
 CREATE TABLE receipts (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 ";
+
+/// Added in version 5.
+const EXTRAS: &str = "
+CREATE TABLE thumbs (chat TEXT NOT NULL, id TEXT NOT NULL, jpeg BLOB NOT NULL, PRIMARY KEY (chat, id));
+CREATE TABLE members (chat TEXT NOT NULL, person TEXT NOT NULL, PRIMARY KEY (chat, person)) WITHOUT ROWID;
+CREATE INDEX members_person ON members (person);
+";
+
+/// Tables with rows for single messages.
+const PER_MESSAGE: [&str; 4] = ["messages", "reactions", "receipts", "thumbs"];
 
 pub struct Store {
     db: Connection,
@@ -89,6 +99,9 @@ pub struct MessageRow {
     pub forwarded: i64,
     /// The album message this was sent in.
     pub album: Option<String>,
+    pub link: Option<LinkCard>,
+    /// The emoji we reacted with, empty for none.
+    pub mine: String,
 }
 
 impl MessageRow {
@@ -102,6 +115,76 @@ pub struct Found {
     pub id: String,
     pub ts: i64,
     pub text: String,
+}
+
+/// A message in any chat, found by its text or its star.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub chat: String,
+    pub id: String,
+    pub ts: i64,
+    pub text: String,
+    pub kind: String,
+    pub from_me: bool,
+    pub status: u8,
+    pub sender: String,
+}
+
+/// What a search finds besides chats.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hits {
+    /// (id, name) of people we have no chat with.
+    pub people: Vec<(String, String)>,
+    /// (group, name of the member that matches).
+    pub groups: Vec<(String, String)>,
+    pub messages: Vec<Hit>,
+}
+
+const HIT: &str = "SELECT m.chat, m.id, m.ts, m.text, m.kind, m.from_me, m.status, coalesce(m.sender, ''), k.name, c.name, k.notify, (SELECT value FROM meta WHERE key = 'me')
+     FROM messages m LEFT JOIN contacts k ON k.id = m.sender LEFT JOIN chats c ON c.id = m.sender";
+
+fn hit(r: &Row) -> Result<Hit> {
+    let who: String = r.get(7)?;
+    let (saved, chat, notify, me): (Option<String>, Option<String>, Option<String>, Option<String>) = (r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?);
+    let id: String = r.get(0)?;
+    let own = me.as_deref() == Some(id.as_str());
+    Ok(Hit { ts: r.get(2)?, text: r.get(3)?, kind: r.get(4)?, from_me: r.get(5)?, status: seen(own, r.get(6)?), sender: person(&who, saved.as_deref(), chat.as_deref(), notify.as_deref(), me.as_deref()), id: r.get(1)?, chat: id })
+}
+
+fn like(text: &str) -> String { format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")) }
+
+/// Looks through everything, away from the store so that nothing waits for it.
+pub fn search(path: &Path, text: &str) -> Result<Hits> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let find = like(text);
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    let number_like = if digits.len() > 3 { like(&digits) } else { "-".into() };
+    let people = db
+        .prepare(
+            "SELECT k.id, k.name FROM contacts k LEFT JOIN chats c ON c.id = k.id
+             WHERE k.id LIKE '%@s.whatsapp.net' AND trim(coalesce(k.name, '')) <> '' AND (k.name LIKE ?1 ESCAPE '\\' OR k.id LIKE ?2)
+               AND NOT (c.id IS NOT NULL AND (c.ts > 0 OR c.pinned OR EXISTS (SELECT 1 FROM messages m WHERE m.chat = c.id)))
+             ORDER BY k.name COLLATE NOCASE LIMIT 30",
+        )?
+        .query_map([&find, &number_like], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_>>()?;
+    let groups = db
+        .prepare(
+            "SELECT m.chat, m.person, k.name, k.notify FROM members m JOIN contacts k ON k.id = m.person JOIN chats c ON c.id = m.chat
+             WHERE m.person <> coalesce((SELECT value FROM meta WHERE key = 'me'), '')
+               AND coalesce(nullif(trim(k.name), ''), k.notify) LIKE ?1 ESCAPE '\\'
+             GROUP BY m.chat ORDER BY max(c.ts) DESC LIMIT 30",
+        )?
+        .query_map([&find], |r| {
+            let (who, saved, notify): (String, Option<String>, Option<String>) = (r.get(1)?, r.get(2)?, r.get(3)?);
+            Ok((r.get(0)?, person(&who, saved.as_deref(), None, notify.as_deref(), None)))
+        })?
+        .collect::<Result<_>>()?;
+    let messages = db
+        .prepare(&format!("{HIT} WHERE m.kind <> 'deleted' AND m.text LIKE ?1 ESCAPE '\\' ORDER BY m.ts DESC, m.n DESC LIMIT 100"))?
+        .query_map([&find], hit)?
+        .collect::<Result<_>>()?;
+    Ok(Hits { people, groups, messages })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,7 +280,8 @@ impl Store {
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
-            tx.execute_batch("PRAGMA user_version = 4")?;
+            tx.execute_batch(EXTRAS)?;
+            tx.execute_batch("PRAGMA user_version = 5")?;
         }
         if version == 1 {
             // Also drops masked numbers (+91∙∙∙∙∙∙∙∙18) that were saved as names;
@@ -225,6 +309,11 @@ impl Store {
         }
         if (1..=3).contains(&version) {
             tx.execute_batch("ALTER TABLE messages ADD COLUMN album TEXT; PRAGMA user_version = 4;")?;
+        }
+        if (1..=4).contains(&version) {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN link_url TEXT; ALTER TABLE messages ADD COLUMN link_title TEXT; ALTER TABLE messages ADD COLUMN link_text TEXT;")?;
+            tx.execute_batch(EXTRAS)?;
+            tx.execute_batch("PRAGMA user_version = 5;")?;
         }
         tx.commit()?;
         Ok(store)
@@ -317,7 +406,8 @@ impl Store {
                     m.mime, m.file_name, m.size, m.width, m.height, m.seconds, m.path, m.edited,
                     (SELECT group_concat(emoji || CASE WHEN n > 1 THEN ' ' || n ELSE '' END, ' ' ORDER BY n DESC, emoji)
                      FROM (SELECT emoji, count(*) AS n FROM reactions r WHERE r.chat = m.chat AND r.id = m.id GROUP BY emoji ORDER BY n DESC, emoji LIMIT 4)),
-                    (SELECT value FROM meta WHERE key = 'me'), m.starred, m.pinned, m.forwarded, m.album
+                    (SELECT value FROM meta WHERE key = 'me'), m.starred, m.pinned, m.forwarded, m.album, m.link_url, m.link_title, m.link_text,
+                    (SELECT emoji FROM reactions r WHERE r.chat = m.chat AND r.id = m.id AND r.sender = (SELECT value FROM meta WHERE key = 'me'))
              FROM messages m
              LEFT JOIN contacts k ON k.id = m.sender
              LEFT JOIN chats sc ON sc.id = m.sender
@@ -335,10 +425,67 @@ impl Store {
 
     /// The newest messages in a chat that contain `text`.
     pub fn find(&self, chat: &str, text: &str, limit: usize) -> Result<Vec<Found>> {
-        let like = format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let like = like(text);
         self.db
             .prepare_cached("SELECT id, ts, text FROM messages WHERE chat = ?1 AND text LIKE ?2 ESCAPE '\\' ORDER BY ts DESC, n DESC LIMIT ?3")?
             .query_map(params![chat, like, limit as i64], |r| Ok(Found { id: r.get(0)?, ts: r.get(1)?, text: r.get(2)? }))?
+            .collect()
+    }
+
+    /// Where the file is, for searches on another connection.
+    pub fn path(&self) -> Option<std::path::PathBuf> { self.db.path().filter(|p| !p.is_empty()).map(Into::into) }
+
+    /// Messages with a star, newest first.
+    pub fn starred(&self) -> Result<Vec<Hit>> {
+        self.db.prepare_cached(&format!("{HIT} WHERE m.starred ORDER BY m.ts DESC, m.n DESC LIMIT 300"))?.query_map([], hit)?.collect()
+    }
+
+    /// Saved contacts whose name contains `text`, as (id, name).
+    pub fn people(&self, text: &str) -> Result<Vec<(String, String)>> {
+        self.db
+            .prepare_cached(
+                "SELECT id, name FROM contacts WHERE id LIKE '%@s.whatsapp.net' AND trim(coalesce(name, '')) <> '' AND name LIKE ?1 ESCAPE '\\'
+                   AND id <> coalesce((SELECT value FROM meta WHERE key = 'me'), '') ORDER BY name COLLATE NOCASE LIMIT 60",
+            )?
+            .query_map([like(text)], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
+    /// Everyone we blocked, as (id, name).
+    pub fn blocked(&self) -> Result<Vec<(String, String)>> {
+        self.db
+            .prepare_cached("SELECT c.id, k.name, c.name, k.notify FROM chats c LEFT JOIN contacts k ON k.id = c.id WHERE c.blocked ORDER BY coalesce(k.name, k.notify, c.id) COLLATE NOCASE")?
+            .query_map([], |r| {
+                let (id, saved, chat, notify): (String, Option<String>, Option<String>, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                let name = person(&id, saved.as_deref(), chat.as_deref(), notify.as_deref(), None);
+                Ok((id, name))
+            })?
+            .collect()
+    }
+
+    /// Which messages of a chat have a small picture stored.
+    pub fn thumbed(&self, chat: &str) -> Result<Vec<String>> {
+        self.db.prepare_cached("SELECT id FROM thumbs WHERE chat = ?")?.query_map([chat], |r| r.get(0))?.collect()
+    }
+
+    pub fn thumb(&self, chat: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        self.db.prepare_cached("SELECT jpeg FROM thumbs WHERE chat = ? AND id = ?")?.query_row([chat, id], |r| r.get(0)).optional()
+    }
+
+    /// Who reacted to a message and with what: (person, name, emoji), us first.
+    pub fn reactors(&self, chat: &str, id: &str) -> Result<Vec<(String, String, String)>> {
+        self.db
+            .prepare_cached(
+                "SELECT r.sender, k.name, c.name, k.notify, (SELECT value FROM meta WHERE key = 'me') AS me, r.emoji
+                 FROM reactions r LEFT JOIN contacts k ON k.id = r.sender LEFT JOIN chats c ON c.id = r.sender
+                 WHERE r.chat = ? AND r.id = ? ORDER BY r.sender = me DESC, coalesce(k.name, k.notify, r.sender)",
+            )?
+            .query_map([chat, id], |r| {
+                let who: String = r.get(0)?;
+                let (saved, chat, notify, me): (Option<String>, Option<String>, Option<String>, Option<String>) = (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+                let name = person(&who, saved.as_deref(), chat.as_deref(), notify.as_deref(), me.as_deref());
+                Ok((who, name, r.get(5)?))
+            })?
             .collect()
     }
 
@@ -417,6 +564,17 @@ impl Store {
         self.db.execute("UPDATE chats SET draft = ? WHERE id = ?", [draft, chat]).map(drop)
     }
 
+    /// What `flag` would change, as it is now.
+    pub fn flag(&self, chat: &str, flag: Flag) -> Result<Flag> {
+        let row = self.db.query_row("SELECT pinned, archived, muted_until FROM chats WHERE id = ?", [chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let (pinned, archived, until) = row.unwrap_or_default();
+        Ok(match flag {
+            Flag::Pinned(_) => Flag::Pinned(pinned),
+            Flag::Archived(_) => Flag::Archived(archived),
+            Flag::MutedUntil(_) => Flag::MutedUntil(until),
+        })
+    }
+
     pub fn set_flag(&self, chat: &str, flag: Flag) -> Result<()> {
         let (column, value) = match flag {
             Flag::Pinned(v) => ("pinned", v as i64),
@@ -459,11 +617,11 @@ impl Store {
 
     /// After unlinking: the account's data goes, preferences stay.
     pub fn wipe(&self) -> Result<()> {
-        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM meta WHERE key IN ('me', 'me_name', 'me_username'); COMMIT; VACUUM;")
+        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM thumbs; DELETE FROM members; DELETE FROM meta WHERE key IN ('me', 'me_name', 'me_username', 'emoji_recent', 'lock'); COMMIT; VACUUM;")
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Flag {
     Pinned(bool),
     Archived(bool),
@@ -523,6 +681,8 @@ fn message_row(r: &Row) -> Result<MessageRow> {
         pinned: r.get(28)?,
         reactions: r.get::<_, Option<String>>(25)?.unwrap_or_default(),
         forwarded: r.get(29)?, album: r.get(30)?,
+        link: match (r.get(31)?, r.get(32)?) { (Some(url), Some(title)) => Some(LinkCard { url, title, text: r.get(33)? }), _ => None },
+        mine: r.get::<_, Option<String>>(34)?.unwrap_or_default(),
     })
 }
 
@@ -542,6 +702,11 @@ pub fn label(kind: &str) -> &'static str {
         "album" => "Album",
         _ => "Open WhatsApp on your phone to see this message",
     }
+}
+
+fn jpeg(base64: &Option<String>) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(base64.as_ref()?).ok()
 }
 
 fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Result<()> {
@@ -597,6 +762,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                  WHERE contacts.notify IS NULL OR trim(contacts.notify) = ''",
             )?;
             let me: Option<String> = tx.query_row("SELECT value FROM meta WHERE key = 'me'", [], |r| r.get(0)).optional()?;
+            let mut thumb = tx.prepare_cached("INSERT INTO thumbs VALUES (?, ?, ?) ON CONFLICT DO NOTHING")?;
+            let mut card = tx.prepare_cached("UPDATE messages SET link_url = ?3, link_title = ?4, link_text = ?5 WHERE chat = ?1 AND id = ?2")?;
             for m in messages {
                 let q = m.quote.as_ref();
                 let f = m.media.clone().unwrap_or_default();
@@ -607,6 +774,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                 if !new {
                     refresh.execute(params![m.chat, m.id, m.status, f.mime, f.width, f.height, f.size, m.kind, m.text, m.forwarded.unwrap_or(0), m.album])?;
                 }
+                if let Some(jpeg) = jpeg(&m.thumb) { thumb.execute(params![m.chat, m.id, jpeg])?; }
+                if let Some(l) = &m.link { card.execute(params![m.chat, m.id, l.url, l.title, l.text])?; }
                 let counts = new && !m.from_me && *origin != Origin::History && !matches!(m.kind.as_str(), "deleted" | "album");
                 let muted: bool = chat.query_row(params![m.chat, m.ts, counts as i64, now], |r| r.get(0))?;
                 // Only a direct/group peer's incoming push name is learned. Our own
@@ -643,7 +812,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             out.touch(chat);
         }
         Event::Delete { chat, id } => {
-            tx.execute("UPDATE messages SET kind = 'deleted', text = '', quote_id = NULL, path = NULL, mime = NULL, file_name = NULL WHERE chat = ? AND id = ?", [chat, id])?;
+            tx.execute("UPDATE messages SET kind = 'deleted', text = '', quote_id = NULL, path = NULL, mime = NULL, file_name = NULL, link_url = NULL WHERE chat = ? AND id = ?", [chat, id])?;
+            tx.execute("DELETE FROM thumbs WHERE chat = ? AND id = ?", [chat, id])?;
             tx.execute("DELETE FROM reactions WHERE chat = ? AND id = ?", [chat, id])?;
             out.touch(chat);
         }
@@ -664,7 +834,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
         }
         Event::Mark { chat, id, starred, pinned, gone } => {
             if *gone {
-                for table in ["messages", "reactions", "receipts"] {
+                for table in PER_MESSAGE {
                     tx.execute(&format!("DELETE FROM {table} WHERE chat = ? AND id = ?"), [chat, id])?;
                 }
             } else {
@@ -673,14 +843,15 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             out.touch(chat);
         }
         Event::ChatGone { chat } => {
-            for table in ["messages", "reactions", "receipts"] {
+            for table in PER_MESSAGE {
                 tx.execute(&format!("DELETE FROM {table} WHERE chat = ?"), [chat])?;
             }
+            tx.execute("DELETE FROM members WHERE chat = ?", [chat])?;
             tx.execute("DELETE FROM chats WHERE id = ?", [chat])?;
             out.touch(chat);
         }
         Event::ChatCleared { chat } => {
-            for table in ["messages", "reactions", "receipts"] {
+            for table in PER_MESSAGE {
                 tx.execute(&format!("DELETE FROM {table} WHERE chat = ?"), [chat])?;
             }
             tx.execute("UPDATE chats SET unread = 0 WHERE id = ?", [chat])?;
@@ -692,7 +863,21 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             chats.iter().try_for_each(|c| q.execute([c]).map(drop))?;
             out.chats = true;
         }
-        Event::Forwarded { messages, view_once, albums } => {
+        Event::Members { chat, people } => {
+            tx.execute("DELETE FROM members WHERE chat = ?", [chat])?;
+            let mut q = tx.prepare_cached("INSERT INTO members VALUES (?, ?) ON CONFLICT DO NOTHING")?;
+            people.iter().try_for_each(|who| q.execute([chat, who]).map(drop))?;
+        }
+        Event::Forwarded { messages, view_once, albums, previews } => {
+            for m in previews {
+                if let Some(jpeg) = jpeg(&m.thumb) {
+                    tx.prepare_cached("INSERT INTO thumbs SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND kind <> 'deleted') ON CONFLICT DO NOTHING")?.execute(params![m.chat, m.id, jpeg])?;
+                }
+                if let Some(l) = &m.link {
+                    tx.prepare_cached("UPDATE messages SET link_url = ?3, link_title = ?4, link_text = ?5 WHERE chat = ?1 AND id = ?2 AND kind <> 'deleted'")?.execute(params![m.chat, m.id, l.url, l.title, l.text])?;
+                }
+                out.touch(&m.chat);
+            }
             for m in albums {
                 let sql = match m.album {
                     Some(_) => "UPDATE messages SET album = ?3 WHERE chat = ?1 AND id = ?2",
@@ -728,11 +913,12 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                 [from, to],
             )?;
             tx.execute("DELETE FROM contacts WHERE id = ?", [from])?;
-            for table in ["messages", "reactions", "receipts"] {
+            for table in PER_MESSAGE {
                 tx.execute(&format!("UPDATE OR REPLACE {table} SET chat = ?2 WHERE chat = ?1"), [from, to])?;
             }
             tx.execute("UPDATE messages SET sender = ?2 WHERE sender = ?1", [from, to])?;
             tx.execute("UPDATE messages SET quote_sender = ?2 WHERE quote_sender = ?1", [from, to])?;
+            tx.execute("UPDATE OR REPLACE members SET person = ?2 WHERE person = ?1", [from, to])?;
             tx.execute("UPDATE OR REPLACE reactions SET sender = ?2 WHERE sender = ?1", [from, to])?;
             out.merged.push((from.clone(), to.clone()));
             out.touch(to);
@@ -1197,7 +1383,7 @@ mod tests {
         let path = dir.path().join("t.db");
         let old = Connection::open(&path).unwrap();
         old.execute_batch(SCHEMA).unwrap();
-        old.execute_batch("ALTER TABLE messages DROP COLUMN starred; ALTER TABLE messages DROP COLUMN pinned; ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;").unwrap();
+        old.execute_batch("ALTER TABLE messages DROP COLUMN starred; ALTER TABLE messages DROP COLUMN pinned; ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE messages DROP COLUMN link_url; ALTER TABLE messages DROP COLUMN link_title; ALTER TABLE messages DROP COLUMN link_text; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;").unwrap();
         old.execute_batch(&format!("PRAGMA user_version = 1; INSERT INTO chats (id, ts) VALUES ('{A}', 1), ('9@lid', 2);
             INSERT INTO contacts VALUES ('{A}', '+91∙∙∙∙∙∙∙∙18', 'Asha'), ('9@lid', '+91∙∙∙∙∙∙∙∙07', 'Neil'), ('x', 'Meera', NULL);")).unwrap();
         drop(old);
@@ -1236,7 +1422,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(SCHEMA).unwrap();
         old.execute_batch(
-            "ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;
+            "ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE messages DROP COLUMN link_url; ALTER TABLE messages DROP COLUMN link_title; ALTER TABLE messages DROP COLUMN link_text; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;
              INSERT INTO chats (id, name, ts) VALUES ('1@s.whatsapp.net', 'Asha', 5);
              INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status) VALUES ('1@s.whatsapp.net', 'a', '', 0, 4, 'text', 'mood 100%', 4);
              INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status, quote_id, quote_sender, quote_text) VALUES ('1@s.whatsapp.net', 'b', 'me', 1, 5, 'text', 'why', 4, 'a', '', 'mood 100%');
