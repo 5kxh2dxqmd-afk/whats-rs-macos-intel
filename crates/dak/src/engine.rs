@@ -60,9 +60,11 @@ impl Config {
         let here = exe.parent().unwrap_or(Path::new("."));
         let node = if cfg!(windows) { "node.exe" } else { "node" };
         let bundled = here.join("runtime").join(node);
+        let given = |k| std::env::var_os(k).map(PathBuf::from);
         let program = if bundled.exists() { bundled } else { PathBuf::from(node) };
         let installed = here.join("bridge").join("bridge.mjs");
         let script = if installed.exists() { installed } else { PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../bridge/dist/bridge.mjs")) };
+        let script = given("DAK_BRIDGE").unwrap_or(script);
         // Smallest footprint measured; see docs/PERFORMANCE.md.
         let args = ["--max-semi-space-size=1", "--optimize-for-size", "--max-old-space-size=256", "--no-warnings"].map(String::from).into_iter().chain([script.to_string_lossy().into_owned(), data.to_string_lossy().into_owned()]).collect();
         Self { program, args, data, patience: Duration::from_secs(30), first_backoff: Duration::from_secs(1) }
