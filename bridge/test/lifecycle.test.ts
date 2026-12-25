@@ -44,7 +44,8 @@ function numericDelay(c: ReconnectContext): number {
 }
 
 async function until(condition: () => boolean) {
-  for (let i = 0; i < 100; i++) {
+  // By the clock: file work takes many more turns on a slow disk.
+  for (const end = performance.now() + 5_000; performance.now() < end;) {
     if (condition()) return;
     await tick();
   }

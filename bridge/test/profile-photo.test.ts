@@ -85,7 +85,8 @@ function imageResponse(bytes: Uint8Array = BYTES, headers: Record<string, string
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 async function until(condition: () => boolean) {
-  for (let i = 0; i < 200; i++) {
+  // By the clock: file work takes many more turns on a slow disk.
+  for (const end = performance.now() + 5_000; performance.now() < end;) {
     if (condition()) return;
     await tick();
   }
