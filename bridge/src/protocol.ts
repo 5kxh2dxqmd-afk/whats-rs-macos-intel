@@ -103,8 +103,9 @@ export interface Methods {
   ack: { params: { seq: number }; result: null };
   connect: { params: Record<string, never>; result: null };
   pair: { params: { phone: string }; result: { code: string } };
-  send: { params: { chat: string; id: string; text: string; quote?: string; at?: number }; result: { ts: number } };
-  sendFile: { params: { chat: string; id: string; path: string; caption?: string }; result: { ts: number } };
+  /** `fresh`: nothing was said in this chat before, so our default message timer applies. */
+  send: { params: { chat: string; id: string; text: string; quote?: string; at?: number; fresh?: boolean }; result: { ts: number } };
+  sendFile: { params: { chat: string; id: string; path: string; caption?: string; fresh?: boolean }; result: { ts: number } };
   react: { params: { chat: string; id: string; emoji: string }; result: null };
   forward: { params: { chat: string; id: string; to: string }; result: null };
   star: { params: { chat: string; id: string; starred: boolean }; result: null };
@@ -116,6 +117,8 @@ export interface Methods {
   typing: { params: { chat: string; active: boolean }; result: null };
   download: { params: { chat: string; id: string; dir: string }; result: { path: string } };
   profilePhoto: { params: { chat: string }; result: { path: string | null } };
+  /** The large version, for looking at. */
+  fullPhoto: { params: { chat: string }; result: { path: string | null } };
   modify: { params: { chat: string; pinned?: boolean; archived?: boolean; mutedUntil?: number }; result: null };
   disappearing: { params: { chat: string; seconds: number }; result: null };
   block: { params: { chat: string; blocked: boolean }; result: null };

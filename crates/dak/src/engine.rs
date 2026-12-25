@@ -27,6 +27,8 @@ pub enum Command {
     Typing { chat: String, active: bool },
     Download { chat: String, id: String },
     ProfilePhoto { chat: String },
+    /// Asks for the large version of a profile photo.
+    FullPhoto { chat: String },
     Flag { chat: String, flag: Flag },
     Disappearing { chat: String, seconds: i64 },
     Block { chat: String, blocked: bool },
@@ -65,6 +67,7 @@ pub enum Update {
     /// A lookup could not be answered (offline, bridge restart, timeout). Unlike
     /// `ProfilePhoto { path: None }` this is retryable once the bridge is back.
     ProfilePhotoFailed { chat: String },
+    FullPhoto { chat: String, path: String },
     Account(Account),
     GroupMade { chat: String },
     Problem(String),
@@ -119,6 +122,7 @@ enum Asked {
     Read { chat: String, ids: Vec<String> },
     Download { chat: String, id: String },
     Photo { chat: String },
+    FullPhoto { chat: String },
     CallLink { chat: String },
     Account,
     /// A change to the account, which is read again either way.
@@ -453,6 +457,7 @@ impl Engine {
             }
             Asked::Pair => self.tell(Update::PairCode(Ok(v["code"].as_str().unwrap_or_default().to_owned()))),
             Asked::Photo { chat } => self.tell(Update::ProfilePhoto { chat, path: photo_path(&v) }),
+            Asked::FullPhoto { chat } => if let Some(path) = photo_path(&v) { self.tell(Update::FullPhoto { chat, path }) },
             Asked::CallLink { chat } => self.tell(Update::CallLink { chat, url: v["url"].as_str().unwrap_or_default().to_owned() }),
             Asked::Account => match serde_json::from_value(v) {
                 Ok(account) => self.tell(Update::Account(account)),
@@ -484,8 +489,14 @@ impl Engine {
             Asked::Pair => self.tell(Update::PairCode(Err(e.to_owned()))),
             Asked::CallLink { .. } => self.failed(Asked::Action("create a call link"), e),
             Asked::Account => self.failed(Asked::Action("read your settings"), e),
+            // The small one stays in view.
+            Asked::FullPhoto { .. } => {}
             Asked::Change(what) => {
-                self.failed(Asked::Action(what), e);
+                if e.to_lowercase().contains("username") {
+                    self.tell(Update::Problem("That username cannot be used. Choose another one, with 3 to 35 letters, numbers, dots or underscores.".into()));
+                } else {
+                    self.failed(Asked::Action(what), e);
+                }
                 self.command(Command::Account);
             }
             Asked::Group => self.failed(Asked::Action("create the group"), e),
@@ -533,9 +544,9 @@ impl Engine {
             }
             let asked = Asked::Send { chat: w.chat.clone(), id: w.id.clone() };
             match w.path {
-                Some(path) => self.ask("sendFile", json!({ "chat": w.chat, "id": w.id, "path": path, "caption": w.text }), asked, Duration::from_secs(900)),
+                Some(path) => self.ask("sendFile", json!({ "chat": w.chat, "id": w.id, "path": path, "caption": w.text, "fresh": w.fresh }), asked, Duration::from_secs(900)),
                 None => {
-                    let mut p = json!({ "chat": w.chat, "id": w.id, "text": w.text });
+                    let mut p = json!({ "chat": w.chat, "id": w.id, "text": w.text, "fresh": w.fresh });
                     if let Some(q) = w.quote {
                         p["quote"] = q.into();
                     }
@@ -560,14 +571,14 @@ impl Engine {
     fn command(&mut self, c: Command) {
         let minute = Duration::from_secs(60);
         match c {
-            Command::Send { chat, text, quote } => self.queue(Waiting { chat, id: message_id(), text, quote, path: None }, "text"),
+            Command::Send { chat, text, quote } => self.queue(Waiting { chat, id: message_id(), text, quote, path: None, fresh: false }, "text"),
             Command::SendFile { chat, path } => {
                 let kind = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
                     Some("jpg" | "jpeg" | "png") => "image",
                     Some("mp4") => "video",
                     _ => "document",
                 };
-                self.queue(Waiting { chat, id: message_id(), text: String::new(), quote: None, path: Some(path.to_string_lossy().into_owned()) }, kind);
+                self.queue(Waiting { chat, id: message_id(), text: String::new(), quote: None, path: Some(path.to_string_lossy().into_owned()), fresh: false }, kind);
             }
             Command::Retry { chat, id } => {
                 let saved = self.store.set_status(&chat, &id, 1);
@@ -608,6 +619,7 @@ impl Engine {
                 }
                 self.ask("profilePhoto", json!({ "chat": chat }), Asked::Photo { chat }, Duration::from_secs(60));
             }
+            Command::FullPhoto { chat } => if self.link == Link::Open { self.ask("fullPhoto", json!({ "chat": chat }), Asked::FullPhoto { chat }, minute) },
             Command::Flag { chat, flag } => {
                 if self.link != Link::Open {
                     return self.failed(Asked::Action("change the chat"), "offline");

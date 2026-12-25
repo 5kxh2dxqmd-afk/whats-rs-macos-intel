@@ -63,7 +63,7 @@ const ITEM_H: f32 = 36.0;
 /// Height reserved by the offline notice above the list.
 const NOTICE_H: f32 = 68.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen { Chats, Starred, NewGroup, You(Page) }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter { All, Unread, Groups, Archived }
@@ -81,7 +81,11 @@ pub enum Menu { App, Chat { id: String }, Message(String), React(String), Delete
     /// The rest is about the open chat: the menu behind its three dots, and what that opens.
     /// Who reacted to a message.
     Reactions(String),
-    Thread, Info, Find, Disappearing, CallLink, Sure(Sure) }
+    Thread, Info, Find, Disappearing, CallLink, Sure(Sure),
+    /// Our own profile photo: what can be done with it, and whether to remove it.
+    OwnPhoto, DropPhoto,
+    /// Somebody's photo over the whole window.
+    Photo(String) }
 
 /// What to ask about before doing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +114,10 @@ pub enum Message {
     Menu(Option<Menu>),
     /// The last menu has faded out.
     Closed,
+    /// The last panel has slid away.
+    Turned,
+    /// A notification has waited long enough for its photo.
+    NoteDue(String),
     ChatMenu(usize),
     Reply(String),
     Unreply,
@@ -641,6 +649,14 @@ pub struct App {
     forward_query: String,
     pub find: (String, Vec<Found>),
     side: Side,
+    /// The panel that is sliding away, how, and how many did before.
+    turn: Option<(Screen, bubble::Turn)>,
+    turns: u64,
+    /// The photo that fills the window, and where it grew from.
+    viewer: Option<image::Handle>,
+    viewer_from: Point,
+    /// Notifications that wait for a photo: chat, title, words.
+    notes: Vec<(String, String, String)>,
     pub problem: Option<String>,
     /// Counts them, so that each leaves by itself in time.
     problems: u64,
@@ -736,7 +752,7 @@ impl App {
         let mut app = Self {
             store, commands, p: &DARK, look, system_dark: true, pattern, link: Link::Connecting, linked, qr: None, by_phone: false, phone: String::new(), code: None, history: None,
             baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, list_w, thread: None,
-            draft: text_editor::Content::new(), menu: None, closing: None, menu_at: Point::ORIGIN, menu_more: false, picker, reactors: vec![], forward_query: String::new(), find: Default::default(), problem: None, problems: 0, side, fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), pointer: Default::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
+            draft: text_editor::Content::new(), menu: None, closing: None, menu_at: Point::ORIGIN, menu_more: false, picker, reactors: vec![], forward_query: String::new(), find: Default::default(), problem: None, problems: 0, side, turn: None, turns: 0, viewer: None, viewer_from: Point::ORIGIN, notes: vec![], fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), pointer: Default::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
         };
         app.repaint();
         app.load_chats();
@@ -1253,7 +1269,7 @@ impl App {
                 self.menu_more = false;
                 match &self.menu {
                     // These open where the pointer is.
-                    Some(Menu::App | Menu::Message(_) | Menu::React(_) | Menu::Reactions(_)) => {
+                    Some(Menu::App | Menu::OwnPhoto | Menu::Message(_) | Menu::React(_) | Menu::Reactions(_)) => {
                         let at = self.pointer.at();
                         self.menu_at = Point::new(at.x, at.y - frame::BAR_H);
                         if let (Some(Menu::Reactions(id)), Some(t)) = (&self.menu, &self.thread) {
@@ -1270,7 +1286,12 @@ impl App {
                     _ => {}
                 }
             }
-            Message::Closed => self.closing = None,
+            Message::Closed => {
+                self.closing = None;
+                if !matches!(self.menu, Some(Menu::Photo(_))) { self.viewer = None; }
+            }
+            Message::Turned => self.turn = None,
+            Message::NoteDue(chat) => self.announce(&chat),
             Message::MoreReactions => {
                 self.menu_more = true;
                 if matches!(self.menu, Some(Menu::Message(_) | Menu::React(_))) { self.picker.reset(); return operation::focus(emoji::SEARCH); }
@@ -1550,7 +1571,7 @@ impl App {
                 Chrome::Close => Task::done(Message::CloseWindow(id)),
                 Chrome::Maximized(_) => Task::none(),
             }),
-            Message::Key(Shortcut::Search) => { self.screen = Screen::Chats; self.side.picked = None; return Task::batch([operation::focus(SEARCH), operation::select_all(SEARCH), self.pump_avatars()]); }
+            Message::Key(Shortcut::Search) => { let turned = self.go(Screen::Chats); return Task::batch([turned, operation::focus(SEARCH), operation::select_all(SEARCH), self.pump_avatars()]); }
             Message::Key(Shortcut::Escape) => {
                 if self.menu.take().is_some() {
                 } else if self.thread.as_mut().is_some_and(|t| t.ticked.take().is_some()) {
@@ -1563,6 +1584,18 @@ impl App {
             Message::CloseWindow(id) => { self.save_draft(); return window::close(id); }
         }
         Task::none()
+    }
+
+    /// Shows this chat's waiting notifications, with its photo if we have it.
+    fn announce(&mut self, chat: &str) {
+        let (due, rest) = std::mem::take(&mut self.notes).into_iter().partition(|n| n.0 == chat);
+        self.notes = rest;
+        let photo = self.avatars.known.get(chat).map(PathBuf::from);
+        for (_, title, words) in due {
+            // The lock may have closed since.
+            let (title, words, photo) = if self.side.locked { ("Dak".into(), "New message".into(), None) } else { (title, words, photo.clone()) };
+            if !cfg!(test) { platform::notify(title, words, self.side.on("notify_sound"), photo); }
+        }
     }
 
     fn engine(&mut self, u: Update) -> Task<Message> {
@@ -1581,6 +1614,7 @@ impl App {
                     // tried again now; confirmed "no photo" answers stay cached.
                     self.avatars.failed.clear();
                     self.unavailable.clear();
+                    self.tell(Command::Account);
                     return Task::batch([self.load_thread(), self.pump_avatars()]);
                 }
                 if state == Link::Pairing { self.linked = false; }
@@ -1613,7 +1647,21 @@ impl App {
                 if !watching && wanted && let Ok(Some((kind, text, name))) = self.store.message_text(&chat, &id) {
                     let name = if name.is_empty() { crate::store::number(&chat) } else { name };
                     let words = if !self.side.on("notify_words") || self.side.locked { "New message".into() } else if text.is_empty() { crate::store::label(&kind).into() } else { text };
-                    platform::notify(if self.side.locked { "Dak".into() } else { name }, words, self.side.on("notify_sound"));
+                    if self.side.locked {
+                        platform::notify("Dak".into(), words, self.side.on("notify_sound"), None);
+                        return Task::none();
+                    }
+                    // In a group, who said it.
+                    let who = if chat.ends_with("@g.us") && self.side.on("notify_words") { self.store.message_sender(&chat, &id).ok().flatten() } else { None };
+                    self.notes.push((chat.clone(), name, who.map_or_else(|| words.clone(), |w| format!("{w}: {words}"))));
+                    let settled = self.avatars.known.contains_key(&chat) || self.avatars.missing.contains(&chat) || self.avatars.failed.contains(&chat);
+                    if settled {
+                        self.announce(&chat);
+                    } else {
+                        // Seldom needed: photos are kept from then on.
+                        if self.avatars.inflight.insert(chat.clone()) { self.tell(Command::ProfilePhoto { chat: chat.clone() }); }
+                        return Task::perform(async { tokio::time::sleep(std::time::Duration::from_secs(3)).await }, move |()| Message::NoteDue(chat.clone()));
+                    }
                 }
             }
             Update::History(p) => self.history = (p < 100.0).then_some(p),
@@ -1625,6 +1673,7 @@ impl App {
             },
             Update::DownloadFailed { id } => { self.fetching.remove(&id); self.unavailable.insert(id); }
             Update::ProfilePhoto { chat, path } => {
+                let chat_id = chat.clone();
                 // Only answers we are still waiting for in this session count;
                 // anything from before logout/restart has already left `inflight`.
                 if self.avatars.inflight.remove(&chat) {
@@ -1636,9 +1685,11 @@ impl App {
                         self.avatars.missing.insert(chat);
                     }
                 }
+                self.announce(&chat_id);
                 return self.pump_avatars();
             }
             Update::ProfilePhotoFailed { chat } => {
+                self.announce(&chat);
                 if self.avatars.inflight.remove(&chat)
                     && !self.avatars.known.contains_key(&chat)
                     && !self.avatars.missing.contains(&chat)
@@ -1650,6 +1701,7 @@ impl App {
                 return self.pump_avatars();
             }
             Update::Account(a) => self.side.account = Some(a),
+            Update::FullPhoto { chat, path } => if matches!(&self.menu, Some(Menu::Photo(id)) if *id == chat) { return panels::look(chat, path.into(), true); },
             Update::GroupMade { chat } => return self.open(chat),
             Update::Problem(s) => self.problem = Some(s),
             Update::Versions { baileys } => self.baileys = baileys,

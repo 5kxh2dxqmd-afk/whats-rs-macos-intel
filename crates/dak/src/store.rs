@@ -194,6 +194,8 @@ pub struct Waiting {
     pub text: String,
     pub quote: Option<String>,
     pub path: Option<String>,
+    /// The first message of a chat between two people.
+    pub fresh: bool,
 }
 
 /// What changed, for the interface and for notifications.
@@ -498,6 +500,11 @@ impl Store {
         )
     }
 
+    /// Who sent a message, as shown in groups.
+    pub fn message_sender(&self, chat: &str, id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row(&format!("{HIT} WHERE m.chat = ? AND m.id = ?"), [chat, id], hit).optional()?.map(|h| h.sender).filter(|s| !s.is_empty()))
+    }
+
     pub fn message_text(&self, chat: &str, id: &str) -> Result<Option<(String, String, String)>> {
         self.db
             .query_row(
@@ -547,8 +554,9 @@ impl Store {
 
     pub fn waiting(&self) -> Result<Vec<Waiting>> {
         self.db
-            .prepare_cached("SELECT chat, id, text, quote_id, path FROM messages WHERE status = 1 AND from_me ORDER BY n")?
-            .query_map([], |r| Ok(Waiting { chat: r.get(0)?, id: r.get(1)?, text: r.get(2)?, quote: r.get(3)?, path: r.get(4)? }))?
+            .prepare_cached("SELECT m.chat, m.id, m.text, m.quote_id, m.path, m.chat NOT LIKE '%@g.us' AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.chat = m.chat AND o.id <> m.id)
+                 FROM messages m WHERE m.status = 1 AND m.from_me ORDER BY m.n")?
+            .query_map([], |r| Ok(Waiting { chat: r.get(0)?, id: r.get(1)?, text: r.get(2)?, quote: r.get(3)?, path: r.get(4)?, fresh: r.get(5)? }))?
             .collect()
     }
 
@@ -1029,7 +1037,7 @@ mod tests {
     fn a_queued_message_waits_then_ticks_only_move_forward() {
         let (_d, mut s) = store();
         s.apply(1, &msg("1", 1000, "live", ""), 0).unwrap();
-        let w = Waiting { chat: A.into(), id: "OUT".into(), text: "yo".into(), quote: Some("1".into()), path: None };
+        let w = Waiting { chat: A.into(), id: "OUT".into(), text: "yo".into(), quote: Some("1".into()), path: None, fresh: false };
         s.queue(&w, "text", 500).unwrap();
         assert_eq!(s.waiting().unwrap(), [w]);
         let last = s.messages(A, 1).unwrap().remove(0);

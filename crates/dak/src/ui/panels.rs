@@ -12,7 +12,7 @@ use iced::{Center, Color, Fill, Task};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page { Home, Profile, Account, Privacy, Choose(&'static str), Timer, Blocked, Lock, Chats, Notifications, Shortcuts, Help }
 
 /// Everything here that can be typed into.
@@ -35,6 +35,9 @@ pub enum Do {
     Photo(Option<PathBuf>),
     PhotoReady(Option<PathBuf>),
     NoPhoto,
+    /// Opens somebody's photo large, growing from here, and brings its picture.
+    View(String, iced::Point),
+    Viewed(String, bool, Option<image::Handle>),
     Portrait(Option<image::Handle>),
     Member(String),
     Create,
@@ -65,6 +68,7 @@ const LOCK: &str = "lock";
 pub struct Side {
     pub me: Option<String>,
     pub account: Option<Account>,
+    read: Option<std::time::Instant>,
     typed: HashMap<Field, String>,
     amending: Option<Field>,
     /// Settings that were turned off; everything is on at first.
@@ -137,7 +141,11 @@ fn square_photo(from: &Path) -> Option<PathBuf> {
 impl App {
     /// Moves to another screen, reading what it shows.
     pub fn go(&mut self, to: Screen) -> Task<M> {
-        self.screen = to;
+        let from = std::mem::replace(&mut self.screen, to);
+        self.turn = turn(from, to).map(|t| (from, t));
+        self.turns += 1;
+        // The list is built anew, and starts at its top.
+        let place = if to == Screen::Chats && from != to { operation::scroll_to(view::CHATS, scrollable::AbsoluteOffset { x: None, y: Some(self.list_y) }) } else { Task::none() };
         self.menu = None;
         self.side.amending = None;
         self.side.wrong = None;
@@ -146,7 +154,11 @@ impl App {
         let mut focus = Task::none();
         match to {
             Screen::You(Page::Home | Page::Profile) => {
-                if self.side.account.is_none() || to == Screen::You(Page::Home) { self.tell(Command::Account); }
+                // WhatsApp limits how often these can be read.
+                if self.side.read.is_none_or(|at| at.elapsed().as_secs() > 300) || self.side.account.is_none() {
+                    self.side.read = Some(std::time::Instant::now());
+                    self.tell(Command::Account);
+                }
                 return Task::batch([self.portrait(), self.pump_avatars()]);
             }
             Screen::You(Page::Blocked) => self.side.blocked = self.store.blocked().unwrap_or_default(),
@@ -160,7 +172,7 @@ impl App {
             Screen::You(Page::Lock) => focus = operation::focus(PASSWORD),
             _ => {}
         }
-        Task::batch([focus, self.pump_avatars()])
+        Task::batch([place, focus, self.pump_avatars()])
     }
 
     /// Our own photo, larger than the ones in lists.
@@ -205,6 +217,8 @@ impl App {
         self.search.clear();
         self.sift();
         self.screen = Screen::Chats;
+        self.turn = None;
+        self.list_y = 0.0;
         Task::batch([task, operation::focus(PASSWORD)])
     }
 
@@ -221,7 +235,7 @@ impl App {
     /// Whether this may happen behind the lock.
     pub fn allowed(&self, m: &M) -> bool {
         !self.side.locked
-            || matches!(m, M::Engine(_) | M::Window(_) | M::CloseWindow(_) | M::Resized(..) | M::Focus(_) | M::Closed | M::Dismiss | M::Settled(_) | M::System(_) | M::LogOut | M::AvatarDecoded { .. })
+            || matches!(m, M::Engine(_) | M::Window(_) | M::CloseWindow(_) | M::Resized(..) | M::Focus(_) | M::Closed | M::Turned | M::NoteDue(_) | M::Dismiss | M::Settled(_) | M::System(_) | M::LogOut | M::AvatarDecoded { .. })
             || matches!(m, M::StillDown { .. } | M::Menu(None | Some(Menu::LogOut)) | M::Panel(Do::Type(Field::Password, _) | Do::Unlock))
     }
 
@@ -232,7 +246,10 @@ impl App {
                 if f == Field::People {
                     self.side.people = self.store.people(s.trim()).unwrap_or_default();
                 }
-                let most = match f { Field::Name => 25, Field::About => 139, Field::Handle => 35, Field::Group => 100, _ => 200 };
+                let most = match f {
+                    Field::Name => 25,
+                    // An older About can be longer than what WhatsApp takes now.
+                    Field::About => self.side.account.as_ref().map_or(0, |a| a.about.chars().count()).max(50), Field::Handle => 35, Field::Group => 100, _ => 200 };
                 self.side.typed.insert(f, s.chars().take(most).collect());
                 if f == Field::People { return self.pump_avatars(); }
             }
@@ -270,10 +287,10 @@ impl App {
                 if on { self.side.off.remove(key); } else { self.side.off.insert(key.into()); }
                 let _ = self.store.set_meta(key, if on { "on" } else { "off" });
             }
-            Do::PickPhoto => return Task::perform(
+            Do::PickPhoto => { self.menu = None; return Task::perform(
                 async { rfd::AsyncFileDialog::new().set_title("Choose a profile photo").add_filter("Pictures", &["jpg", "jpeg", "png", "webp"]).pick_file().await.map(|f| f.path().to_owned()) },
                 |p| M::Panel(Do::Photo(p)),
-            ),
+            ); }
             Do::Photo(Some(from)) => return Task::perform(async move { tokio::task::spawn_blocking(move || square_photo(&from)).await.ok().flatten() }, |p| M::Panel(Do::PhotoReady(p))),
             Do::Photo(None) => {}
             Do::PhotoReady(None) => self.problem = Some("Dak could not read that picture.".into()),
@@ -286,6 +303,7 @@ impl App {
                 return Task::batch([self.portrait(), self.pump_avatars()]);
             }
             Do::NoPhoto => {
+                self.menu = None;
                 self.side.portrait = None;
                 if let Some(me) = self.side.me.clone() {
                     self.avatars.known.remove(&me);
@@ -293,6 +311,18 @@ impl App {
                 }
                 self.tell(Command::OwnPhoto { path: None });
             }
+            Do::View(id, from) => {
+                self.viewer = None;
+                self.viewer_from = from;
+                self.closing = None;
+                let known = self.avatars.known.get(&id).cloned();
+                self.tell(Command::FullPhoto { chat: id.clone() });
+                self.menu = Some(Menu::Photo(id.clone()));
+                if let Some(path) = known { return look(id, path.into(), false); }
+            }
+            // The large one can come first.
+            Do::Viewed(id, full, Some(h)) => if matches!(&self.menu, Some(Menu::Photo(now)) if *now == id) && (full || self.viewer.is_none()) { self.viewer = Some(h); },
+            Do::Viewed(..) => {}
             Do::Portrait(h) => self.side.portrait = h,
             Do::Member(id) => {
                 let m = &mut self.side.members;
@@ -384,6 +414,36 @@ impl App {
     }
 }
 
+/// Reads a photo to look at.
+pub fn look(id: String, path: PathBuf, full: bool) -> Task<M> {
+    let read = move || {
+        let mut reader = ::image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let mut limits = ::image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let i = reader.decode().ok()?;
+        let i = if i.width().max(i.height()) > 1280 { i.thumbnail(1280, 1280) } else { i }.into_rgba8();
+        Some(image::Handle::from_rgba(i.width(), i.height(), i.into_raw()))
+    };
+    Task::perform(async move { tokio::task::spawn_blocking(read).await.ok().flatten() }, move |h| M::Panel(Do::Viewed(id.clone(), full, h)))
+}
+
+/// How WhatsApp moves between two panels. The profile and the pages behind the rail just appear.
+fn turn(from: Screen, to: Screen) -> Option<bubble::Turn> {
+    use bubble::Turn;
+    let over = |s| matches!(s, Screen::Starred | Screen::NewGroup | Screen::You(Page::Lock));
+    match (from, to) {
+        (Screen::You(Page::Home), Screen::You(Page::Profile)) | (Screen::You(Page::Profile), Screen::You(Page::Home)) => None,
+        (Screen::Chats, to) if over(to) => Some(Turn::Cover),
+        (Screen::Starred | Screen::NewGroup, Screen::Chats) => Some(Turn::Uncover),
+        (Screen::You(_), Screen::You(_)) if from != to && parent(to) == from => Some(Turn::Next),
+        (Screen::You(_), Screen::You(_)) if from != to && parent(from) == to => Some(Turn::Back),
+        _ => None,
+    }
+}
+
 pub const PASSWORD: &str = "password";
 pub const PEOPLE: &str = "people";
 const AMEND: &str = "amend";
@@ -461,13 +521,24 @@ fn sheet<'a>(a: &App, name: String, inside: impl Into<Element<'a>>) -> Element<'
 }
 
 pub fn side(a: &App) -> Element<'_> {
-    let inside = match a.screen {
+    let key = |s: Screen| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        s.hash(&mut hasher);
+        hasher.finish()
+    };
+    let gone = a.turn.map(|(from, how)| (key(from), panel(a, from), how));
+    bubble::slide(gone, key(a.screen), panel(a, a.screen), a.turns)
+}
+
+fn panel(a: &App, screen: Screen) -> Element<'_> {
+    let inside = match screen {
         Screen::Chats => view::list(a),
         Screen::Starred => starred(a),
         Screen::NewGroup => new_group(a),
         Screen::You(page) => you(a, page),
     };
-    if a.screen == Screen::Chats { return inside; }
+    if screen == Screen::Chats { return inside; }
     boxed(inside, a.p.surface, 0.0).width(if a.size.0 < 800.0 { Fill } else { iced::Length::Fixed(a.list_width()) }).height(Fill).into()
 }
 
@@ -537,7 +608,7 @@ fn you(a: &App, page: Page) -> Element<'_> {
                 let about = account.map_or("", |x| x.about.as_str());
                 let big = button(face(a, 120.0)).padding(0).on_press(to(Page::Profile)).style(flat(None, Color::TRANSPARENT, p.ink, 60.0));
                 let mut top = column![big].spacing(12).align_x(Center).width(Fill).padding(pad(8.0, 0.0, 14.0, 0.0));
-                if !about.is_empty() { top = top.push(body(about, p.ink_muted)); }
+                if account.is_some() { top = top.push(body(if about.is_empty() { "Share a thought" } else { about }, p.ink_muted)); }
                 c = c.push(top);
             }
             for (i, title, sub, page) in all {
@@ -551,16 +622,11 @@ fn you(a: &App, page: Page) -> Element<'_> {
             column![head, scrollable(container(c).padding(pad(0.0, 14.0, 20.0, 8.0))).height(Fill).direction(thin()).style(scroll(p))].into()
         }
         Page::Profile => {
-            let photo = column![
-                face(a, 120.0),
-                row![outline(p, "Change photo", p.ink, act(Do::PickPhoto)), outline(p, "Remove", p.danger, act(Do::NoPhoto))].spacing(8),
-            ]
-            .spacing(16)
-            .align_x(Center)
-            .width(Fill)
-            .padding(pad(8.0, 0.0, 12.0, 0.0));
-            let mut c = column![photo].spacing(2);
-            let Some(x) = account else { return sheet(a, "Profile".into(), c.push(waiting())) };
+            // What can be done with it shows on hover, and opens on a click.
+            let veil = container(column![draw(&icon::edit, 24.0, Color::WHITE), body("Edit", Color::WHITE)].spacing(4).align_x(Center)).center(120).style(|_| fill(Color::from_rgba(0.0, 0.0, 0.0, 0.5), 60.0));
+            let photo = button(iced::widget::hover(face(a, 120.0), veil)).padding(0).on_press(M::Menu(Some(Menu::OwnPhoto))).style(flat(None, Color::TRANSPARENT, p.ink, 60.0));
+            let mut c = column![container(photo).center_x(Fill).padding(pad(8.0, 0.0, 12.0, 0.0))].spacing(2);
+            let Some(x) = account else { return sheet(a, "Edit profile".into(), c.push(waiting())) };
             let handle = x.username.as_ref().map_or_else(String::new, |u| format!("@{u}"));
             for (f, name, i, now, hint, about) in [
                 (Field::About, "About", &icon::smile, x.about.as_str(), "Share a thought", ""),
@@ -579,7 +645,7 @@ fn you(a: &App, page: Page) -> Element<'_> {
             }
             let phone = crate::store::number(s.me.as_deref().unwrap_or_default());
             c = c.push(label(p, "Phone")).push(row![draw(&icon::phone, 22.0, p.ink_muted), line(phone.clone(), 16.0, 22.0, REGULAR, p.ink), tool(p, &icon::copy, act(Do::Copy(phone)))].spacing(16).align_y(Center).padding([2, 14]));
-            sheet(a, "Profile".into(), c)
+            sheet(a, "Edit profile".into(), c)
         }
         Page::Account => sheet(a, "Account".into(), column![
             wide(p, row![draw(&icon::phone, 24.0, p.ink_muted), words(p, "Phone number", crate::store::number(s.me.as_deref().unwrap_or_default()), p.ink)].spacing(18).align_y(Center), None),
@@ -860,6 +926,24 @@ pub fn locked(a: &App) -> Element<'_> {
     if let Some(w) = a.side.wrong { c = c.push(body(w, p.danger)); }
     let out = button(preview("Forgot it? Log out", p.ink_muted)).padding(8).on_press(M::Menu(Some(Menu::LogOut))).style(flat(None, p.surface_raised, p.ink_muted, 8.0));
     stack![container(c).center(Fill), container(out).center_x(Fill).align_bottom(Fill).padding(20)].into()
+}
+
+/// What can be done with our own photo.
+pub fn photo_menu(a: &App) -> Vec<Option<(&'static Icon, &'static str, M)>> {
+    let upload = Some((&icon::folder, "Upload photo", M::Panel(Do::PickPhoto)));
+    let Some(me) = a.side.me.clone().filter(|me| a.avatars.known.contains_key(me)) else { return vec![upload] };
+    // Where the photo is on the profile page.
+    let from = iced::Point::new(view::RAIL_W + a.list_width() / 2.0 - 3.0, 132.0);
+    vec![Some((&icon::eye, "View photo", M::Panel(Do::View(me, from)))), upload, None, Some((&icon::trash, "Remove photo", M::Menu(Some(Menu::DropPhoto))))]
+}
+
+/// The top of a photo that fills the window.
+pub fn photo_head<'a>(a: &'a App, id: &'a str) -> Element<'a> {
+    let own = a.side.me.as_deref() == Some(id);
+    let name = if own { a.side.account.as_ref().map_or_else(|| "You".into(), |x| x.name.clone()) } else { a.chat(id).map_or_else(|| crate::store::number(id), |c| c.name.clone()) };
+    let close = tool(a.p, &icon::x, M::Menu(None));
+    let row = row![avatar(a.p, id, &name, 40.0, a.avatar(id)), line(name.clone(), 16.0, 22.0, REGULAR, a.p.ink), close].spacing(14).align_y(Center);
+    container(row).width(Fill).height(60).padding([10, 20]).into()
 }
 
 /// The menu behind the list's three dots.

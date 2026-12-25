@@ -19,7 +19,7 @@ macro_rules! icons {
 #[allow(non_upper_case_globals)]
 pub mod icon {
     use super::*;
-    icons!(add back edit shield key keyboard help at phone person next bellring alert archive arrow belloff bell block check checkbox clear link timer uncheck recent face animal food sport travel object symbol flag video chat clip clock closec copy delivered down download file forward group info lock logout maximize media mic minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
+    icons!(eye folder add back edit shield key keyboard help at phone person next bellring alert archive arrow belloff bell block check checkbox clear link timer uncheck recent face animal food sport travel object symbol flag video chat clip clock closec copy delivered down download file forward group info lock logout maximize media mic minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
 }
 pub type Icon = LazyLock<svg::Handle>;
 

@@ -319,6 +319,37 @@ fn shots() {
             b.frame(&[mv(5.0, 300.0)]);
             b.png(&format!("{look}-{n}"));
         }
+        let _ = b.app.go(Screen::You(Page::Home));
+        for (n, at) in [("29-slide", 0.05), ("30-slid", 0.12)] {
+            let _ = b.app.go(Screen::You(Page::Home));
+            let _ = b.app.go(Screen::You(Page::Privacy));
+            bubble::STILL.set(Some(at));
+            b.frame(&[mv(5.0, 300.0)]);
+            b.png(&format!("{look}-{n}"));
+        }
+        let _ = b.app.go(Screen::Chats);
+        let _ = b.app.go(Screen::Starred);
+        b.frame(&[mv(5.0, 300.0)]);
+        b.png(&format!("{look}-31-cover"));
+        bubble::STILL.set(None);
+        let _ = b.app.update(Message::Turned);
+        let _ = b.app.go(Screen::You(Page::Profile));
+        let me = b.app.side.me.clone().unwrap();
+        b.app.avatars.known.insert(me.clone(), "none.jpg".into());
+        b.app.pointer.set(Point::new(300.0, 190.0));
+        drop(b.app.update(Message::Menu(Some(Menu::OwnPhoto))));
+        b.frame(&[mv(280.0, 170.0)]);
+        b.png(&format!("{look}-32-photomenu"));
+        drop(b.app.update(Message::Panel(Do::View(me.clone(), Point::new(240.0, 132.0)))));
+        let px = (0..400 * 400).flat_map(|i| [(i % 400 / 2) as u8, (i / 800) as u8, 120, 255]).collect::<Vec<u8>>();
+        drop(b.app.update(Message::Panel(Do::Viewed(me, true, Some(image::Handle::from_rgba(400, 400, px))))));
+        for (n, at) in [("33-grow", Some(0.04)), ("34-photo", None)] {
+            bubble::STILL.set(at);
+            b.frame(&[mv(5.0, 300.0)]);
+            b.png(&format!("{look}-{n}"));
+        }
+        drop(b.app.update(Message::Menu(None)));
+        drop(b.app.update(Message::Closed));
         drop(b.app.update(Message::Go(Screen::Chats)));
         drop(b.app.update(Message::Search("match".into())));
         let hits = crate::store::search(&b.app.store.path().unwrap(), "match").unwrap();

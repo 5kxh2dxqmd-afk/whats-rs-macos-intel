@@ -6,12 +6,13 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import makeWASocket, {
   CALL_AUDIO_PREFIX, CALL_VIDEO_PREFIX,
   Browsers, DisconnectReason, areJidsSameUser, defaultReconnectPolicy, downloadMediaMessage, isJidBroadcast, isJidGroup, isJidNewsletter,
   isLidUser, isPnUser, jidNormalizedUser, normalizeMessageContent, proto, S_WHATSAPP_NET, useSqliteAuthState,
+  getBinaryNodeChild, USyncQuery, USyncUser, type BinaryNode,
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket } from 'baileys';
 import { album, body, forwarded, message, muteSeconds, num, preview, status } from './convert.ts';
@@ -575,30 +576,36 @@ export class WhatsApp {
     return { code: await this.#sock.requestPairingCode(phone.replace(/\D/g, '')) };
   }
 
-  #lasting(chat: string): { ephemeralExpiration?: number } {
+  /** How long messages last in chats we start. */
+  #timer = 0;
+
+  #lasting(chat: string, fresh = false): { ephemeralExpiration?: number } {
+    if (fresh && this.#timer && !isJidGroup(chat) && this.#store.setExpiry(chat, this.#timer)) {
+      this.#store.push({ event: 'chats', chats: [{ id: chat, disappearing: this.#timer }] });
+    }
     const seconds = this.#store.expiry(chat);
     return seconds ? { ephemeralExpiration: seconds } : {};
   }
 
-  async #deliver(chat: string, id: string, content: AnyMessageContent, options: object = {}) {
-    const sent = await this.#live().sendMessage(chat, content, { messageId: id, ...this.#lasting(chat), ...options });
+  async #deliver(chat: string, id: string, content: AnyMessageContent, options: object = {}, fresh = false) {
+    const sent = await this.#live().sendMessage(chat, content, { messageId: id, ...this.#lasting(chat, fresh), ...options });
     if (!sent) throw new Error('not sent');
     return { ts: num(sent.messageTimestamp as never) };
   }
 
-  send({ chat, id, text, quote, at }: P<'send'>): R<'send'> {
+  send({ chat, id, text, quote, at, fresh }: P<'send'>): R<'send'> {
     const quoted = quote ? this.#raw(chat, quote) : undefined;
-    return this.#deliver(chat, id, { text }, { ...(quoted ? { quoted } : {}), ...(at ? { scheduledTimestamp: at } : {}) });
+    return this.#deliver(chat, id, { text }, { ...(quoted ? { quoted } : {}), ...(at ? { scheduledTimestamp: at } : {}) }, fresh);
   }
 
-  sendFile({ chat, id, path, caption }: P<'sendFile'>): R<'sendFile'> {
+  sendFile({ chat, id, path, caption, fresh }: P<'sendFile'>): R<'sendFile'> {
     const mimetype = MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
     const file = { url: path };
     const extra = caption ? { caption } : {};
     const content: AnyMessageContent = /^image\/(jpeg|png)$/.test(mimetype) ? { image: file, mimetype, ...extra }
       : mimetype === 'video/mp4' ? { video: file, mimetype, ...extra }
       : { document: file, mimetype, fileName: basename(path), ...extra };
-    return this.#deliver(chat, id, content);
+    return this.#deliver(chat, id, content, {}, fresh);
   }
 
   async react({ chat, id, emoji }: P<'react'>): R<'react'> {
@@ -737,21 +744,47 @@ export class WhatsApp {
     return { url: `${video ? CALL_VIDEO_PREFIX : CALL_AUDIO_PREFIX}${token}` };
   }
 
+  /**
+   * Our About. WhatsApp now keeps it as a "text status", which can have an emoji and can
+   * run out; accounts that never changed theirs since still have the older kind.
+   */
+  async #about(s: WASocket, me: string): Promise<string> {
+    const ask = async <T>(name: string, parser: (node: BinaryNode) => T): Promise<T | undefined> => {
+      const q = new USyncQuery().withUser(new USyncUser().withId(me));
+      q.protocols.push({ name, parser, getQueryElement: () => ({ tag: name, attrs: {} }), getUserElement: () => null });
+      const answer = await s.executeUSyncQuery(q).catch(e => log('warn', `reading ${name}`, e));
+      return (answer?.list[0] as Record<string, T> | undefined)?.[name];
+    };
+    const now = await ask('text_status', node => {
+      const { text = '', ephemeral_duration_sec: lasts, last_update_time: since } = node.attrs;
+      const emoji = getBinaryNodeChild(node, 'emoji')?.attrs.content ?? '';
+      const over = Number(lasts) > 0 && Number(since) > 0 && (Number(since) + Number(lasts)) * 1000 < Date.now();
+      return { shape: Object.keys(node.attrs), text: over ? '' : [emoji, text].filter(Boolean).join(' ') };
+    });
+    // Some keep theirs empty with a character that cannot be seen.
+    const blank = !!now?.text && !/[^\p{C}\p{Z}\u115f\u1160\u2800\u3164\uffa0]/u.test(now.text);
+    const old = now?.text ? '' : await ask('status', node => node.content?.toString() ?? '');
+    // Only the shape: what it says is private.
+    log('info', `about: new kind ${now ? `[${now.shape}] ${now.text.length}${blank ? ' blank' : ''}` : 'none'}, old kind ${old?.length ?? 'none'}`);
+    return blank ? '' : now?.text || old || '';
+  }
+
   async account(): R<'account'> {
     const s = this.#live();
     const me = jidNormalizedUser(s.user!.id);
     // Each is worth showing without the others.
     const or = async <T>(what: Promise<T>, instead: T) => what.catch(e => { log('warn', 'reading account', e); return instead; });
-    const [privacy, status, timer, handle] = await Promise.all([
+    const [privacy, about, timer, handle] = await Promise.all([
       s.fetchPrivacySettings(true),
-      or(s.fetchStatus(me), undefined),
+      or(this.#about(s, me), ''),
       or(s.fetchDisappearingDuration(me), undefined),
-      or(s.getUsername().then(u => u.username), s.user?.username ?? null),
+      // Baileys keeps it up to date from then on, and WhatsApp limits how often it can be asked.
+      s.user?.username !== undefined ? s.user.username : or(s.getUsername().then(u => u.username), null),
     ]);
-    const about = (status?.[0] as { status?: { status?: unknown } } | undefined)?.status?.status;
     const seconds = (timer?.[0] as { disappearing_mode?: { duration?: unknown } } | undefined)?.disappearing_mode?.duration;
+    if (timer) this.#timer = Number(seconds) || 0;
     return {
-      name: s.user?.name ?? '', username: handle ?? null, about: typeof about === 'string' ? about : '', timer: Number(seconds) || 0,
+      name: s.user?.name ?? '', username: handle ?? null, about, timer: this.#timer,
       privacy: Object.fromEntries(Object.entries(privacy).filter((e): e is [string, string] => typeof e[1] === 'string')),
     };
   }
@@ -769,6 +802,7 @@ export class WhatsApp {
 
   async setTimer({ seconds }: P<'setTimer'>): R<'setTimer'> {
     await this.#live().updateDefaultDisappearingMode(seconds);
+    this.#timer = seconds;
     return null;
   }
 
@@ -807,6 +841,28 @@ export class WhatsApp {
     const stream = await downloadMediaMessage(m, 'stream', {}, { logger: waLogger, reuploadRequest: sock.updateMediaMessage });
     await pipeline(stream, createWriteStream(`${path}.part`));
     await rename(`${path}.part`, path);
+    return { path };
+  }
+
+  async fullPhoto({ chat }: P<'fullPhoto'>): R<'fullPhoto'> {
+    if (typeof chat !== 'string' || !PHOTO_JID.test(chat)) throw new Error('invalid chat');
+    const gen = this.#photoGen;
+    let url: string | undefined;
+    try {
+      url = await this.#live().profilePictureUrl(jidNormalizedUser(chat), 'image', PHOTO_QUERY_MS);
+    } catch (e) {
+      if (isPhotoDenied(e)) return { path: null };
+      throw e;
+    }
+    if (!url) return { path: null };
+    const { bytes, ext } = await this.#fetchProfilePhoto(photoUrl(url), Date.now() + PHOTO_TOTAL_MS, gen);
+    if (gen !== this.#photoGen) return { path: null };
+    // Only the one being looked at is kept.
+    const dir = this.#photoDir();
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    for (const old of await readdir(dir)) if (old.startsWith('full-')) await rm(join(dir, old), { force: true });
+    const path = join(dir, `full-${randomBytes(8).toString('hex')}${ext}`);
+    await writeFile(path, bytes, { mode: 0o600 });
     return { path };
   }
 

@@ -70,6 +70,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'typing': return wa.typing(params);
     case 'download': return wa.download(params);
     case 'profilePhoto': return wa.profilePhoto(params);
+    case 'fullPhoto': return wa.fullPhoto(params);
     case 'modify': return wa.modify(params);
     case 'disappearing': return wa.disappearing(params);
     case 'block': return wa.block(params);

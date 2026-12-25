@@ -25,7 +25,7 @@ pub fn view(a: &App) -> Element<'_> {
     let main = (Fill, if a.thread.is_some() { p.surface_rail } else { p.ground });
     let under = if !a.linked {
         vec![(Fill, link_ground(p))]
-    } else if a.side.locked {
+    } else if a.side.locked || matches!(a.menu, Some(Menu::Photo(_))) {
         vec![(Fill, p.surface)]
     } else if a.size.0 >= 800.0 {
         vec![rail, (iced::Length::Fixed(a.list_width()), p.surface), main]
@@ -190,6 +190,22 @@ fn content(a: &App) -> Element<'_> {
             let (left, top, from) = at_pointer(a.menu_at, body.width(), body.h, a.size);
             stack![base, dismiss, anchored(top, left, show.on(body.panel(p), from))].into()
         }
+        Menu::OwnPhoto => {
+            let mut body = MenuBody::new();
+            for entry in panels::photo_menu(a) {
+                body = match entry { Some((i, s, m)) => body.item(p, i, s, m), None => body.rule(p) };
+            }
+            let (left, top, from) = at_pointer(a.menu_at, body.width(), body.h, a.size);
+            stack![base, dismiss, anchored(top, left, show.on(body.panel(p), from))].into()
+        }
+        Menu::DropPhoto => {
+            let body = MenuBody::dialog()
+                .push(heading("Remove your profile photo?", p.ink), 22.0)
+                .item(p, &icon::trash, "Remove", M::Panel(Do::NoPhoto))
+                .item(p, &icon::x, "Cancel", M::Menu(None));
+            stack![base, dismiss, container(show.on(body.panel(p), MIDDLE)).center(Fill)].into()
+        }
+        Menu::Photo(id) => stack![base, dismiss, bubble::viewer(panels::photo_head(a, id), a.viewer.clone(), a.viewer_from, p.surface, leaving)].into(),
         // Opened from a chat row's arrow or by right-click, at the pointer.
         Menu::Chat { id } => {
             let Some(c) = a.chat(id) else {
@@ -432,7 +448,10 @@ fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu, show: &Show) -> Ele
         }
         Menu::Info => {
             let person = t.chat.ends_with("@s.whatsapp.net");
-            let mut about = column![avatar(p, &t.chat, &name, 96.0, a.avatar(&t.chat)), gap(1.0, 6.0), title(name, p.ink).align_x(Center)].spacing(4).align_x(Center).width(Fill);
+            let photo = button(avatar(p, &t.chat, &name, 96.0, a.avatar(&t.chat))).padding(0).style(flat(None, iced::Color::TRANSPARENT, p.ink, 48.0));
+            let at = iced::Point::new(a.size.0 / 2.0, a.size.1 / 2.0 - 90.0);
+            let photo = photo.on_press_maybe(a.avatars.known.contains_key(&t.chat).then(|| M::Panel(Do::View(t.chat.clone(), at))));
+            let mut about = column![photo, gap(1.0, 6.0), title(name, p.ink).align_x(Center)].spacing(4).align_x(Center).width(Fill);
             if person {
                 about = about.push(body(crate::store::number(&t.chat), p.ink_muted));
             }

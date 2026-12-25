@@ -73,18 +73,19 @@ pub fn register() {
     }
 }
 
-pub fn notify(title: String, body: String, sound: bool) {
+/// `photo` is shown round beside the words, where the system can.
+pub fn notify(title: String, body: String, sound: bool, photo: Option<PathBuf>) {
     let body: String = body.chars().take(200).collect();
     std::thread::spawn(move || {
         #[cfg(windows)]
         {
-            let mut n = notify_rust::Notification::new();
-            n.app_id(APP_ID).summary(&title).body(&body);
-            if sound { n.sound_name("Default"); }
-            let _ = n.show();
+            use tauri_winrt_notification::{IconCrop, Sound, Toast};
+            let mut toast = Toast::new(APP_ID).title(&title).text1(&body).sound(sound.then_some(Sound::Default));
+            if let Some(photo) = photo.filter(|p| p.is_file()) { toast = toast.icon(&photo, IconCrop::Circular, &title); }
+            let _ = toast.show();
         }
         #[cfg(not(windows))]
-        let _ = sound;
+        let _ = (sound, photo);
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("notify-send").args(["--app-name=Dak", "--", &title, &body]).status();
         #[cfg(target_os = "macos")]

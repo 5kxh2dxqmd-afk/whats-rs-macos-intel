@@ -627,3 +627,69 @@ fn the_lock_hides_everything_until_the_password() {
     h.system(Message::Panel(Do::Unlock));
     assert!(!h.app().side.locked && h.has_text("Aarav Short", Scope::List));
 }
+
+#[test]
+fn panels_slide_as_whatsapps_do_and_the_list_keeps_its_place() {
+    use bubble::Turn;
+    let mut h = Harness::new();
+    let mut go = |to, want: Option<Turn>| {
+        h.system(Message::Go(to));
+        assert_eq!(h.app().turn.map(|t| t.1), want, "{to:?}");
+        h.system(Message::Turned);
+        assert!(h.app().turn.is_none());
+    };
+    go(Screen::You(Page::Home), None);
+    go(Screen::You(Page::Profile), None);
+    go(Screen::You(Page::Home), None);
+    go(Screen::You(Page::Privacy), Some(Turn::Next));
+    go(Screen::You(Page::Choose("last")), Some(Turn::Next));
+    go(Screen::You(Page::Privacy), Some(Turn::Back));
+    go(Screen::You(Page::Home), Some(Turn::Back));
+    go(Screen::Chats, None);
+    go(Screen::Starred, Some(Turn::Cover));
+    go(Screen::Chats, Some(Turn::Uncover));
+    assert!(h.has_text("Aarav Short", Scope::List));
+}
+
+#[test]
+fn our_photo_can_be_seen_large_and_removed_only_after_asking() {
+    let mut h = Harness::new();
+    let me = h.app().side.me.clone().expect("our own number");
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.app_photo(&me, "missing.jpg");
+    h.system(Message::Go(Screen::You(Page::Profile)));
+    h.take_commands();
+    h.system(Message::Menu(Some(Menu::OwnPhoto)));
+    h.click_text("View photo", Scope::Window);
+    assert_eq!(h.app().menu, Some(Menu::Photo(me.clone())));
+    assert!(h.take_commands().iter().any(|c| matches!(c, Command::FullPhoto { chat } if *chat == me)));
+    let dot = |v: u8| iced::widget::image::Handle::from_rgba(1, 1, vec![v; 4]);
+    h.system(Message::Panel(Do::Viewed(me.clone(), true, Some(dot(1)))));
+    let large = h.app().viewer.clone().unwrap().id();
+    h.system(Message::Panel(Do::Viewed(me.clone(), false, Some(dot(2)))));
+    assert_eq!(h.app().viewer.clone().unwrap().id(), large, "the small one never replaces it");
+    h.press_escape();
+    assert!(h.app().menu.is_none());
+
+    h.system(Message::Menu(Some(Menu::OwnPhoto)));
+    h.click_text("Remove photo", Scope::Window);
+    assert!(h.has_text("Remove your profile photo?", Scope::Window));
+    assert!(!h.take_commands().iter().any(|c| matches!(c, Command::OwnPhoto { .. })));
+    h.click_text("Remove", Scope::Window);
+    assert!(h.take_commands().iter().any(|c| matches!(c, Command::OwnPhoto { path: None })));
+}
+
+#[test]
+fn a_notification_waits_for_its_photo_but_not_for_long() {
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    let id = "short-001".to_owned();
+    h.forget_photos();
+    h.take_commands();
+    h.only(Message::Engine(Update::Notify { chat: SHORT_ID.into(), id: id.clone() }));
+    assert_eq!(h.app().notes.len(), 1);
+    h.only(Message::Engine(Update::ProfilePhoto { chat: SHORT_ID.into(), path: None }));
+    assert!(h.app().notes.is_empty(), "shown as soon as we know");
+    h.system(Message::Engine(Update::Notify { chat: SHORT_ID.into(), id }));
+    assert!(h.app().notes.is_empty(), "and at once from then on");
+}

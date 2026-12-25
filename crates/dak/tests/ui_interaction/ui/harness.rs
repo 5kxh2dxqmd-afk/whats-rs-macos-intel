@@ -552,6 +552,15 @@ impl Harness {
         self.app.store.apply(900_000, &e, 0).unwrap();
     }
 
+    pub fn app_photo(&mut self, id: &str, path: &str) {
+        self.app.avatars.known.insert(id.into(), path.into());
+    }
+
+    /// Without running what follows from it, such as waiting.
+    pub fn only(&mut self, m: Message) { drop(self.app.update(m)); }
+
+    pub fn forget_photos(&mut self) { self.app.avatars.clear(); }
+
     pub fn data_dir(&self) -> &std::path::Path {
         self.dir.path()
     }

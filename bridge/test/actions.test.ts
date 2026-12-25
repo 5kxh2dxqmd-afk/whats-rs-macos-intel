@@ -40,7 +40,13 @@ class FakeSocket extends EventEmitter {
   async groupLeave(...a: any[]) { this.calls.push(['leave', ...a]) }
   async createCallLink(type: string) { return `T-${type}` }
   async fetchPrivacySettings() { return { last: 'all', readreceipts: 'none', odd: undefined } }
-  async fetchStatus() { return [{ id: ME, status: { status: 'Busy', setAt: new Date(0) } }] }
+  /** The answers to a question about ourselves, by its name. */
+  asked: Record<string, any> = { status: { tag: 'status', attrs: {}, content: Buffer.from('Busy') } };
+  async executeUSyncQuery(q: any) {
+    const { name, parser } = q.protocols[0];
+    return { list: this.asked[name] ? [{ id: ME, [name]: parser(this.asked[name]) }] : [], sideList: [] };
+  }
+  async profilePictureUrl(_jid: string, type: string) { this.calls.push(['picture', type]); return undefined }
   async fetchDisappearingDuration() { throw new Error('not now') }
   updateLastSeenPrivacy = async (...a: any[]) => { this.calls.push(['last', ...a]) };
   updateOnlinePrivacy() {} updateProfilePicturePrivacy() {} updateStatusPrivacy() {} updateReadReceiptsPrivacy() {} updateGroupsAddPrivacy() {} updateCallPrivacy() {} updateMessagesPrivacy() {}
@@ -157,11 +163,32 @@ test('a synced group message without a sender in its key does not stop archiving
 
 test('our own account', async () => {
   assert.deepEqual(await wa.account(), { name: 'Me', username: (await sock.getUsername()).username, about: 'Busy', timer: 0, privacy: { last: 'all', readreceipts: 'none' } });
+  // The newer kind of About comes first, unless it has run out.
+  const since = String(Math.floor(Date.now() / 1000) - 60);
+  const text = (lasts: string) => ({ tag: 'text_status', attrs: { text: 'At the beach', ephemeral_duration_sec: lasts, last_update_time: since }, content: [{ tag: 'emoji', attrs: { content: '🏖️' } }] });
+  sock.asked.text_status = text('86400');
+  assert.equal((await wa.account()).about, '🏖️ At the beach');
+  sock.asked.text_status = text('-1');
+  assert.equal((await wa.account()).about, '🏖️ At the beach');
+  sock.asked.text_status = text('30');
+  assert.equal((await wa.account()).about, 'Busy');
+  sock.asked.text_status = { tag: 'text_status', attrs: { text: '\u2800', ephemeral_duration_sec: '-1', last_update_time: since } };
+  assert.equal((await wa.account()).about, '', 'one that cannot be seen');
+  assert.deepEqual(await wa.fullPhoto({ chat: PEER }), { path: null });
+  assert.deepEqual(sock.calls.pop(), ['picture', 'image']);
   await wa.setPrivacy({ name: 'last', value: 'none' });
   assert.deepEqual(sock.calls.pop(), ['last', 'none']);
   await assert.rejects(wa.setPrivacy({ name: 'constructor', value: 'x' }));
   await wa.setTimer({ seconds: 86400 });
   assert.deepEqual(sock.calls.pop(), ['timer', 86400]);
+  // It applies to chats we start, and only to those.
+  const lasts = () => (sock.calls.findLast(c => c[0] === 'send') as any)[3].ephemeralExpiration;
+  await wa.send({ chat: PEER, id: 'D1', text: 'old friend' });
+  assert.equal(lasts(), undefined);
+  await wa.send({ chat: '919877777777@s.whatsapp.net', id: 'D2', text: 'hello', fresh: true });
+  assert.equal(lasts(), 86400);
+  await wa.send({ chat: '919877777777@s.whatsapp.net', id: 'D3', text: 'again' });
+  assert.equal(lasts(), 86400);
   await wa.setProfile({ about: '', username: '' });
   assert.deepEqual(sock.calls.splice(-2), [['about', ''], ['noUsername']]);
   await wa.setPhoto({ path: null });

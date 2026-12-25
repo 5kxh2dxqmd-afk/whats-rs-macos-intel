@@ -462,6 +462,215 @@ impl Widget<Message, Theme, Renderer> for Reveal<'_> {
     }
 }
 
+/// How one panel takes another's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// The new one pushes the old one out to the left.
+    Next,
+    /// The other way round.
+    Back,
+    /// The new one comes from the left over the old one.
+    Cover,
+    /// The old one leaves to the left, off the new one.
+    Uncover,
+}
+
+impl Turn {
+    /// Where the old and the new panel are, in widths, `k` of the way there.
+    fn places(self, k: f32) -> (f32, f32) {
+        match self {
+            Self::Next => (-k, 1.0 - k),
+            Self::Back => (k, k - 1.0),
+            Self::Cover => (0.0, k - 1.0),
+            Self::Uncover => (-k, 0.0),
+        }
+    }
+}
+
+/// WhatsApp's curve for panels and photos.
+fn glide(t: f32) -> f32 { bezier(0.1, 0.82, 0.25, 1.0, t.clamp(0.0, 1.0)) }
+
+thread_local! {
+    /// Tests draw everything as it ends up, unless they stop the clock here.
+    pub static STILL: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+fn clock(at: Option<f32>, end: f32) -> f32 { if cfg!(test) { STILL.get().unwrap_or(end) } else { at.unwrap_or(0.0) } }
+
+/// Shows a panel, while the one before it slides away. Each keeps its state,
+/// such as how far it is scrolled, for as long as it is shown.
+pub struct Slide<'a> {
+    /// The old one, if it is still leaving, then the current one.
+    panels: Vec<Element<'a>>,
+    keys: Vec<u64>,
+    turn: Option<Turn>,
+    n: u64,
+}
+
+#[derive(Default)]
+struct Slides {
+    keys: Vec<u64>,
+    n: u64,
+    since: Option<std::time::Instant>,
+    at: Option<f32>,
+}
+
+pub fn slide<'a>(gone: Option<(u64, Element<'a>, Turn)>, key: u64, panel: Element<'a>, n: u64) -> Element<'a> {
+    let (mut panels, mut keys, mut turn) = (vec![], vec![], None);
+    if let Some((k, e, t)) = gone {
+        panels.push(e);
+        keys.push(k);
+        turn = Some(t);
+    }
+    panels.push(panel);
+    keys.push(key);
+    Element::new(Slide { panels, keys, turn, n })
+}
+
+impl Slide<'_> {
+    fn now(&self) -> usize { self.panels.len() - 1 }
+}
+
+impl Widget<Message, Theme, Renderer> for Slide<'_> {
+    fn size(&self) -> Size<Length> { self.panels[self.now()].as_widget().size() }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Slides>() }
+    fn state(&self) -> tree::State { tree::State::new(Slides { keys: self.keys.clone(), n: self.n, ..Slides::default() }) }
+    fn children(&self) -> Vec<Tree> { self.panels.iter().map(Tree::new).collect() }
+    fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<Slides>();
+        if state.n != self.n {
+            state.n = self.n;
+            state.since = None;
+            state.at = None;
+        }
+        let mut old: Vec<_> = std::mem::replace(&mut state.keys, self.keys.clone()).into_iter().zip(std::mem::take(&mut tree.children)).collect();
+        tree.children = self.keys.iter().zip(&self.panels).map(|(key, panel)| match old.iter().position(|o| o.0 == *key) {
+            Some(i) => {
+                let mut kept = old.swap_remove(i).1;
+                kept.diff(panel);
+                kept
+            }
+            None => Tree::new(panel),
+        }).collect();
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let nodes: Vec<_> = self.panels.iter_mut().zip(&mut tree.children).map(|(p, t)| p.as_widget_mut().layout(t, renderer, limits)).collect();
+        layout::Node::with_children(nodes[nodes.len() - 1].size(), nodes)
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        let i = self.now();
+        self.panels[i].as_widget_mut().operate(&mut tree.children[i], layout.child(i), renderer, operation);
+    }
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        if let (Some(_), Event::Window(iced::window::Event::RedrawRequested(now))) = (self.turn, event) {
+            let state = tree.state.downcast_mut::<Slides>();
+            let at = now.saturating_duration_since(*state.since.get_or_insert(*now)).as_secs_f32();
+            state.at = Some(at);
+            if at < OPEN { shell.request_redraw() } else { shell.publish(Message::Turned) }
+        }
+        let i = self.now();
+        self.panels[i].as_widget_mut().update(&mut tree.children[i], event, layout.child(i), cursor, renderer, clipboard, shell, viewport);
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        let i = self.now();
+        self.panels[i].as_widget().mouse_interaction(&tree.children[i], layout.child(i), cursor, viewport, renderer)
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        let at = clock(tree.state.downcast_ref::<Slides>().at, OPEN);
+        let i = self.now();
+        let turn = match self.turn {
+            Some(turn) if at < OPEN => turn,
+            _ => return self.panels[i].as_widget().draw(&tree.children[i], renderer, theme, style, layout.child(i), cursor, viewport),
+        };
+        let bounds = layout.bounds();
+        let Some(clip) = bounds.intersection(viewport) else { return };
+        let (old, new) = turn.places(glide(at / OPEN));
+        let order = if turn == Turn::Uncover { [(1, new), (0, old)] } else { [(0, old), (1, new)] };
+        for (i, x) in order {
+            // Whole pixels keep the words sharp.
+            let by = iced::Vector::new((x * bounds.width).round(), 0.0);
+            let Some(seen) = (bounds + by).intersection(&clip) else { continue };
+            renderer.with_layer(seen, |renderer| renderer.with_translation(by, |renderer| {
+                self.panels[i].as_widget().draw(&tree.children[i], renderer, theme, style, layout.child(i), mouse::Cursor::Unavailable, &(seen - by));
+            }));
+        }
+    }
+}
+
+/// A photo that grows out of its small version until it fills the window, and
+/// goes back when closed.
+pub struct Viewer<'a> {
+    head: Element<'a>,
+    photo: Option<iced::widget::image::Handle>,
+    from: Point,
+    ground: Color,
+    leaving: bool,
+}
+
+/// How long the ground takes to cover the window, and the photo to grow and to go back.
+const DIM: f32 = 0.35;
+const GROW: f32 = 0.5;
+const LEAVE: f32 = 0.2;
+const SMALL: f32 = 120.0;
+
+pub fn viewer<'a>(head: Element<'a>, photo: Option<iced::widget::image::Handle>, from: Point, ground: Color, leaving: bool) -> Element<'a> {
+    Element::new(Viewer { head, photo, from, ground, leaving })
+}
+
+impl Widget<Message, Theme, Renderer> for Viewer<'_> {
+    fn size(&self) -> Size<Length> { Size::new(Length::Fill, Length::Fill) }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Reveals>() }
+    fn state(&self) -> tree::State { tree::State::new(Reveals { key: Some((0, self.leaving)), ..Reveals::default() }) }
+    fn children(&self) -> Vec<Tree> { vec![Tree::new(&self.head)] }
+    fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<Reveals>();
+        let key = Some((0, self.leaving));
+        if state.key != key { *state = Reveals { key, ..Reveals::default() }; }
+        tree.diff_children(std::slice::from_ref(&self.head));
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let head = self.head.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(limits.max(), vec![head])
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.head.as_widget_mut().operate(&mut tree.children[0], layout.child(0), renderer, operation);
+    }
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            let state = tree.state.downcast_mut::<Reveals>();
+            let at = now.saturating_duration_since(*state.since.get_or_insert(*now)).as_secs_f32();
+            state.at = Some(at);
+            if at < if self.leaving { LEAVE } else { GROW } { shell.request_redraw() } else if self.leaving { shell.publish(Message::Closed) }
+        }
+        if !self.leaving {
+            self.head.as_widget_mut().update(&mut tree.children[0], event, layout.child(0), cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        if self.leaving { return mouse::Interaction::None }
+        self.head.as_widget().mouse_interaction(&tree.children[0], layout.child(0), cursor, viewport, renderer)
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        use iced::advanced::image::Renderer as _;
+        let at = clock(tree.state.downcast_ref::<Reveals>().at, if self.leaving { 0.0 } else { GROW });
+        let (seen, k) = if self.leaving { (1.0 - at / LEAVE, 1.0 - glide(at / LEAVE)) } else { (at / DIM, glide(at / GROW)) };
+        let seen = seen.clamp(0.0, 1.0);
+        let b = layout.bounds();
+        renderer.with_layer(b, |renderer| renderer.fill_quad(renderer::Quad { bounds: b, ..renderer::Quad::default() }, self.ground.scale_alpha(0.97 * seen)));
+        if let Some(photo) = &self.photo {
+            let full = (b.height - 136.0).min(b.width - 80.0).clamp(SMALL, 640.0);
+            let mix = |a: f32, b: f32| a + (b - a) * k;
+            let (x, y, side) = (mix(self.from.x, b.width / 2.0), mix(self.from.y, b.height / 2.0 + 30.0), mix(SMALL, full));
+            // Not every photo is square.
+            let size = renderer.measure_image(photo).map_or(Size::new(1.0, 1.0), |s| Size::new(s.width as f32, s.height as f32));
+            let scale = side / size.width.max(size.height);
+            let (w, h) = (size.width * scale, size.height * scale);
+            let area = Rectangle { x: b.x + x - w / 2.0, y: b.y + y - h / 2.0, width: w, height: h };
+            renderer.with_layer(b, |renderer| renderer.draw_image(iced::advanced::image::Image::new(photo.clone()).opacity(seen.max(0.2)), area, b));
+        }
+        renderer.with_layer(b, |renderer| iced_tiny_skia::fade::with(seen, || self.head.as_widget().draw(&tree.children[0], renderer, theme, style, layout.child(0), cursor, viewport)));
+    }
+}
+
 impl<'a> From<Bubble<'a>> for Element<'a> {
     fn from(b: Bubble<'a>) -> Self { Element::new(b) }
 }
@@ -685,6 +894,20 @@ mod tests {
         assert!(popping(0.0).1 < 0.001);
         assert_eq!(popping(OPEN), (1.0, 1.0, 0.0));
         assert!(popping(0.1).1 > 0.8);
+    }
+
+    #[test]
+    fn panels_meet_edge_to_edge_and_end_in_place() {
+        for turn in [Turn::Next, Turn::Back, Turn::Cover, Turn::Uncover] {
+            let (_, new) = turn.places(1.0);
+            assert_eq!(new, 0.0, "{turn:?}");
+        }
+        for k in [0.0, 0.3, 1.0] {
+            let (old, new) = Turn::Next.places(k);
+            assert!((new - old - 1.0).abs() < 1e-6);
+            let (old, new) = Turn::Back.places(k);
+            assert!((old - new - 1.0).abs() < 1e-6);
+        }
     }
 
     #[test]
