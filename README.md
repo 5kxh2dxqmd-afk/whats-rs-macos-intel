@@ -73,7 +73,7 @@ flowchart LR
 | [Engine](crates/dak/src/engine.rs) · [Store](crates/dak/src/store.rs) | Send queue, reconnects and local history |
 | [Bridge](bridge/src/wa.ts) · [Protocol](bridge/src/protocol.ts) | WhatsApp events and the TypeScript ↔ Rust contract |
 | [Performance notes](docs/PERFORMANCE.md) | Memory measurements and rendering benchmarks |
-| [Release checklist](docs/DESKTOP-V1.md) · [Baileys notes](docs/BAILEYS.md) | Compatibility, security review and remaining device tests |
+| [Release notes](docs/releases/) · [Release checklist](docs/DESKTOP-V1.md) · [Baileys notes](docs/BAILEYS.md) | Release metadata, compatibility and remaining device tests |
 
 ## Build from source
 
@@ -116,6 +116,8 @@ The [Windows workflow](.github/workflows/windows.yml) builds and tests version t
 </details>
 
 ## Contribute
+
+New here? Pick a [good first issue](https://github.com/parthkhxndelwal/whats-rs/labels/good%20first%20issue) or browse the [WhatsApp Web parity backlog](https://github.com/parthkhxndelwal/whats-rs/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22whatsapp-web-parity%22). The [contributor guide](CONTRIBUTING.md) maps the code and test commands. For vulnerabilities, use [private security reporting](SECURITY.md).
 
 [Report a bug](https://github.com/parthkhxndelwal/whats-rs/issues) with your Windows version, steps to reproduce and a fictional example. Keep personal logs, phone numbers, QR codes and session files private.
 

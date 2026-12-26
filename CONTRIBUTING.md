@@ -1,0 +1,34 @@
+# Contributing to whats-rs
+
+Start with an [open issue](https://github.com/parthkhxndelwal/whats-rs/issues) or a [good first issue](https://github.com/parthkhxndelwal/whats-rs/labels/good%20first%20issue). For a larger change, comment with the workflow you want to support and how you’ll verify it. The issue’s acceptance criteria describe the expected behavior; mark any remaining gaps in your PR.
+
+## Local setup
+
+Use Windows x64 with Rust’s MSVC toolchain, Node.js 26 and PowerShell 7. See the [README](README.md#build-from-source) for setup and packaging. Start the development executable with a temporary profile:
+
+```powershell
+$env:DAK_DATA = Join-Path $env:TEMP ("whats-rs-dev-" + [guid]::NewGuid())
+cd bridge
+npm ci
+npm run build
+cd ..
+cargo run --locked -p dak
+```
+
+Use synthetic data for tests. Use a spare account only when a test needs pairing. Never upload profile directories, pairing codes, private chat contents or screenshots with real contacts.
+
+## What to test
+
+| Change | Entry points | Checks |
+| --- | --- | --- |
+| WhatsApp behavior | `bridge/src/wa.ts`, `bridge/src/convert.ts` | `npm run check`, `npm run build`, `npm test` from `bridge/` |
+| Bridge contract | `bridge/src/protocol.ts`, `crates/dak/src/protocol.rs` | Keep both sides in sync. Check older payloads and reconnects. |
+| Storage or engine | `crates/dak/src/store.rs`, `crates/dak/src/engine.rs` | `cargo test --locked` |
+| UI and input | `crates/dak/src/ui/` | `.\packaging\ui-regression.ps1 -Filter ui::` and [synthetic screenshots](docs/screenshots/README.md) for visual changes |
+| Packaging | `packaging/`, `crates/dak/src/bundle.rs` | `.\packaging\package.ps1`, `.\packaging\smoke.ps1`, `.\packaging\smoke.ps1 -Mcp` |
+
+Use the pinned Baileys version and its [official docs](https://baileys.wiki/) when changing protocol behavior. See [bridge compatibility](docs/BAILEYS.md) and the [device checklist](docs/DESKTOP-V1.md).
+
+## Pull requests
+
+Keep each PR focused on one outcome. Explain what changed for users, link its issue and list what you verified. For media or presence behavior, distinguish a synthetic test from a paired-device check. Link the [security policy](SECURITY.md) instead of filing a public issue for a vulnerability.

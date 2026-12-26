@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a problem with whats-rs
+labels: [bug]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: whats-rs version and Windows version
+      placeholder: "1.0.0-rc.1, Windows 11 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Use a fictional example. Omit pairing codes, credentials, phone numbers and private messages.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

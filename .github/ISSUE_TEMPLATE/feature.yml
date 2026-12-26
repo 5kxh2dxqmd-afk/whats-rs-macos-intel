@@ -1,0 +1,23 @@
+name: Feature or WhatsApp Web parity request
+description: Propose a workflow to support
+labels: [enhancement]
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Describe the user workflow and what whats-rs does today.
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: Reference behavior
+      description: Describe how WhatsApp Web handles it, if relevant. Use synthetic examples and crop private data.
+  - type: textarea
+    id: criteria
+    attributes:
+      label: What would count as done?
+      description: List observable outcomes and relevant error cases.
+    validations:
+      required: true
