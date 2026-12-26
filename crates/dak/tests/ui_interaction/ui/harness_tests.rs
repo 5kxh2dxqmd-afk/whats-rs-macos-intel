@@ -1013,6 +1013,25 @@ fn group_photo_and_timeout_cannot_flush_another_senders_notification() {
 }
 
 #[test]
+fn media_viewer_opens_downloads_and_navigates_without_leaving_the_app() {
+    let mut h = Harness::new();
+    let event = serde_json::from_value(serde_json::json!({"event":"messages","origin":"history","messages":[
+        {"id":"photo-viewer","chat":SHORT_ID,"fromMe":false,"ts":4102444798_i64,"kind":"image","text":"Photo caption","status":3},
+        {"id":"gif-viewer","chat":SHORT_ID,"fromMe":false,"ts":4102444799_i64,"kind":"gif","text":"GIF caption","status":3}
+    ]})).unwrap();
+    h.app.store.apply(930_012, &event, 4_102_444_800).unwrap();
+    h.system(Message::Open(SHORT_ID.into()));
+    h.take_commands();
+    h.system(Message::File("photo-viewer".into()));
+    assert_eq!(h.app.media.as_ref().unwrap().id, "photo-viewer");
+    assert!(h.take_commands().iter().any(|c| matches!(c, Command::Download { id, .. } if id == "photo-viewer")));
+    h.system(Message::MediaStep(1));
+    assert_eq!(h.app.media.as_ref().unwrap().id, "gif-viewer");
+    h.system(Message::Key(Shortcut::Escape));
+    assert!(h.app.media.is_none());
+}
+
+#[test]
 fn own_presence_follows_focus_and_reconnects() {
     let mut h = Harness::new();
     h.take_commands();

@@ -114,6 +114,7 @@ fn composer_morph_and_typing_frames() {
     drop(b.app.open(chat.clone()));
     b.frame(&[]);
     let t = b.app.thread.as_mut().unwrap();
+    t.messages.last_mut().unwrap().text = "I’ll meet you by the station.".into();
     t.motion.capture();
     t.motion.arrive(t.messages.last().unwrap().id.clone(), true, false);
     bubble::STILL.set(Some(0.0));
@@ -123,7 +124,7 @@ fn composer_morph_and_typing_frames() {
     bubble::STILL.set(Some(0.37));
     b.frame(&[]);
     b.png("composer-mid");
-    assert_ne!(start.as_slice() == b.px.data(), true);
+    assert!(start.as_slice() != b.px.data(), "the sent text and bubble move between frames");
     bubble::STILL.set(Some(1.0));
     b.frame(&[]);
     b.png("composer-end");

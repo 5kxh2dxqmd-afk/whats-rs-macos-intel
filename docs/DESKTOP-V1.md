@@ -6,9 +6,9 @@ Target: one linked account on Windows x64. A user should be able to leave the ph
 
 ### Windows x64 RC1 verification
 
-`dist/whats-rs.exe` (unsigned), SHA-256 `1C39AD778930B33FB60EA165CB7146F9D7D85643041DBA1AC63F055C7A22C21B`. The isolated-folder smoke tests passed for desktop startup, embedded bridge, database creation and clean shutdown. `packaging/smoke.ps1 -Mcp` confirmed version `1.0.0-rc.1` and denied an unapproved read. Startup working set was 79.2 MiB desktop plus 97.1 MiB bridge. This sample covers an unpaired profile only.
+`dist/whats-rs.exe` (unsigned), SHA-256 `08B55BBAE57438DF4C18B37924B6A6042F81312C8484640F17D38EAB56F33B6C`. The isolated-folder smoke test passed for desktop startup, embedded bridge, database creation and clean shutdown. Startup working set was 79.4 MiB desktop plus 97.1 MiB bridge. This sample covers an unpaired profile only.
 
-Bridge type check, 112 bridge tests, QR handshake and 221 Rust tests passed. Three optional benchmarks were excluded from the final Rust run. Paired-device checks, clean-machine upgrade, real toast appearance, microphone/call interoperability and the two-hour soak remain open.
+Bridge type check, 113 bridge tests, QR handshake and the UI interaction suite passed. Paired-device checks, clean-machine upgrade, real toast appearance, microphone/call interoperability and the two-hour soak remain open.
 
 Candidate: `1.0.0-rc.1`, `ui` working tree, Baileys 7.3.1. See [the compatibility notes](BAILEYS.md). Edits, mentions, voice notes, animated messages, live contact updates and sender photos are implemented. Open device checks below still require paired accounts.
 

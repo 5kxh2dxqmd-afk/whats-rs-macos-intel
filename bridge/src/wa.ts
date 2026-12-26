@@ -791,10 +791,32 @@ export class WhatsApp {
     return this.#deliver(chat, id, { text, ...targets }, { ...(quoted ? { quoted } : {}), ...(at ? { scheduledTimestamp: at } : {}) }, fresh);
   }
 
-  sendFile({ chat, id, path, caption, fresh, voice }: P<'sendFile'>): R<'sendFile'> {
+  async sendFile({ chat, id, path, caption, fresh, voice }: P<'sendFile'>): R<'sendFile'> {
     const mimetype = MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
     const file = { url: path };
     if (voice) return this.#deliver(chat, id, { audio: file, mimetype: 'audio/ogg; codecs=opus', ptt: true }, {}, fresh);
+    if (extname(path).toLowerCase() === '.webp') {
+      return this.#deliver(chat, id, { sticker: file }, {}, fresh);
+    }
+    if (extname(path).toLowerCase() === '.gif') {
+      const { execFile } = await import('node:child_process');
+      const { mkdtemp } = await import('node:fs/promises');
+      const { tmpdir } = await import('node:os');
+      const dir = await mkdtemp(join(tmpdir(), 'whats-rs-gif-'));
+      const output = join(dir, 'animation.mp4');
+      try {
+        await new Promise<void>((resolve, reject) => {
+          execFile(process.env.FFMPEG_PATH || 'ffmpeg', [
+            '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'gif', '-ignore_loop', '1',
+            '-i', path, '-t', '30', '-vf', 'fps=20,scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2',
+            '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output,
+          ], { timeout: 60000, windowsHide: true }, error => error ? reject(new Error('Could not convert GIF with FFmpeg')) : resolve());
+        });
+        return await this.#deliver(chat, id, { video: { url: output }, gifPlayback: true, mimetype: 'video/mp4', caption }, {}, fresh);
+      } finally {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
     const extra = caption ? { caption } : {};
     const content: AnyMessageContent = /^image\/(jpeg|png)$/.test(mimetype) ? { image: file, mimetype, ...extra }
       : mimetype === 'video/mp4' ? { video: file, mimetype, ...extra }

@@ -65,7 +65,7 @@ const locationBody = (
 
 /** Labels used when a quote has no actual text to show. */
 const LABEL: Partial<Record<Kind, string>> = {
-  image: 'Photo', video: 'Video', audio: 'Audio', voice: 'Voice message', document: 'Document',
+  image: 'Photo', video: 'Video', gif: 'GIF', audio: 'Audio', voice: 'Voice message', document: 'Document',
   sticker: 'Sticker', location: 'Location', contact: 'Contact', poll: 'Poll',
   deleted: 'This message was deleted', viewOnce: 'View once message', album: 'Album', unsupported: 'Open WhatsApp on your phone to see this message',
 };
@@ -163,7 +163,7 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
   }
   if (m.imageMessage) return mediaBody('image', m.imageMessage);
   const video = m.videoMessage ?? m.ptvMessage;
-  if (video) return mediaBody('video', video);
+  if (video) return mediaBody(video.gifPlayback ? 'gif' : 'video', video);
   if (m.audioMessage) return mediaBody(m.audioMessage.ptt ? 'voice' : 'audio', m.audioMessage);
   if (m.documentMessage) return mediaBody('document', m.documentMessage);
   if (m.stickerMessage) return mediaBody('sticker', m.stickerMessage);

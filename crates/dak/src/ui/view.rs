@@ -145,7 +145,91 @@ fn link(a: &App) -> Element<'_> {
     boxed(container(scrollable(page).style(scroll(p))).center_y(Fill), ground, 0.).width(Fill).height(Fill).into()
 }
 
+fn media_viewer<'a>(a: &'a App, v: &'a super::MediaViewer) -> Element<'a> {
+    let p = a.p;
+    let Some(m) = a.message(&v.id) else { return gap(0.0, 0.0) };
+    let action = |label: &'static str, message| button(meta(label, p.ink))
+        .padding([8, 12]).on_press(message).style(flat(Some(p.surface_raised), p.line, p.ink, 14.0));
+    let icon_action = |glyph: &'static Icon, label: &'static str, message| iced::widget::tooltip(
+        button(container(draw(glyph, 21.0, p.ink)).center(40)).padding(0)
+            .on_press(message).style(flat(None, p.surface_raised, p.ink, 20.0)),
+        boxed(meta(label, p.ink), p.surface_raised, 6.0).padding([5, 8]),
+        iced::widget::tooltip::Position::Bottom,
+    );
+    let title = if m.from_me { "You" } else if !m.sender_name.is_empty() { m.sender_name.as_str() }
+        else { a.chat(&v.chat).map_or("Media", |chat| chat.name.as_str()) };
+    let sender = m.sender.as_deref().unwrap_or(&v.chat);
+    let sender_info = row![avatar(p, sender, title, 40.0, a.avatar(sender)),
+        column![strong(title, p.ink), meta(last_seen(m.ts).trim_start_matches("last seen ").to_owned(), p.ink_muted)]]
+        .align_y(Center).spacing(10);
+    let media_action = |m| M::MediaAction(Box::new(m));
+    let mut tools = row![container(sender_info).width(Fill), action("−", M::MediaZoom(-1)), action("+", M::MediaZoom(1))]
+        .align_y(Center).spacing(4);
+    if a.size.0 >= 820.0 {
+        tools = tools.push(action("Go to message", M::MediaJump))
+            .push(icon_action(&icon::reply, "Reply", media_action(M::Reply(m.id.clone()))))
+            .push(icon_action(&icon::star, if m.starred { "Unstar" } else { "Star" }, media_action(M::Star(m.id.clone()))))
+            .push(icon_action(&icon::pin, if m.pinned { "Unpin" } else { "Pin" }, media_action(M::PinMessage(m.id.clone()))))
+            .push(icon_action(&icon::smile, "React", media_action(M::Menu(Some(Menu::React(m.id.clone()))))))
+            .push(icon_action(&icon::forward, "Forward", media_action(M::Menu(Some(Menu::Forward(a.together(&m.id)))))));
+    }
+    if m.path.is_some() { tools = tools.push(icon_action(&icon::download, "Download", M::MediaSave)); }
+    tools = tools.push(action("More", M::MediaMenu)).push(icon_action(&icon::x, "Close", M::MediaClose));
+    let picture: Element = if let Some(frame) = &v.frame {
+        if v.zoom == 1 {
+            image(frame.clone()).width(Fill).height(Fill).content_fit(iced::ContentFit::Contain).into()
+        } else {
+            let scale = v.zoom as f32 * 0.65;
+            scrollable(image(frame.clone()).width(a.size.0 * scale).height(a.size.1 * scale)
+                .content_fit(iced::ContentFit::Contain))
+                .direction(scrollable::Direction::Both {
+                    vertical: scrollable::Scrollbar::default(),
+                    horizontal: scrollable::Scrollbar::default(),
+                }).into()
+        }
+    } else {
+        let label = if m.path.is_some() && m.kind == "video" && !v.playing { "Ready to play" } else { "Loading media…" };
+        container(meta(v.error.as_deref().unwrap_or(label), p.ink_muted)).center(Fill).into()
+    };
+    let body = row![action("‹", M::MediaStep(-1)), container(picture).center(Fill), action("›", M::MediaStep(1))]
+        .height(Fill).align_y(Center).spacing(8);
+    let mut footer = row![container(meta(v.error.as_deref().unwrap_or(&m.text), p.ink_muted)).width(Fill)].spacing(8);
+    if a.size.0 < 820.0 { footer = footer.push(action("Go to message", M::MediaJump)); }
+    if m.path.is_some() && matches!(m.kind.as_str(), "video" | "gif" | "sticker") {
+        let label = if v.playing { "Pause" } else if v.position > 0.0 { "Resume" } else { "Play" };
+        footer = footer.push(action(label, M::MediaPlay));
+        if m.kind == "video" {
+            let seconds = v.position as u32;
+            footer = footer.push(meta(format!("{}:{:02}", seconds / 60, seconds % 60), p.ink_muted))
+                .push(action("−10s", M::MediaSeek(seconds.saturating_sub(10))))
+                .push(action("+10s", M::MediaSeek((seconds + 10).min(m.seconds.unwrap_or(i64::MAX) as u32))))
+                .push(action(if v.muted { "Unmute" } else { "Mute" }, M::MediaMute));
+        }
+    }
+    let mut content = column![tools, body, footer].padding(16).spacing(10);
+    if let Some(thread) = &a.thread {
+        let gallery: Vec<_> = thread.messages.iter().filter(|m| m.pictured() || m.kind == "sticker").collect();
+        if let Some(index) = gallery.iter().position(|m| m.id == v.id) {
+            let mut filmstrip = row![].spacing(6);
+            for item in &gallery[index.saturating_sub(2)..(index + 3).min(gallery.len())] {
+                let thumbnail: Element = if let Some(pic) = thread.pictures.get(&item.id).or_else(|| thread.thumbs.get(&item.id)) {
+                    image(pic.clone()).width(44).height(44).content_fit(iced::ContentFit::Cover).border_radius(6.0).into()
+                } else {
+                    container(meta(match item.kind.as_str() { "gif" => "GIF", "video" => "Video", "sticker" => "Sticker", _ => "Photo" }, p.ink_muted)).center(44).into()
+                };
+                filmstrip = filmstrip.push(button(thumbnail).padding(2).on_press(M::File(item.id.clone()))
+                    .style(flat(Some(if item.id == v.id { p.accent } else { p.surface_raised }), p.line, p.ink, 7.0)));
+            }
+            content = content.push(container(filmstrip).center_x(Fill));
+        }
+    }
+    boxed(content, p.ground, 0.0).width(Fill).height(Fill).into()
+}
+
 fn content(a: &App) -> Element<'_> {
+    if !a.side.locked && let Some(viewer) = &a.media {
+        return media_viewer(a, viewer);
+    }
     let p = a.p;
     if !a.linked {
         return link(a);
@@ -298,7 +382,7 @@ fn content(a: &App) -> Element<'_> {
             }
             let media = matches!(
                 m.kind.as_str(),
-                "image" | "video" | "audio" | "voice" | "document" | "sticker" | "file"
+                "image" | "video" | "gif" | "audio" | "voice" | "document" | "sticker" | "file"
             );
             let local = m
                 .path
@@ -307,7 +391,7 @@ fn content(a: &App) -> Element<'_> {
             // An album's photos open one by one, from the bubble.
             if whole.len() > 1 {
             } else if local {
-                let i = if matches!(m.kind.as_str(), "image" | "video" | "sticker") {
+                let i = if matches!(m.kind.as_str(), "image" | "video" | "gif" | "sticker") {
                     &icon::media
                 } else {
                     &icon::file
@@ -390,9 +474,16 @@ fn content(a: &App) -> Element<'_> {
             stack![base, dismiss, anchored(top, left, show.on(body.panel(p), (0.0, 1.0)))].into()
         }
         Menu::Emoji => {
-            let tray = a.picker.view(p, "Search emoji", M::Emoji);
+            let shortcut = |label, sticker| button(meta(label, p.ink)).padding([6, 12])
+                .on_press(M::AttachMedia(sticker)).style(flat(None, p.surface_raised, p.ink, 10.0));
+            let tray = column![
+                a.picker.view(p, "Search emoji", M::Emoji),
+                boxed(row![shortcut("Choose GIF…", false), shortcut("Choose sticker…", true)].spacing(6), p.surface, 10.0)
+                    .padding(4),
+            ];
             let reply = if a.thread.as_ref().is_some_and(|t| t.reply.is_some()) { 60.0 } else { 0.0 };
-            let top = clamp_top(a.size.1 - 74.0 - reply - emoji::HEIGHT, emoji::HEIGHT, a.size);
+            let height = emoji::HEIGHT + 36.0;
+            let top = clamp_top(a.size.1 - 74.0 - reply - height, height, a.size);
             let left = if desktop { RAIL_W + a.list_width() } else { RAIL_W } + 12.0;
             stack![base, dismiss, anchored(top, left, show.on(tray, (0.0, 1.0)))].into()
         }
@@ -1207,6 +1298,7 @@ fn picture<'a>(a: &'a App, t: &'a Thread, m: &'a crate::store::MessageRow, most:
     }];
     let pill = |inside: Element<'a>| container(boxed(inside, shade(0.55), 18.0).padding([8, 14])).center_x(w).center_y(h);
     let video = m.kind == "video";
+    let gif = m.kind == "gif";
     if a.fetching.contains(&m.id) {
         face = face.push(pill(meta("Loading…", white).into()));
     } else if video {
@@ -1226,7 +1318,16 @@ fn picture<'a>(a: &'a App, t: &'a Thread, m: &'a crate::store::MessageRow, most:
         if let Some(s) = m.seconds { mark = mark.push(meta(format!("{}:{:02}", s / 60, s % 60), white)); }
         face = face.push(container(mark).width(w).height(h).padding(pad(0.0, 0.0, 5.0, 8.0)).align_y(iced::alignment::Vertical::Bottom));
     }
-    button(face).padding(0).on_press(M::File(m.id.clone())).style(flat(None, iced::Color::TRANSPARENT, p.ink, 9.0)).into()
+    let open = button(face).padding(0).on_press(M::File(m.id.clone()))
+        .style(flat(None, iced::Color::TRANSPARENT, p.ink, 9.0));
+    if gif || sticker && m.path.is_some() {
+        let active = a.inline_media.as_ref().is_some_and(|(_, id, _)| id == &m.id);
+        let label = if active { "Stop" } else if gif { "Play GIF" } else { "Animate sticker" };
+        column![open, button(meta(label, p.ink_muted)).padding([2, 6]).on_press(M::InlinePlay(m.id.clone()))
+            .style(flat(None, p.surface_raised, p.ink, 6.0))].into()
+    } else {
+        open.into()
+    }
 }
 
 fn file_size(bytes: i64) -> String {
@@ -1844,6 +1945,8 @@ fn thread(a: &App) -> Element<'_> {
                 })
                 .collect();
             b.push((Piece::Words, bubble::rich_words(parts, 15.0, 20.0, p.ink)));
+        } else if captioned && out && m.kind == "text" {
+            b.push((Piece::Words, bubble::words(vec![(caption, None, None)], 15.0, 20.0, p.ink)));
         } else if captioned {
             b.push((Piece::Text, body(caption, p.ink).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into()));
         }
@@ -1933,8 +2036,11 @@ fn thread(a: &App) -> Element<'_> {
         }))
         .hang(cheers)
         .named(&m.id, (t.lit.as_ref() == Some(&m.id)).then(|| p.accent.scale_alpha(0.18)));
+        let bubble = if matches!(m.kind.as_str(), "gif" | "sticker") && m.path.is_some() {
+            bubble.inline(M::InlineVisible(m.id.clone()), M::InlineStop(t.chat.clone(), m.id.clone()))
+        } else { bubble };
         let bubble = if a.focused && t.scroll.following && t.ticked.is_none() {
-            bubble.animate(&t.motion, p.ink_muted)
+            bubble.animate(&t.motion, if out { p.ink } else { p.ink_muted })
         } else { bubble };
         let bubble: Element = if group && !out {
             let photo: Element = match m.sender.as_deref().filter(|_| first) {
@@ -2038,7 +2144,7 @@ fn thread(a: &App) -> Element<'_> {
     let mut entry = row![
         tool(p, &icon::clip, M::Attach),
         tool(p, &icon::smile, M::Menu(Some(Menu::Emoji))),
-        editor,
+        stack![editor, t.motion.measure_editor()],
     ]
     .spacing(4)
     .align_y(Center);
@@ -2117,7 +2223,7 @@ fn thread(a: &App) -> Element<'_> {
     let footer = container(stack![composer, t.motion.measure()]).width(Fill).padding(pad(4.0, 12.0, 10.0, 12.0));
     // The message bar floats on the same wallpaper as the messages.
     let mut below = stack![column![area, footer].width(Fill).height(Fill)].width(Fill).height(Fill);
-    below = below.push(t.motion.overlay(p.accent, p.bubble_out));
+    below = below.push(t.motion.overlay(p.bubble_out, a.draft.text().trim().is_empty().then_some(p.surface_input)));
     if a.pattern {
         below = below.push_under(iced::Element::new(Wallpaper(p)));
     }

@@ -112,7 +112,7 @@ The live check requests a QR code without pairing. The release check compares th
 | `DAK_BRIDGE` | Point development builds at a different `bridge.mjs` |
 | `FFMPEG_PATH` / `FFPLAY_PATH` | Override call media executables |
 
-The [Windows workflow](.github/workflows/windows.yml) builds and tests each release. Pushing a `v*` tag triggers publication after those checks pass.
+The [Windows workflow](.github/workflows/windows.yml) builds and tests version tags. Stable `v*` tags trigger publication after those checks pass. Release candidates (`-rc.*`) are published as prereleases with reviewed notes.
 </details>
 
 ## Contribute

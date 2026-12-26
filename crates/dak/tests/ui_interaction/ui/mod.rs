@@ -98,6 +98,23 @@ pub enum Sure { Block, Clear, Delete, Leave }
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    MediaClose,
+    MediaStep(i32),
+    MediaZoom(i32),
+    MediaPlay,
+    MediaSeek(u32),
+    MediaMute,
+    InlinePlay(String),
+    InlineVisible(String),
+    InlineFrame(String, String, image::Handle),
+    InlineStop(String, String),
+    MediaSave,
+    MediaMenu,
+    MediaJump,
+    MediaAction(Box<Message>),
+    MediaSaved(Result<(), String>),
+    MediaFrame(u64, image::Handle, f32),
+    MediaEnded(u64, Option<String>),
     Engine(Update),
     Go(Screen),
     Panel(Do),
@@ -121,6 +138,7 @@ pub enum Message {
     ServiceTick,
     ToggleAccess,
     Attach,
+    AttachMedia(bool),
     Attached(Option<PathBuf>),
     Menu(Option<Menu>),
     /// The last menu has faded out.
@@ -725,6 +743,9 @@ pub struct App {
     pub join_link: String,
     /// The photo that fills the window, and where it grew from.
     viewer: Option<image::Handle>,
+    media: Option<MediaViewer>,
+    media_key: u64,
+    inline_media: Option<(String, String, iced::task::Handle)>,
     viewer_from: Point,
     /// Notifications that wait for a photo: chat, title, words, and whose photo to show.
     notes: Vec<(String, String, String, String, String)>,
@@ -835,6 +856,7 @@ impl App {
         let windows_call = platform::WindowsCall::new(commands.clone());
         let mut app = Self {
             composer: Default::default(), access: Default::default(),
+            media: None, media_key: 0, inline_media: None,
             activity: HashMap::new(),
             store, commands, p: &DARK, look, system_dark: true, pattern, link: Link::Connecting, linked, qr: None, by_phone: false, phone: String::new(), code: None, history: None,
             baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, list_w, thread: None,
@@ -866,6 +888,8 @@ impl App {
                 iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Attached(Some(path))),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::Key(Shortcut::Escape)),
+                    keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => Some(Message::MediaStep(-1)),
+                    keyboard::Key::Named(keyboard::key::Named::ArrowRight) => Some(Message::MediaStep(1)),
                     keyboard::Key::Character("k" | "n") if modifiers.command() => Some(Message::Key(Shortcut::Search)),
                     _ => None,
                 },
@@ -1211,6 +1235,7 @@ impl App {
         // remaining media can still be opened from its message.
         let mut room = 8;
         for (i, m) in t.messages.iter().enumerate().rev() {
+            if matches!(m.kind.as_str(), "video" | "gif") && m.path.is_some() { self.fetching.remove(&m.id); }
             if !matches!(m.kind.as_str(), "image" | "sticker") { continue; }
             let open = m.album.as_ref().is_some_and(|a| t.unfolded.contains(a));
             // Asked for when it came into view, and here now.
@@ -1326,7 +1351,7 @@ impl App {
 
     /// Whether a photo or sticker should be loaded once it is on screen.
     pub fn wants(&self, t: &Thread, m: &MessageRow) -> bool {
-        matches!(m.kind.as_str(), "image" | "sticker")
+        (matches!(m.kind.as_str(), "image" | "sticker") || m.kind == "gif" && m.path.is_none())
             && !t.pictures.contains_key(&m.id) && !t.decoding.contains(&m.id) && !self.fetching.contains(&m.id) && !self.unavailable.contains(&m.id)
             && (m.path.is_some() || (self.link == Link::Open && self.side.on("auto_photos")))
     }
@@ -1352,6 +1377,39 @@ impl App {
             }
         }
         if here.is_empty() { Task::none() } else { decode(chat, here) }
+    }
+
+    fn open_media(&mut self, id: String) -> Task<Message> {
+        self.inline_media = None;
+        let Some(t) = &self.thread else { return Task::none() };
+        let Some(m) = self.message(&id) else { return Task::none() };
+        let download = m.path.as_ref().is_none_or(|p| !Path::new(p).is_file());
+        let chat = t.chat.clone();
+        let frame = t.pictures.get(&id).or_else(|| t.thumbs.get(&id)).cloned();
+        let video = m.kind == "video";
+        self.media = Some(MediaViewer { chat: chat.clone(), id: id.clone(), frame, zoom: 1, started: false, playing: false,
+            position: 0.0, muted: false, task: None, error: None });
+        if download && self.fetching.insert(id.clone()) {
+            self.tell(Command::Download { chat, id });
+        }
+        if video { Task::none() } else { self.start_media(false) }
+    }
+
+    fn start_media(&mut self, play: bool) -> Task<Message> {
+        let Some(v) = &self.media else { return Task::none() };
+        let Some(m) = self.message(&v.id) else { return Task::none() };
+        let Some(path) = m.path.clone().filter(|p| Path::new(p).is_file()) else { return Task::none() };
+        let kind = m.kind.clone();
+        if !play && kind == "video" { return Task::none(); }
+        self.media_key = self.media_key.wrapping_add(1);
+        let key = self.media_key;
+        let v = self.media.as_mut().unwrap();
+        v.started = true;
+        v.playing = play || kind == "gif" || kind == "sticker" || kind == "video";
+        v.error = None;
+        let (task, handle) = Task::stream(media_frames(key, path, kind, v.position, v.muted)).abortable();
+        v.task = Some(handle.abort_on_drop());
+        task
     }
 
     fn used(&mut self, emoji: &str) {
@@ -1382,6 +1440,15 @@ impl App {
         let was = self.menu.clone();
         let trouble = self.problem.clone();
         let mut task = self.apply(message);
+        if self.media.as_ref().is_some_and(|v| self.side.locked || !self.linked || self.thread.as_ref().is_none_or(|t|
+            t.chat != v.chat || !t.messages.iter().any(|m| m.id == v.id && (m.pictured() || m.kind == "sticker"))
+        )) {
+            self.media = None;
+        }
+        if self.inline_media.as_ref().is_some_and(|(chat, id, _)| !self.focused || self.side.locked
+            || self.thread.as_ref().is_none_or(|t| &t.chat != chat || !t.messages.iter().any(|m| &m.id == id))) {
+            self.inline_media = None;
+        }
         if self.access.scope.as_ref().is_some_and(|chat| self.thread.as_ref().is_none_or(|t| &t.chat != chat)) {
             self.access.scope = None;
         }
@@ -1410,6 +1477,117 @@ impl App {
     fn apply(&mut self, message: Message) -> Task<Message> {
         if !self.allowed(&message) { return Task::none(); }
         match message {
+            Message::MediaClose => self.media = None,
+            Message::MediaAction(action) => {
+                if self.media.is_some() {
+                    if !matches!(*action, Message::Star(_) | Message::PinMessage(_)) { self.media = None; }
+                    return self.apply(*action);
+                }
+            }
+            Message::MediaMenu => {
+                if let Some(v) = self.media.take() { self.menu = Some(Menu::Message(v.id)); }
+            }
+            Message::MediaJump => {
+                if let Some(v) = self.media.take() { return self.jump(v.id); }
+            }
+            Message::MediaStep(delta) => {
+                if let (Some(t), Some(v)) = (&self.thread, &self.media) {
+                    let photos: Vec<_> = t.messages.iter().filter(|m| m.pictured() || m.kind == "sticker").collect();
+                    if let Some(i) = photos.iter().position(|m| m.id == v.id)
+                        && let Some(m) = photos.get((i as i32 + delta) as usize) {
+                        return self.open_media(m.id.clone());
+                    }
+                }
+            }
+            Message::MediaZoom(delta) => {
+                if let Some(v) = &mut self.media { v.zoom = (v.zoom + delta).clamp(1, 4); }
+            }
+            Message::MediaPlay => {
+                if let Some(v) = &mut self.media {
+                    if v.playing {
+                        v.task.take();
+                        v.playing = false;
+                        self.media_key = self.media_key.wrapping_add(1);
+                    } else {
+                        return self.start_media(true);
+                    }
+                }
+            }
+            Message::MediaSeek(seconds) => {
+                if let Some(v) = &mut self.media { v.position = seconds as f32; }
+                return self.start_media(true);
+            }
+            Message::MediaMute => {
+                if let Some(v) = &mut self.media {
+                    v.muted = !v.muted;
+                    if v.playing { return self.start_media(true); }
+                }
+            }
+            Message::InlinePlay(id) => {
+                if self.inline_media.as_ref().is_some_and(|(_, current, _)| *current == id) {
+                    self.inline_media = None;
+                } else if let (Some(t), Some(m)) = (&self.thread, self.message(&id))
+                    && let Some(path) = m.path.clone()
+                    && matches!(m.kind.as_str(), "gif" | "sticker") {
+                    let chat = t.chat.clone();
+                    let where_ = chat.clone();
+                    let which = id.clone();
+                    let stream = media_frames(0, path, m.kind.clone(), 0.0, true);
+                    let (task, handle) = Task::stream(stream).map(move |message| match message {
+                        Message::MediaFrame(_, frame, _) => Message::InlineFrame(where_.clone(), which.clone(), frame),
+                        Message::MediaEnded(_, _) => Message::InlineStop(where_.clone(), which.clone()),
+                        _ => unreachable!(),
+                    }).abortable();
+                    self.inline_media = Some((chat, id, handle.abort_on_drop()));
+                    return task;
+                } else {
+                    return self.open_media(id);
+                }
+            }
+            Message::InlineVisible(id) => {
+                if self.inline_media.is_none() && self.focused && self.media.is_none() {
+                    return self.apply(Message::InlinePlay(id));
+                }
+            }
+            Message::InlineFrame(chat, id, frame) => {
+                if let Some(t) = self.thread.as_mut().filter(|t| t.chat == chat)
+                    && self.inline_media.as_ref().is_some_and(|(_, current, _)| *current == id) {
+                    if !t.pictures.contains_key(&id) {
+                        t.kept.push_back(id.clone());
+                        if t.kept.len() > PICTURES && let Some(old) = t.kept.pop_front() { t.pictures.remove(&old); }
+                    }
+                    t.pictures.insert(id, frame);
+                }
+            }
+            Message::InlineStop(chat, id) => {
+                if self.inline_media.as_ref().is_some_and(|(from, current, _)| *from == chat && *current == id) {
+                    self.inline_media = None;
+                }
+            }
+            Message::MediaSave => {
+                if let Some(v) = &self.media
+                    && let Some(path) = self.message(&v.id).and_then(|m| m.path.clone()) {
+                    return Task::perform(async move {
+                        let name = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("media");
+                        let Some(target) = rfd::AsyncFileDialog::new().set_file_name(name).save_file().await else { return Ok(()) };
+                        std::fs::copy(path, target.path()).map(|_| ()).map_err(|e| format!("Could not save media: {e}"))
+                    }, Message::MediaSaved);
+                }
+            }
+            Message::MediaSaved(result) => { if let Err(e) = result { self.problem = Some(e); } }
+            Message::MediaFrame(key, frame, position) => {
+                if key == self.media_key && let Some(v) = &mut self.media {
+                    v.frame = Some(frame);
+                    v.position = position;
+                }
+            }
+            Message::MediaEnded(key, error) => {
+                if key == self.media_key && let Some(v) = &mut self.media {
+                    v.playing = false;
+                    v.error = error;
+                    v.position = 0.0;
+                }
+            }
             Message::Panel(act) => return self.panel(act),
             Message::Engine(u) => return self.engine(u),
             Message::Go(s) => return self.go(s),
@@ -1510,6 +1688,13 @@ impl App {
                 }
             }
             Message::Attach => return Task::perform(async { rfd::AsyncFileDialog::new().set_title("Send a file").pick_file().await.map(|f| f.path().to_owned()) }, Message::Attached),
+            Message::AttachMedia(sticker) => {
+                self.menu = None;
+                let (title, label, ext) = if sticker { ("Send a sticker", "WebP sticker", "webp") } else { ("Send a GIF", "Animated GIF", "gif") };
+                return Task::perform(async move {
+                    rfd::AsyncFileDialog::new().set_title(title).add_filter(label, &[ext]).pick_file().await.map(|f| f.path().to_owned())
+                }, Message::Attached);
+            }
             Message::Attached(Some(path)) => {
                 if path.is_file() {
                     let chat = self.thread.as_mut().map(|t| {
@@ -1766,6 +1951,7 @@ impl App {
             Message::File(id) => {
                 self.menu = None;
                 let (Some(t), Some(m)) = (&self.thread, self.message(&id)) else { return Task::none() };
+                if m.pictured() || m.kind == "sticker" { return self.open_media(id); }
                 match &m.path {
                     Some(path) if std::path::Path::new(path).exists() => {
                         if m.kind == "voice" {
@@ -1880,6 +2066,7 @@ impl App {
             }),
             Message::Key(Shortcut::Search) => { let turned = self.go(Screen::Chats); return Task::batch([turned, operation::focus(SEARCH), operation::select_all(SEARCH), self.pump_avatars()]); }
             Message::Key(Shortcut::Escape) => {
+                if self.media.take().is_some() { return Task::none(); }
                 if self.menu.take().is_some() {
                 } else if self.thread.as_mut().is_some_and(|t| t.ticked.take().is_some()) {
                 } else if self.thread.as_mut().is_some_and(|t| t.reply.take().is_some()) {
@@ -1989,7 +2176,8 @@ impl App {
                 }
                 if chats { self.load_chats(); }
                 let load = if self.thread.as_ref().is_some_and(|t| in_chats.contains(&t.chat)) { self.load_thread() } else { Task::none() };
-                return Task::batch([load, self.pump_avatars()]);
+                let media = if self.media.as_ref().is_some_and(|v| !v.started) { self.start_media(false) } else { Task::none() };
+                return Task::batch([load, self.pump_avatars(), media]);
             }
             Update::Notify { chat, id } => {
                 let watching = self.focused && self.thread.as_ref().is_some_and(|t| t.chat == chat);
@@ -2085,7 +2273,13 @@ impl App {
                 self.sync_platform_call();
                 return task;
             }
-            Update::DownloadFailed { id } => { self.fetching.remove(&id); self.unavailable.insert(id); }
+            Update::DownloadFailed { id } => {
+                self.fetching.remove(&id);
+                if let Some(v) = self.media.as_mut().filter(|v| v.id == id) {
+                    v.error = Some("Could not download this media.".into());
+                }
+                self.unavailable.insert(id);
+            }
             Update::PhotoChanged { chat, removed } => {
                 self.avatars.inflight.remove(&chat);
                 self.avatars.failed.remove(&chat);
@@ -2190,6 +2384,109 @@ fn thumbs(chat: String, all: Vec<(String, Vec<u8>)>) -> Task<Message> {
         },
         |(chat, all)| Message::Thumbs(chat, all),
     )
+}
+
+struct MediaViewer {
+    chat: String,
+    id: String,
+    frame: Option<image::Handle>,
+    zoom: i32,
+    started: bool,
+    playing: bool,
+    position: f32,
+    muted: bool,
+    task: Option<iced::task::Handle>,
+    error: Option<String>,
+}
+
+fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(1, async move |mut out| {
+        use iced::futures::SinkExt;
+        use tokio::io::AsyncReadExt;
+        let result: Result<(), &'static str> = async {
+            if matches!(kind.as_str(), "image" | "sticker") {
+                let mut still = decode_media_image(&path).await;
+                if let Some(frame) = still.take() {
+                    let _ = out.send(Message::MediaFrame(key, frame, 0.0)).await;
+                } else {
+                    return Err("Could not decode this picture.");
+                }
+                if kind != "sticker" { return Ok(()); }
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                tokio::task::spawn_blocking(move || {
+                    use ::image::{AnimationDecoder, ImageDecoder, codecs::webp::WebPDecoder};
+                    let Ok(file) = std::fs::File::open(path) else { return };
+                    let Ok(decoder) = WebPDecoder::new(std::io::BufReader::new(file)) else { return };
+                    let (w, h) = decoder.dimensions();
+                    if w > 1024 || h > 1024 || !decoder.has_animation() { return; }
+                    for frame in decoder.into_frames().take(600) {
+                        let Ok(frame) = frame else { return };
+                        let (ms, divisor) = frame.delay().numer_denom_ms();
+                        let pixels = frame.into_buffer();
+                        let handle = image::Handle::from_rgba(w, h, pixels.into_raw());
+                        if tx.blocking_send((handle, (ms / divisor.max(1)).clamp(20, 10_000))).is_err() { return; }
+                    }
+                });
+                while let Some((frame, ms)) = rx.recv().await {
+                    if out.send(Message::MediaFrame(key, frame, 0.0)).await.is_err() { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(ms.into())).await;
+                }
+                return Ok(());
+            }
+            let mut ffmpeg = tokio::process::Command::new(std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into()));
+            ffmpeg.kill_on_drop(true).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
+            #[cfg(windows)]
+            ffmpeg.creation_flags(0x08000000);
+            ffmpeg.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-re"]);
+            if kind == "gif" { ffmpeg.args(["-stream_loop", "-1"]); }
+            let format = if Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) { "gif" } else { "mov" };
+            let seek = format!("{start:.3}");
+            let mut child = ffmpeg.args(["-ss", &seek, "-f", format, "-i"]).arg(&path).args([
+                "-map", "0:v:0", "-an", "-sn", "-vf",
+                "fps=24,scale=800:450:force_original_aspect_ratio=decrease,pad=800:450:(ow-iw)/2:(oh-ih)/2",
+                "-pix_fmt", "rgba", "-f", "rawvideo", "-threads", "1", "pipe:1",
+            ]).spawn().map_err(|_| "FFmpeg is required to play this media.")?;
+            let mut audio = None;
+            let mut frames = 0;
+            let mut stdout = child.stdout.take().ok_or("Could not start playback.")?;
+            loop {
+                let mut data = vec![0; 800 * 450 * 4];
+                match tokio::time::timeout(std::time::Duration::from_secs(12), stdout.read_exact(&mut data)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    _ => return Err("Playback stopped while decoding this media."),
+                }
+                if frames == 0 && kind == "video" && !muted {
+                    let mut player = tokio::process::Command::new(std::env::var_os("FFPLAY_PATH").unwrap_or_else(|| "ffplay".into()));
+                    player.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                    #[cfg(windows)]
+                    player.creation_flags(0x08000000);
+                    audio = player.args(["-nodisp", "-autoexit", "-vn", "-sn", "-protocol_whitelist", "file",
+                        "-ss", &seek, "-f", "mov", "-i"]).arg(&path).spawn().ok();
+                }
+                if out.send(Message::MediaFrame(key, image::Handle::from_rgba(800, 450, data), start + frames as f32 / 24.0)).await.is_err() { return Ok(()); }
+                frames += 1;
+            }
+            drop(audio);
+            if !child.wait().await.is_ok_and(|status| status.success()) { return Err("Could not play this media."); }
+            Ok(())
+        }.await;
+        let _ = out.send(Message::MediaEnded(key, result.err().map(str::to_owned))).await;
+    })
+}
+
+async fn decode_media_image(path: &str) -> Option<image::Handle> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut reader = ::image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let mut limits = ::image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let pixels = reader.decode().ok()?.thumbnail(1800, 1800).into_rgba8();
+        Some(image::Handle::from_rgba(pixels.width(), pixels.height(), pixels.into_raw()))
+    }).await.ok().flatten()
 }
 
 /// Decodes at display size, so a 12-megapixel photo costs what it shows.

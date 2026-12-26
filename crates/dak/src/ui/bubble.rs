@@ -54,8 +54,19 @@ type Geometry = std::sync::Arc<std::sync::Mutex<Frames>>;
 #[derive(Default)]
 struct Frames {
     bar: Option<Rectangle>,
+    editor: Option<Rectangle>,
     source: Option<Rectangle>,
-    destination: Option<(Rectangle, f32)>,
+    source_editor: Option<Rectangle>,
+    destination: Option<FlightFrame>,
+}
+
+struct FlightFrame {
+    rect: Rectangle,
+    progress: f32,
+    radius: border::Radius,
+    letters: Paragraph,
+    text_offset: iced::Vector,
+    ink: Color,
 }
 
 #[derive(Default)]
@@ -68,6 +79,7 @@ impl Motion {
     pub fn capture(&self) {
         let mut f = self.frames.lock().unwrap();
         f.source = f.bar;
+        f.source_editor = f.editor;
     }
     pub fn arrive(&mut self, id: String, outgoing: bool, dots: bool) {
         self.active.retain(|_, (at, sent, _)| at.elapsed().as_secs_f32() < FLIGHT && !(*sent && outgoing));
@@ -75,16 +87,19 @@ impl Motion {
         self.active.insert(id, (std::time::Instant::now(), outgoing, dots));
     }
     pub fn measure<'a>(&self) -> Element<'a> {
-        Element::new(MotionLayer::Bar(self.frames.clone()))
+        Element::new(MotionLayer::Measure(self.frames.clone(), false))
     }
-    pub fn overlay<'a>(&self, green: Color, fill: Color) -> Element<'a> {
-        Element::new(MotionLayer::Flight(self.frames.clone(), green, fill))
+    pub fn measure_editor<'a>(&self) -> Element<'a> {
+        Element::new(MotionLayer::Measure(self.frames.clone(), true))
+    }
+    pub fn overlay<'a>(&self, fill: Color, blank_editor: Option<Color>) -> Element<'a> {
+        Element::new(MotionLayer::Flight(self.frames.clone(), fill, blank_editor))
     }
 }
 
 enum MotionLayer {
-    Bar(Geometry),
-    Flight(Geometry, Color, Color),
+    Measure(Geometry, bool),
+    Flight(Geometry, Color, Option<Color>),
     Dots(Color, Color),
 }
 
@@ -135,25 +150,55 @@ impl Widget<Message, Theme, Renderer> for MotionLayer {
     fn draw(&self, _: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, viewport: &Rectangle) {
         let bounds = layout.bounds();
         match self {
-            Self::Bar(frames) => frames.lock().unwrap().bar = Some(bounds),
+            Self::Measure(frames, editor) => {
+                let mut frame = frames.lock().unwrap();
+                if *editor { frame.editor = Some(bounds); } else { frame.bar = Some(bounds); }
+            }
             Self::Dots(fill, ink) => {
                 pill(renderer, bounds, 17.0, *fill);
                 pulse(renderer, bounds, *ink);
             }
-            Self::Flight(frames, green, fill) => {
+            Self::Flight(frames, fill, blank_editor) => {
                 let mut f = frames.lock().unwrap();
-                let (Some(bar), Some((mut dest, progress))) = (f.bar, f.destination.take()) else { return };
-                // The scrollable reports content coordinates. Anchor the bubble
-                // to the measured composer, even after a multi-line draft shrinks.
+                let (Some(bar), Some(FlightFrame { rect: mut dest, progress, radius, letters, text_offset, ink })) =
+                    (f.bar, f.destination.take()) else { return };
                 dest.y += bar.y - 4.0;
                 dest.x += bounds.x;
-                let source = f.source.unwrap_or(bar);
+                // Start the fill below the composer edge. Its own clip keeps the
+                // composer in front, while the text has a separate layer above it.
+                let source = Rectangle { y: bar.y, ..f.source.unwrap_or(bar) };
                 let k = bezier(0.22, 0.65, 0.28, 1.0, progress);
                 let shape = morph(source, dest, k);
-                let fade = ((1.0 - progress) / 0.28).min(1.0);
-                let color = Color::from_rgba(interpolate(green.r,fill.r,k),interpolate(green.g,fill.g,k),interpolate(green.b,fill.b,k),fade);
                 if let Some(clip) = bounds.intersection(viewport) {
-                    renderer.with_layer(clip, |r| pill(r, shape, interpolate(24.0, 9.0, k), color));
+                    let history = Rectangle { height: (bar.y - 4.0 - clip.y).clamp(0.0, clip.height), ..clip };
+                    if let Some(visible) = shape.intersection(&history) {
+                        let radius = border::Radius {
+                            top_left: interpolate(24.0, radius.top_left, k),
+                            top_right: interpolate(24.0, radius.top_right, k),
+                            bottom_left: interpolate(24.0, radius.bottom_left, k),
+                            bottom_right: interpolate(24.0, radius.bottom_right, k),
+                        };
+                        renderer.with_layer(visible, |r| r.fill_quad(renderer::Quad {
+                            bounds: shape, border: Border { radius, ..Border::default() }, ..renderer::Quad::default()
+                        }, *fill));
+                    }
+                    let target = dest.position() + text_offset;
+                    let editor = f.source_editor.or(f.editor).unwrap_or(bar);
+                    let start = Point::new(editor.x + 10.0, editor.y + 8.0);
+                    let at = Point::new(interpolate(start.x, target.x, k), interpolate(start.y, target.y, k));
+                    let text_bounds = Rectangle::new(at, Size::new(
+                        interpolate((editor.width - 12.0).max(1.0), letters.min_width() + 1.0, k),
+                        interpolate((editor.height - 8.0).max(20.0), letters.min_height() + 1.0, k),
+                    ));
+                    if let (Some(color), Some(now)) = (*blank_editor, f.editor) {
+                        let placeholder = Rectangle { x: now.x + 8.0, y: now.y + 6.0, width: now.width.min(130.0), height: 22.0 };
+                        if text_bounds.intersects(&placeholder) {
+                            renderer.with_layer(clip, |r| pill(r, placeholder, 0.0, color));
+                        }
+                    }
+                    if let Some(visible) = text_bounds.intersection(&clip) {
+                        renderer.with_layer(visible, |r| r.fill_paragraph(&letters, at, ink, visible));
+                    }
                 }
             }
         }
@@ -187,6 +232,7 @@ pub struct Bubble<'a> {
     hang: bool,
     /// Sent once this has been in view for a moment.
     want: Option<Message>,
+    inline: Option<(Message, Message)>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -201,6 +247,7 @@ struct State {
     click: Option<mouse::Click>,
     seen: Option<std::time::Instant>,
     asked: bool,
+    visible_animation: bool,
 }
 
 impl<'a> Bubble<'a> {
@@ -208,11 +255,12 @@ impl<'a> Bubble<'a> {
     pub fn new(pieces: Vec<(Piece, Element<'a>)>, foot: Element<'a>, react: Element<'a>, more: Element<'a>, out: bool, max: f32, fill: Color, radius: border::Radius, menu: Option<Message>, reply: Option<Message>, held: bool) -> Self {
         let (kinds, mut children): (Vec<_>, Vec<_>) = pieces.into_iter().unzip();
         children.extend([foot, react, more]);
-        Self { arrival: None, kinds, children, out, max, fill, radius, menu, reply, held, tail: false, id: String::new(), lit: None, forward: false, hang: false, want: None }
+        Self { arrival: None, kinds, children, out, max, fill, radius, menu, reply, held, tail: false, id: String::new(), lit: None, forward: false, hang: false, want: None, inline: None }
     }
 
     pub fn animate(mut self, motion: &Motion, ink: Color) -> Self {
-        if let Some(&(at, sent, dots)) = motion.active.get(&self.id) && at.elapsed().as_secs_f32() < FLIGHT {
+        if let Some(&(at, sent, dots)) = motion.active.get(&self.id)
+            && (at.elapsed().as_secs_f32() < FLIGHT || cfg!(test) && STILL.get().is_some()) {
             self.arrival = Some((at, dots, sent.then(|| motion.frames.clone()), ink));
         }
         self
@@ -225,6 +273,11 @@ impl<'a> Bubble<'a> {
 
     pub fn want(mut self, want: Option<Message>) -> Self {
         self.want = want;
+        self
+    }
+
+    pub fn inline(mut self, show: Message, hide: Message) -> Self {
+        self.inline = Some((show, hide));
         self
     }
 
@@ -361,6 +414,13 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
             if self.arrival.as_ref().is_some_and(|(start,..)| at.saturating_duration_since(*start).as_secs_f32() < FLIGHT)
                 && layout.bounds().intersects(viewport) { shell.request_redraw(); }
             let state = tree.state.downcast_mut::<State>();
+            let visible = self.inline.is_some() && self.body(layout).intersects(viewport);
+            if visible != state.visible_animation {
+                state.visible_animation = visible;
+                if let Some((show, hide)) = &self.inline {
+                    shell.publish(if visible { show.clone() } else { hide.clone() });
+                }
+            }
             match &self.want {
                 Some(want) if layout.bounds().intersects(viewport) => {
                     let due = *state.seen.get_or_insert(*at) + DWELL;
@@ -429,8 +489,15 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
             if t < 1.0 {
                 if let Some(frames) = frames {
                     let dest = Rectangle { x: body.x - viewport.x, y: body.y - viewport.y - viewport.height, ..body };
-                    frames.lock().unwrap().destination = Some((dest,t));
-                    if t < 0.72 { return; }
+                    if let Some(i) = self.kinds.iter().position(|piece| *piece == Piece::Words)
+                        && let Some(words) = layout.children().nth(i) {
+                        let paragraph = tree.children[i].state.downcast_ref::<Worded>().paragraph.clone();
+                        frames.lock().unwrap().destination = Some(FlightFrame {
+                            rect: dest, progress: t, radius: self.radius,
+                            letters: paragraph, text_offset: words.position() - body.position(), ink: *ink,
+                        });
+                        return;
+                    }
                 } else {
                     let k = bezier(0.18,0.75,0.25,1.0,t);
                     let start = Rectangle {x:body.x,y:viewport.y+viewport.height-46.0,width:58.0,height:34.0};

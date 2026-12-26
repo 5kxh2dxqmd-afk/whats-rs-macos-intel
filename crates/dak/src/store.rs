@@ -133,7 +133,7 @@ pub struct MessageRow {
 
 impl MessageRow {
     /// Shown as a picture, which is what an album is made of.
-    pub fn pictured(&self) -> bool { matches!(self.kind.as_str(), "image" | "video") }
+    pub fn pictured(&self) -> bool { matches!(self.kind.as_str(), "image" | "video" | "gif") }
 }
 
 /// A message that matches a search in its chat.

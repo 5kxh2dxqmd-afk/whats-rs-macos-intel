@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1;
 
 export type Kind =
   | 'text' | 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker'
-  | 'location' | 'contact' | 'poll' | 'deleted' | 'viewOnce' | 'album' | 'unsupported' | 'system';
+  | 'location' | 'contact' | 'poll' | 'deleted' | 'viewOnce' | 'album' | 'unsupported' | 'system' | 'gif';
 
 /** Status: 0 failed, 1 sending, 2 sent, 3 delivered, 4 read. */
 export type Status = 0 | 1 | 2 | 3 | 4;

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 import type { WASocket } from 'baileys';
 import { Store } from '../src/store.ts';
 import { WhatsApp } from '../src/wa.ts';
+import { body } from '../src/convert.ts';
 
 const ME = '919800000009@s.whatsapp.net';
 const PEER = '919800000011@s.whatsapp.net';
@@ -107,6 +108,14 @@ test('only selected current participants receive mention metadata', async () => 
   await wa.send({ ...message, mentions: [PEER, PEER] });
   assert.deepEqual(sock.calls.at(-1)[2].mentions, [PEER]);
   await assert.rejects(wa.send({ ...message, text: '@919800000012', mentions: [OTHER] }), /invalid group/);
+});
+
+test('WebP attachments use the sticker transport and GIF messages retain their kind', async () => {
+  await wa.sendFile({ chat: PEER, id: 'sticker', path: 'hello.webp' });
+  assert.deepEqual(sock.calls.at(-1)[2], { sticker: { url: 'hello.webp' } });
+  const videoMessage = { mimetype: 'video/mp4' };
+  assert.equal(body({ videoMessage: { ...videoMessage, gifPlayback: true } })?.kind, 'gif');
+  assert.equal(body({ videoMessage })?.kind, 'video');
 });
 
 test('recordings use PTT, ordinary files remain documents', async () => {

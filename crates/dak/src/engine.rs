@@ -695,6 +695,8 @@ impl Engine {
                 let kind = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
                     Some("jpg" | "jpeg" | "png") => "image",
                     Some("mp4") => "video",
+                    Some("gif") => "gif",
+                    Some("webp") => "sticker",
                     _ => "document",
                 };
                 self.queue(Waiting { chat, id: message_id(), text: String::new(), quote: None, path: Some(path.to_string_lossy().into_owned()), fresh: false, mentions: vec![], voice: false }, kind);
