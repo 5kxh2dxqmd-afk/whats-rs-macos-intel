@@ -52,11 +52,14 @@ const call = async (method: Method, params: never): Promise<unknown> => {
       ready = true;
       queueMicrotask(flush);
       return { protocol: PROTOCOL_VERSION, store: store.id, bridge: BRIDGE_VERSION, baileys: BAILEYS_VERSION, node: process.versions.node };
-    case 'ack':
-      acked = Math.max(acked, (params as { seq: number }).seq);
+    case 'ack': {
+      const seq = (params as { seq?: unknown } | null | undefined)?.seq;
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) throw new Error('Invalid acknowledgement sequence.');
+      acked = Math.max(acked, seq);
       store.ack(acked);
       flush();
       return null;
+    }
     case 'connect': return wa.connect();
     case 'pair': return wa.pair(params);
     case 'send': return wa.send(params);
@@ -105,9 +108,12 @@ input.on('line', async line => {
   let id = 0;
   let method = '';
   try {
-    const m = JSON.parse(line) as { id: number; method: Method; params: never };
+    const parsed: unknown = JSON.parse(line);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid request: expected a JSON object.');
+    const m = parsed as { id: number; method: Method; params: never };
     id = m.id;
     method = m.method;
+    if (typeof method !== 'string') throw new Error('Invalid request: method must be a string.');
     write({ id, ok: (await call(m.method, m.params ?? ({} as never))) ?? null });
   } catch (e) {
     log('warn', `${method} failed`, e);
