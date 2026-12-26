@@ -127,6 +127,8 @@ export class CallCenter {
   /** Offers whose accept() is in flight, and the ones the app hung up meanwhile. */
   #accepting = new Set<string>();
   #abandoned = new Set<string>();
+  /** An outgoing place()/joinLink() is in flight before its call is tracked. */
+  #starting = false;
   #destroyed = false;
 
   constructor(manager: CallManagerLike, options: CallCenterOptions) {
@@ -150,7 +152,7 @@ export class CallCenter {
       void offer.reject().catch(error => log('warn', 'rejecting call after shutdown', error));
       return;
     }
-    if (this.#calls.size || this.#offers.size) {
+    if (this.#calls.size || this.#offers.size || this.#starting) {
       // One call at a time, like the app's call screen. Declining here also signals busy to the caller.
       void offer.reject().catch(error => log('warn', 'rejecting call while busy', error));
       return;
@@ -218,65 +220,103 @@ export class CallCenter {
 
   async place({ chat, video }: { chat: string; video: boolean }): Promise<{ id: string }> {
     if (this.#destroyed) throw new Error('Calls are not available right now.');
-    if (this.#calls.size || this.#offers.size) throw new Error('You are already in a call.');
-    const plan = await this.#prepare(video);
-    if (this.#calls.size || this.#offers.size) throw new Error('You are already in a call.');
-    let call: VoipCall;
+    if (this.#calls.size || this.#offers.size || this.#starting) throw new Error('You are already in a call.');
+    this.#starting = true;
     try {
-      call = chat.endsWith('@g.us')
-        ? await this.#manager.placeGroupCall(chat, { video })
-        : await this.#manager.place(chat, { video });
-    } catch (error) {
-      throw callError(error, 'Could not start the call. Check your connection and try again.');
+      let plan: MediaPlan;
+      try {
+        plan = await this.#prepare(video);
+      } catch (error) {
+        if (this.#destroyed) throw new Error('Calls are not available right now.');
+        throw error;
+      }
+      if (this.#destroyed) throw new Error('Calls are not available right now.');
+      if (this.#calls.size || this.#offers.size) throw new Error('You are already in a call.');
+      let call: VoipCall;
+      try {
+        call = chat.endsWith('@g.us')
+          ? await this.#manager.placeGroupCall(chat, { video })
+          : await this.#manager.place(chat, { video });
+      } catch (error) {
+        if (this.#destroyed) throw new Error('Calls are not available right now.');
+        throw callError(error, 'Could not start the call. Check your connection and try again.');
+      }
+      if (this.#destroyed || this.#calls.size || this.#offers.size) {
+        const unavailable = this.#destroyed;
+        await call.hangup().catch(error => log('warn', 'hanging up call placed during shutdown', error));
+        if (unavailable) throw new Error('Calls are not available right now.');
+        throw new Error('You are already in a call.');
+      }
+      const phase = phaseOf(call.status);
+      const info: CallInfo = {
+        id: call.id,
+        chat,
+        direction: 'outgoing',
+        group: call.isGroup,
+        video,
+        videoOn: call.videoEnabled,
+        muted: call.muted,
+        phase,
+        ...(phase === 'active' ? { since: this.#now() } : {}),
+      };
+      const tracked = this.#track(call, info);
+      this.#emitCall(tracked);
+      this.#startMedia(tracked, plan, video);
+      return { id: call.id };
+    } finally {
+      this.#starting = false;
     }
-    const phase = phaseOf(call.status);
-    const info: CallInfo = {
-      id: call.id,
-      chat,
-      direction: 'outgoing',
-      group: call.isGroup,
-      video,
-      videoOn: call.videoEnabled,
-      muted: call.muted,
-      phase,
-      ...(phase === 'active' ? { since: this.#now() } : {}),
-    };
-    const tracked = this.#track(call, info);
-    this.#emitCall(tracked);
-    this.#startMedia(tracked, plan, video);
-    return { id: call.id };
   }
 
   /** Joins a WhatsApp call link. `video` sends our camera; the link itself decides audio vs video. */
   async joinLink({ link, video }: { link: string; video: boolean }): Promise<{ id: string }> {
     if (this.#destroyed) throw new Error('Calls are not available right now.');
-    if (this.#calls.size || this.#offers.size) throw new Error('You are already in a call.');
+    if (this.#calls.size || this.#offers.size || this.#starting) throw new Error('You are already in a call.');
     const clean = link.trim();
     if (!clean) throw new Error('Paste a WhatsApp call link first.');
-    const plan = await this.#prepare(video);
-    if (this.#calls.size || this.#offers.size) throw new Error('You are already in a call.');
-    let call: VoipCall;
+    this.#starting = true;
     try {
-      call = await this.#manager.joinCallLink(clean, { video });
-    } catch (error) {
-      throw callError(error, 'Could not join the call link. Check that it is a valid WhatsApp call link and try again.');
+      let plan: MediaPlan;
+      try {
+        plan = await this.#prepare(video);
+      } catch (error) {
+        if (this.#destroyed) throw new Error('Calls are not available right now.');
+        throw error;
+      }
+      if (this.#destroyed) throw new Error('Calls are not available right now.');
+      if (this.#calls.size || this.#offers.size) throw new Error('You are already in a call.');
+      let call: VoipCall;
+      try {
+        call = await this.#manager.joinCallLink(clean, { video });
+      } catch (error) {
+        if (this.#destroyed) throw new Error('Calls are not available right now.');
+        throw callError(error, 'Could not join the call link. Check that it is a valid WhatsApp call link and try again.');
+      }
+      if (this.#destroyed || this.#calls.size || this.#offers.size) {
+        const unavailable = this.#destroyed;
+        await call.hangup().catch(error => log('warn', 'hanging up call link joined during shutdown', error));
+        if (unavailable) throw new Error('Calls are not available right now.');
+        throw new Error('You are already in a call.');
+      }
+      const phase = phaseOf(call.status);
+      const info: CallInfo = {
+        id: call.id,
+        direction: 'outgoing',
+        group: true,
+        video: linkWantsVideo(clean) || video,
+        videoOn: call.videoEnabled,
+        muted: call.muted,
+        phase,
+        name: 'Call link',
+        ...(phase === 'active' ? { since: this.#now() } : {}),
+      };
+      const tracked = this.#track(call, info);
+      this.#emitCall(tracked);
+      this.#startMedia(tracked, plan, video);
+      return { id: call.id };
+    } finally {
+      this.#starting = false;
     }
-    const phase = phaseOf(call.status);
-    const info: CallInfo = {
-      id: call.id,
-      direction: 'outgoing',
-      group: true,
-      video: linkWantsVideo(clean) || video,
-      videoOn: call.videoEnabled,
-      muted: call.muted,
-      phase,
-      name: 'Call link',
-      ...(phase === 'active' ? { since: this.#now() } : {}),
-    };
-    const tracked = this.#track(call, info);
-    this.#emitCall(tracked);
-    this.#startMedia(tracked, plan, video);
-    return { id: call.id };
   }
 
   async answer({ id, video }: { id: string; video: boolean }): Promise<null> {
@@ -452,10 +492,18 @@ export class CallCenter {
   async destroy(): Promise<void> {
     if (this.#destroyed) return;
     this.#destroyed = true;
-    for (const tracked of this.#calls.values()) {
+    const calls = [...this.#calls.values()];
+    for (const tracked of calls) {
       try { tracked.media?.destroy(); } catch {}
       tracked.media = undefined;
     }
+    await Promise.all(calls.map(async tracked => {
+      try {
+        await tracked.call.hangup();
+      } catch (error) {
+        log('warn', 'hanging up call during shutdown', error);
+      }
+    }));
     this.#calls.clear();
     this.#offers.clear();
     try { await this.#manager.destroy(); } catch (error) { log('warn', 'destroying call manager', error); }
