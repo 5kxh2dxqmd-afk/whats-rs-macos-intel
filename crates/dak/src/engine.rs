@@ -1,6 +1,6 @@
 //! Runs the bridge as a child process and keeps it running. Owns all writes to
 //! the store. The interface sends `Command`s and receives `Update`s.
-use crate::protocol::{self, Event, Hello, Line, Link};
+use crate::protocol::{self, CallPhase, Event, Hello, Line, Link};
 use crate::store::{Changes, Flag, Store, Waiting};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +15,9 @@ use tokio::time::{Instant, sleep_until};
 
 #[derive(Debug, Clone)]
 pub enum Command {
-    Send { chat: String, text: String, quote: Option<String> },
+    Send { chat: String, text: String, quote: Option<String>, mentions: Vec<String> },
+    EditText { chat: String, id: String, text: String, mentions: Vec<String> },
+    Voice { chat: String, path: PathBuf },
     SendFile { chat: String, path: PathBuf },
     Retry { chat: String, id: String },
     Read { chat: String },
@@ -25,6 +27,10 @@ pub enum Command {
     Pin { chat: String, id: String, pinned: bool },
     Remove { chat: String, id: String, everyone: bool },
     Typing { chat: String, active: bool },
+    /// Our own availability, driven by window focus.
+    Presence { online: bool },
+    /// Chats whose presence and typing updates we want to receive.
+    Watch { chats: Vec<String> },
     Download { chat: String, id: String },
     ProfilePhoto { chat: String },
     /// Asks for the large version of a profile photo.
@@ -36,6 +42,13 @@ pub enum Command {
     DeleteChat { chat: String },
     Leave { chat: String },
     CallLink { chat: String, video: bool },
+    Call { chat: String, video: bool },
+    JoinCall { link: String, video: bool },
+    Answer { id: String, video: bool },
+    Decline { id: String },
+    Hangup { id: String },
+    MuteCall { id: String, muted: bool },
+    VideoCall { id: String, on: bool },
     /// Asks for our own profile and privacy choices; the next ones change them.
     Account,
     Privacy { name: &'static str, value: String },
@@ -56,11 +69,24 @@ pub enum Update {
     Changed { chats: bool, in_chats: Vec<String>, merged: Vec<(String, String)> },
     Notify { chat: String, id: String },
     History(f64),
-    Typing { chat: String, active: bool },
+    /// Someone in the chat is online, typing, or both, plus when they were last seen.
+    Presence { chat: String, online: bool, typing: bool, last_seen: Option<i64> },
+    Activity { chat: String, recording: bool, participant: Option<String> },
+    PhotoChanged { chat: String, removed: bool },
+    /// A new message from someone else arrived; their typing indicator must end
+    /// even if WhatsApp's paused update was lost.
+    TypingEnded { chat: String },
+    Arrival { chat: String, id: String, sender: Option<String>, outgoing: bool },
     PairCode(Result<String, String>),
     DownloadFailed { id: String },
     /// A new call link that was asked for in this chat.
     CallLink { chat: String, url: String },
+    /// A call appeared, changed, or ended.
+    Call(crate::protocol::CallInfo),
+    /// One JPEG frame: our camera's self-view when `local`, otherwise the other side's video.
+    CallFrame { id: String, jpeg: Vec<u8>, local: bool },
+    /// The bridge went away while a call was up.
+    CallLost,
     /// The bridge answered a profile photo lookup. `path` is `None` when the
     /// chat has no photo; the interface remembers that so it is not asked again.
     ProfilePhoto { chat: String, path: Option<String> },
@@ -97,16 +123,22 @@ pub struct Config {
 }
 
 impl Config {
-    /// The installed layout first, then the source tree.
+    /// The embedded runtime of a release build first, then an unpacked layout
+    /// beside the executable, then the source tree.
     pub fn locate(data: PathBuf) -> Self {
-        let exe = std::env::current_exe().unwrap_or_default();
-        let here = exe.parent().unwrap_or(Path::new("."));
-        let node = if cfg!(windows) { "node.exe" } else { "node" };
-        let bundled = here.join("runtime").join(node);
         let given = |k| std::env::var_os(k).map(PathBuf::from);
-        let program = if bundled.exists() { bundled } else { PathBuf::from(node) };
-        let installed = here.join("bridge").join("bridge.mjs");
-        let script = if installed.exists() { installed } else { PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../bridge/dist/bridge.mjs")) };
+        let node = if cfg!(windows) { "node.exe" } else { "node" };
+        let (program, script) = if let Some(runtime) = crate::bundle::materialize(&data) {
+            (runtime.node, runtime.bridge)
+        } else {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let here = exe.parent().unwrap_or(Path::new("."));
+            let bundled = here.join("runtime").join(node);
+            let program = if bundled.exists() { bundled } else { PathBuf::from(node) };
+            let installed = here.join("bridge").join("bridge.mjs");
+            let script = if installed.exists() { installed } else { PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../bridge/dist/bridge.mjs")) };
+            (program, script)
+        };
         let script = given("DAK_BRIDGE").unwrap_or(script);
         // Smallest footprint measured; see docs/PERFORMANCE.md.
         let args = ["--max-semi-space-size=1", "--optimize-for-size", "--max-old-space-size=256", "--no-warnings"].map(String::from).into_iter().chain([script.to_string_lossy().into_owned(), data.to_string_lossy().into_owned()]).collect();
@@ -124,6 +156,7 @@ enum Asked {
     Photo { chat: String },
     FullPhoto { chat: String },
     CallLink { chat: String },
+    Call(&'static str),
     Account,
     /// A change to the account, which is read again either way.
     Change(&'static str),
@@ -155,6 +188,8 @@ struct Engine {
     flush_at: Option<Instant>,
     start_at: Option<Instant>,
     backoff: Duration,
+    /// True between a live call event that is not ended and its ended event (or a lost bridge).
+    calling: bool,
 }
 
 pub fn now() -> i64 {
@@ -201,7 +236,7 @@ pub fn run(config: Config, store: Store, ui: UnboundedSender<Update>, commands: 
     let backoff = config.first_backoff;
     let engine = Engine {
         config, store, ui, bridge: None, asked: HashMap::new(), next: 1, link: Link::Connecting, busy: HashSet::new(), reading: HashSet::new(),
-        changes: Changes::default(), flush_at: None, start_at: Some(Instant::now()), backoff,
+        changes: Changes::default(), flush_at: None, start_at: Some(Instant::now()), backoff, calling: false,
     };
     runtime.block_on(engine.main(commands));
 }
@@ -249,7 +284,7 @@ impl Engine {
 
     /// The store failing means a full or broken disk. Say so and stop taking events, so none are lost.
     fn stored<T>(&self, r: crate::store::Result<T>) -> Option<T> {
-        r.map_err(|e| self.tell(Update::Problem(format!("Dak could not save to disk: {e}")))).ok()
+        r.map_err(|e| self.tell(Update::Problem(format!("whats-rs could not save to disk: {e}")))).ok()
     }
 
     // --- process --------------------------------------------------------------
@@ -263,7 +298,7 @@ impl Engine {
         let mut child = match p.spawn() {
             Ok(c) => c,
             Err(e) => {
-                self.tell(Update::Problem(format!("Dak could not start its connection service: {e}")));
+                self.tell(Update::Problem(format!("whats-rs could not start its connection service: {e}")));
                 return self.again();
             }
         };
@@ -304,6 +339,10 @@ impl Engine {
         self.set_link(Link::Offline, None);
         for (_, (asked, _)) in std::mem::take(&mut self.asked) {
             self.failed(asked, "offline");
+        }
+        if self.calling {
+            self.calling = false;
+            self.tell(Update::CallLost);
         }
         self.again();
     }
@@ -357,6 +396,22 @@ impl Engine {
                 }
             }
             Ok(Line::Event { seq: Some(seq), event }) => {
+                // A message from the other side ends their typing state. WhatsApp
+                // normally sends a paused update first, but it can be lost; history
+                // replay and our own messages on other devices must not clear a
+                // newer typing state.
+                if let Event::Messages { messages, origin } = &event && *origin != protocol::Origin::History {
+                    let mut chats: Vec<&str> = Vec::new();
+                    // Group activity is per participant and maintained by the bridge.
+                    for m in messages.iter().filter(|m| !m.from_me && !m.chat.ends_with("@g.us")) {
+                        if !chats.contains(&m.chat.as_str()) {
+                            chats.push(m.chat.as_str());
+                        }
+                    }
+                    for chat in chats {
+                        self.tell(Update::TypingEnded { chat: chat.to_owned() });
+                    }
+                }
                 let applied = self.store.apply(seq, &event, now());
                 if let Some(changes) = self.stored(applied) {
                     self.ask("ack", json!({ "seq": seq }), Asked::Quiet, self.config.patience * 4);
@@ -397,13 +452,24 @@ impl Engine {
                     self.flush_at.get_or_insert(Instant::now());
                 }
                 if state == Link::Unlinked {
+                    if self.calling {
+                        self.calling = false;
+                        self.tell(Update::CallLost);
+                    }
                     // Answers still owed to the old session must not arrive
                     // after the account's avatars have been cleared.
                     self.cancel_photos();
                     self.changes = Changes::default();
                     let wiped = self.store.wipe();
-                    self.stored(wiped);
+                    if self.stored(wiped).is_none() { return; }
+                    for name in ["voice", "media", "toast-images"] {
+                        let path = self.config.data.join(name);
+                        if path.is_dir() && !path.is_symlink() && std::fs::remove_dir_all(path).is_err() {
+                            self.tell(Update::Problem("Could not clear cached media on logout.".into()));
+                        }
+                    }
                     self.busy.clear();
+                    self.reading.clear();
                     self.tell(Update::Wiped);
                     self.set_link(Link::Unlinked, None);
                     return self.ask("connect", json!({}), Asked::Quiet, self.config.patience);
@@ -415,7 +481,29 @@ impl Engine {
                 }
             }
             Event::History { progress } => self.tell(Update::History(progress)),
-            Event::Typing { chat, active } => self.tell(Update::Typing { chat, active }),
+            Event::Presence { chat, online, typing, last_seen, recording, participant } => {
+                self.tell(Update::Presence { chat: chat.clone(), online, typing, last_seen });
+                if typing && (recording || participant.is_some()) {
+                    self.tell(Update::Activity { chat, recording, participant });
+                }
+            }
+            Event::PhotoChanged { chat, removed } => {
+                // A reply for the old picture must not satisfy the next request.
+                self.asked.retain(|_, (asked, _)| !matches!(asked, Asked::Photo { chat: id } | Asked::FullPhoto { chat: id } if id == &chat));
+                self.tell(Update::PhotoChanged { chat, removed });
+            }
+            Event::Call { call } => {
+                self.calling = call.phase != CallPhase::Ended;
+                self.tell(Update::Call(call));
+            }
+            Event::CallVideo { id, jpeg, stream } => {
+                use base64::Engine as _;
+                // A malformed or oversized frame must not take memory or UI down.
+                if jpeg.len() > 2_500_000 { return; }
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(jpeg) {
+                    if !bytes.is_empty() { self.tell(Update::CallFrame { id, jpeg: bytes, local: stream == "local" }); }
+                }
+            }
             _ => {}
         }
     }
@@ -459,6 +547,7 @@ impl Engine {
             Asked::Photo { chat } => self.tell(Update::ProfilePhoto { chat, path: photo_path(&v) }),
             Asked::FullPhoto { chat } => if let Some(path) = photo_path(&v) { self.tell(Update::FullPhoto { chat, path }) },
             Asked::CallLink { chat } => self.tell(Update::CallLink { chat, url: v["url"].as_str().unwrap_or_default().to_owned() }),
+            Asked::Call(_) => {}
             Asked::Account => match serde_json::from_value(v) {
                 Ok(account) => self.tell(Update::Account(account)),
                 Err(_) => self.failed(Asked::Account, "unreadable"),
@@ -488,6 +577,21 @@ impl Engine {
             Asked::Photo { chat } => self.tell(Update::ProfilePhotoFailed { chat }),
             Asked::Pair => self.tell(Update::PairCode(Err(e.to_owned()))),
             Asked::CallLink { .. } => self.failed(Asked::Action("create a call link"), e),
+            Asked::Call(what) => {
+                let lower = e.to_lowercase();
+                let plain = ["This contact", "WhatsApp did not", "Could not", "This call", "Paste a", "That is not"].iter().any(|p| e.starts_with(p))
+                    || ["ffmpeg", "ffplay", "camera", "microphone", "call link"].iter().any(|w| lower.contains(w));
+                let text = if plain {
+                    e.to_owned()
+                } else if temporary(e) {
+                    format!("Could not {what}. Check your connection and try again.")
+                } else if lower.contains("already in a call") {
+                    format!("Could not {what}. You are already in a call.")
+                } else {
+                    format!("Could not {what}. Try again in a moment.")
+                };
+                self.tell(Update::Problem(text));
+            }
             Asked::Account => self.failed(Asked::Action("read your settings"), e),
             // The small one stays in view.
             Asked::FullPhoto { .. } => {}
@@ -505,10 +609,16 @@ impl Engine {
             Asked::Flag { chat, was } => {
                 let saved = self.store.set_flag(&chat, was);
                 self.stored(saved);
-                self.touch(&chat);
+                if matches!(was, Flag::Reminder(_)) {
+                    // Reloading a focused thread would immediately retry the failed clear.
+                    self.changes.absorb(Changes { chats: true, ..Changes::default() });
+                    self.flush_at.get_or_insert(Instant::now());
+                } else {
+                    self.touch(&chat);
+                }
                 self.failed(Asked::Action("change the chat"), e);
             }
-            Asked::Hello if !temporary(e) => self.tell(Update::Problem(format!("The app and its connection service do not match: {e}. Reinstall Dak."))),
+            Asked::Hello if !temporary(e) => self.tell(Update::Problem(format!("The app and its connection service do not match: {e}. Reinstall whats-rs."))),
             Asked::Hello | Asked::Ping | Asked::Quiet => {}
         }
     }
@@ -523,6 +633,9 @@ impl Engine {
         let c = std::mem::take(&mut self.changes);
         if c == Changes::default() {
             return;
+        }
+        for (chat, id, sender) in c.arrivals {
+            self.tell(Update::Arrival { chat, id, sender, outgoing: false });
         }
         self.tell(Update::Changed { chats: c.chats, in_chats: c.in_chats, merged: c.merged });
         for (chat, id) in c.notify {
@@ -544,9 +657,10 @@ impl Engine {
             }
             let asked = Asked::Send { chat: w.chat.clone(), id: w.id.clone() };
             match w.path {
-                Some(path) => self.ask("sendFile", json!({ "chat": w.chat, "id": w.id, "path": path, "caption": w.text, "fresh": w.fresh }), asked, Duration::from_secs(900)),
+                Some(path) => self.ask("sendFile", json!({ "chat": w.chat, "id": w.id, "path": path, "caption": w.text, "fresh": w.fresh, "voice": w.voice }), asked, Duration::from_secs(900)),
                 None => {
                     let mut p = json!({ "chat": w.chat, "id": w.id, "text": w.text, "fresh": w.fresh });
+                    if !w.mentions.is_empty() { p["mentions"] = w.mentions.into(); }
                     if let Some(q) = w.quote {
                         p["quote"] = q.into();
                     }
@@ -571,14 +685,19 @@ impl Engine {
     fn command(&mut self, c: Command) {
         let minute = Duration::from_secs(60);
         match c {
-            Command::Send { chat, text, quote } => self.queue(Waiting { chat, id: message_id(), text, quote, path: None, fresh: false }, "text"),
+            Command::Send { chat, text, quote, mentions } => self.queue(Waiting { chat, id: message_id(), text, quote, path: None, fresh: false, mentions, voice: false }, "text"),
+            Command::EditText { chat, id, text, mentions } => {
+                self.ask("edit", json!({ "chat": chat, "id": id, "text": text, "mentions": mentions }), Asked::Action("edit the message"), minute);
+            }
+            Command::Voice { chat, path } => self.queue(Waiting { chat, id: message_id(), text: String::new(), quote: None,
+                path: Some(path.to_string_lossy().into_owned()), fresh: false, mentions: vec![], voice: true }, "voice"),
             Command::SendFile { chat, path } => {
                 let kind = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
                     Some("jpg" | "jpeg" | "png") => "image",
                     Some("mp4") => "video",
                     _ => "document",
                 };
-                self.queue(Waiting { chat, id: message_id(), text: String::new(), quote: None, path: Some(path.to_string_lossy().into_owned()), fresh: false }, kind);
+                self.queue(Waiting { chat, id: message_id(), text: String::new(), quote: None, path: Some(path.to_string_lossy().into_owned()), fresh: false, mentions: vec![], voice: false }, kind);
             }
             Command::Retry { chat, id } => {
                 let saved = self.store.set_status(&chat, &id, 1);
@@ -588,9 +707,13 @@ impl Engine {
             }
             Command::Read { chat } => {
                 let marked = self.store.mark_read(&chat);
-                if self.stored(marked) == Some(true) {
+                if let Some(previous) = self.stored(marked).filter(|n| *n != 0) {
                     self.touch(&chat);
-                    self.send_receipts();
+                    if previous < 0 {
+                        self.ask("modify", json!({ "chat": chat, "markRead": true }), Asked::Flag { chat, was: Flag::Reminder(true) }, minute);
+                    } else {
+                        self.send_receipts();
+                    }
                 }
             }
             Command::React { chat, id, emoji } => {
@@ -603,6 +726,16 @@ impl Engine {
             Command::Typing { chat, active } => {
                 if self.link == Link::Open {
                     self.ask("typing", json!({ "chat": chat, "active": active }), Asked::Quiet, minute);
+                }
+            }
+            Command::Presence { online } => {
+                if self.link == Link::Open {
+                    self.ask("presence", json!({ "online": online }), Asked::Quiet, minute);
+                }
+            }
+            Command::Watch { chats } => {
+                if self.link == Link::Open && !chats.is_empty() {
+                    self.ask("watch", json!({ "chats": chats }), Asked::Quiet, minute);
                 }
             }
             Command::Download { chat, id } => {
@@ -634,6 +767,7 @@ impl Engine {
                     Flag::Pinned(v) => p["pinned"] = v.into(),
                     Flag::Archived(v) => p["archived"] = v.into(),
                     Flag::MutedUntil(v) => p["mutedUntil"] = v.into(),
+                    Flag::Reminder(v) => p["markRead"] = (!v).into(),
                 }
                 self.ask("modify", p, Asked::Flag { chat, was }, minute);
             }
@@ -643,6 +777,38 @@ impl Engine {
             Command::DeleteChat { chat } => self.ask("deleteChat", json!({ "chat": chat }), Asked::Action("delete the chat"), minute),
             Command::Leave { chat } => self.ask("leave", json!({ "chat": chat }), Asked::Action("exit the group"), minute),
             Command::CallLink { chat, video } => self.ask("callLink", json!({ "video": video }), Asked::CallLink { chat }, minute),
+            Command::Call { chat, video } => self.ask(
+                "call",
+                json!({ "chat": chat, "video": video }),
+                Asked::Call("start the call"),
+                Duration::from_secs(45),
+            ),
+            Command::JoinCall { link, video } => self.ask(
+                "joinCall",
+                json!({ "link": link, "video": video }),
+                Asked::Call("join the call link"),
+                Duration::from_secs(45),
+            ),
+            Command::Answer { id, video } => self.ask(
+                "answer",
+                json!({ "id": id, "video": video }),
+                Asked::Call("answer the call"),
+                Duration::from_secs(45),
+            ),
+            Command::Decline { id } => self.ask("decline", json!({ "id": id }), Asked::Call("decline the call"), minute),
+            Command::Hangup { id } => self.ask("hangup", json!({ "id": id }), Asked::Call("end the call"), minute),
+            Command::MuteCall { id, muted } => self.ask(
+                "callMute",
+                json!({ "id": id, "muted": muted }),
+                Asked::Call("change mute"),
+                minute,
+            ),
+            Command::VideoCall { id, on } => self.ask(
+                "callVideo",
+                json!({ "id": id, "on": on }),
+                Asked::Call(if on { "turn on the camera" } else { "turn off the video" }),
+                Duration::from_secs(45),
+            ),
             Command::Account => if self.link == Link::Open { self.ask("account", json!({}), Asked::Account, minute) },
             Command::Privacy { name, value } => self.ask("setPrivacy", json!({ "name": name, "value": value }), Asked::Change("change this setting"), minute),
             Command::Timer { seconds } => self.ask("setTimer", json!({ "seconds": seconds }), Asked::Change("change the message timer"), minute),
@@ -676,7 +842,8 @@ impl Engine {
 
     fn queue(&mut self, w: Waiting, kind: &str) {
         let queued = self.store.queue(&w, kind, now());
-        self.stored(queued);
+        if self.stored(queued).is_none() { return; }
+        self.tell(Update::Arrival { chat: w.chat.clone(), id: w.id.clone(), sender: None, outgoing: true });
         self.touch(&w.chat);
         self.pump();
     }

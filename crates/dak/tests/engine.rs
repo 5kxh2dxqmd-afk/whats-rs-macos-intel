@@ -1,6 +1,6 @@
 //! The supervisor against a bridge that crashes, hangs and talks nonsense.
 use dak::engine::{self, Command, Config, Update};
-use dak::protocol::Link;
+use dak::protocol::{CallPhase, Link};
 use dak::store::Store;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -60,7 +60,7 @@ impl Rig {
         }
     }
     fn send(&self, text: &str) {
-        self.commands.send(Command::Send { chat: CHAT.into(), text: text.into(), quote: None }).unwrap();
+        self.commands.send(Command::Send { chat: CHAT.into(), text: text.into(), quote: None, mentions: vec![] }).unwrap();
     }
     fn calls(&self, method: &str) -> Vec<serde_json::Value> {
         let all = std::fs::read_to_string(self.dir.path().join("calls")).unwrap();
@@ -107,6 +107,22 @@ fn a_crash_while_sending_loses_nothing_and_repeats_the_same_id() {
 }
 
 #[test]
+fn a_voice_note_retries_as_ptt_with_the_same_id_after_a_crash() {
+    let mut r = rig("crash");
+    r.open();
+    let path = r.dir.path().join("note.ogg");
+    std::fs::write(&path, b"synthetic").unwrap();
+    r.commands.send(Command::Voice {chat:CHAT.into(), path}).unwrap();
+    r.until("offline", |u| matches!(u, Update::Link { state: Link::Offline, .. }));
+    r.settles("", 2);
+    r.stop();
+    let sent = r.calls("sendFile");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["id"], sent[1]["id"]);
+    assert_eq!(sent[1]["voice"], true);
+}
+
+#[test]
 fn a_bridge_that_hangs_is_replaced() {
     let mut r = rig("hang");
     r.open();
@@ -136,4 +152,70 @@ fn a_missing_runtime_is_reported() {
     assert!(matches!(updates.blocking_recv(), Some(Update::Problem(_))));
     drop(commands);
     t.join().unwrap();
+}
+
+#[test]
+fn calls_flow_through_the_bridge_with_state_and_video_frames() {
+    let mut r = rig("good");
+    r.open();
+    r.commands.send(Command::Call { chat: CHAT.into(), video: true }).unwrap();
+    r.until("offering call", |u| matches!(u, Update::Call(c) if c.id == "C1" && c.phase == CallPhase::Offering && c.video && c.video_on));
+    r.until("remote call frame", |u| matches!(u, Update::CallFrame { id, jpeg, local: false } if id == "C1" && jpeg == &[1, 2, 3]));
+    r.until("local self-view frame", |u| matches!(u, Update::CallFrame { id, jpeg, local: true } if id == "C1" && jpeg == &[4, 5]));
+
+    r.commands.send(Command::MuteCall { id: "C1".into(), muted: true }).unwrap();
+    r.until("muted call", |u| matches!(u, Update::Call(c) if c.id == "C1" && c.muted));
+
+    r.commands.send(Command::VideoCall { id: "C1".into(), on: false }).unwrap();
+    r.until("camera off", |u| matches!(u, Update::Call(c) if c.id == "C1" && !c.video_on));
+
+    r.commands.send(Command::Hangup { id: "C1".into() }).unwrap();
+    r.until("ended call", |u| matches!(u, Update::Call(c) if c.id == "C1" && c.phase == CallPhase::Ended && c.reason.as_deref() == Some("local")));
+
+    r.commands.send(Command::Call { chat: "fail".into(), video: false }).unwrap();
+    r.until("call error", |u| matches!(u, Update::Problem(p) if p.contains("No microphone was found for calls")));
+
+    r.commands.send(Command::JoinCall { link: "https://call.whatsapp.com/video/ABC".into(), video: true }).unwrap();
+    r.until("waiting call link", |u| matches!(u, Update::Call(c) if c.id == "J1" && c.phase == CallPhase::Waiting && c.video));
+    r.commands.send(Command::JoinCall { link: "https://call.whatsapp.com/video/fail".into(), video: false }).unwrap();
+    r.until("link error", |u| matches!(u, Update::Problem(p) if p.starts_with("Could not join the call link.")));
+    r.stop();
+
+    let calls = r.calls("call");
+    assert_eq!(calls[0]["chat"], CHAT);
+    assert_eq!(calls[0]["video"], true);
+    assert_eq!(calls[1]["chat"], "fail");
+    assert_eq!(r.calls("joinCall")[0]["link"], "https://call.whatsapp.com/video/ABC");
+    assert_eq!(r.calls("joinCall")[0]["video"], true);
+    assert_eq!(r.calls("callMute")[0]["muted"], true);
+    assert_eq!(r.calls("callVideo")[0]["on"], false);
+    assert_eq!(r.calls("hangup")[0]["id"], "C1");
+}
+
+#[test]
+fn a_bridge_lost_mid_call_reports_the_call_lost() {
+    let mut r = rig("good");
+    r.open();
+    r.commands.send(Command::Call { chat: "crash".into(), video: false }).unwrap();
+    r.until("offering call", |u| matches!(u, Update::Call(c) if c.id == "C9" && c.phase == CallPhase::Offering));
+    r.until("call lost", |u| matches!(u, Update::CallLost));
+    r.stop();
+}
+
+#[test]
+fn presence_and_watches_flow_through_the_bridge() {
+    let mut r = rig("good");
+    r.open();
+    r.commands.send(Command::Presence { online: true }).unwrap();
+    r.commands.send(Command::Watch { chats: vec![CHAT.into()] }).unwrap();
+    r.until("presence update", |u| matches!(u, Update::Presence { chat, online: true, typing: true, .. } if chat == CHAT));
+    r.until("typing ended by the message", |u| matches!(u, Update::TypingEnded { chat } if chat == CHAT));
+    let end = Instant::now() + Duration::from_secs(20);
+    while r.calls("presence").is_empty() || r.calls("watch").is_empty() {
+        assert!(Instant::now() < end, "presence or watch never reached the bridge");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(r.calls("presence")[0]["online"], true);
+    assert_eq!(r.calls("watch")[0]["chats"][0], CHAT);
+    r.stop();
 }

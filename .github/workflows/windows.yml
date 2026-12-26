@@ -2,6 +2,7 @@ name: Windows
 on:
   push:
     branches: [main, ui]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -28,10 +29,25 @@ jobs:
       - run: npm run test:live
         working-directory: bridge
       - run: cargo test --locked
-      - run: cargo build --locked --release
       - run: ./packaging/package.ps1
+      - run: ./packaging/smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Dak-Windows-x64
-          path: dist/Dak-Windows-x64.zip
+          name: whats-rs-windows-x64
+          path: dist/whats-rs.exe
           if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: whats-rs-windows-x64
+          path: dist
+      - run: gh release create "${{ github.ref_name }}" dist/whats-rs.exe --title "whats-rs ${{ github.ref_name }}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

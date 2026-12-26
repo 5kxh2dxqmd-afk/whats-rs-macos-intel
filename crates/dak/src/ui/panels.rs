@@ -219,6 +219,8 @@ impl App {
         self.screen = Screen::Chats;
         self.turn = None;
         self.list_y = 0.0;
+        self.sync_platform_call();
+        self.share_presence();
         Task::batch([task, operation::focus(PASSWORD)])
     }
 
@@ -235,8 +237,9 @@ impl App {
     /// Whether this may happen behind the lock.
     pub fn allowed(&self, m: &M) -> bool {
         !self.side.locked
-            || matches!(m, M::Engine(_) | M::Window(_) | M::CloseWindow(_) | M::Resized(..) | M::Focus(_) | M::Closed | M::Turned | M::NoteDue(_) | M::Dismiss | M::Settled(_) | M::System(_) | M::LogOut | M::AvatarDecoded { .. })
+            || matches!(m, M::Engine(_) | M::ServiceTick | M::Window(_) | M::CloseWindow(_) | M::Resized(..) | M::Focus(_) | M::Closed | M::Turned | M::NoteDue(_) | M::Dismiss | M::Settled(_) | M::System(_) | M::LogOut | M::AvatarDecoded { .. })
             || matches!(m, M::StillDown { .. } | M::Menu(None | Some(Menu::LogOut)) | M::Panel(Do::Type(Field::Password, _) | Do::Unlock))
+            || matches!(m, M::Call(_) | M::CallTick | M::CallDismiss(_) | M::PresenceTick | M::PresenceRefresh)
     }
 
     pub fn panel(&mut self, act: Do) -> Task<M> {
@@ -293,7 +296,7 @@ impl App {
             ); }
             Do::Photo(Some(from)) => return Task::perform(async move { tokio::task::spawn_blocking(move || square_photo(&from)).await.ok().flatten() }, |p| M::Panel(Do::PhotoReady(p))),
             Do::Photo(None) => {}
-            Do::PhotoReady(None) => self.problem = Some("Dak could not read that picture.".into()),
+            Do::PhotoReady(None) => self.problem = Some("whats-rs could not read that picture.".into()),
             Do::PhotoReady(Some(path)) => {
                 if let Some(me) = self.side.me.clone() {
                     self.avatars.missing.remove(&me);
@@ -359,7 +362,7 @@ impl App {
                 if one.chars().count() < 6 { self.side.wrong = Some("Use at least 6 characters"); return Task::none(); }
                 if one != two { self.side.wrong = Some("The passwords are not the same"); return Task::none(); }
                 let seal = sealed(&one);
-                if seal.as_ref().is_none_or(|s| self.store.set_meta(LOCK, s).is_err()) { self.side.wrong = Some("Dak could not save the password"); return Task::none(); }
+                if seal.as_ref().is_none_or(|s| self.store.set_meta(LOCK, s).is_err()) { self.side.wrong = Some("whats-rs could not save the password"); return Task::none(); }
                 self.side.lock = seal;
                 self.side.typed.clear();
             }
@@ -377,6 +380,9 @@ impl App {
                     self.side.wrong = Some("Wrong password");
                 }
                 self.side.typed.clear();
+                self.sync_platform_call();
+                self.share_presence();
+                self.watch_presence();
                 return self.pump_avatars();
             }
             Do::Unblock(chat) => {
@@ -705,7 +711,7 @@ fn you(a: &App, page: Page) -> Element<'_> {
             let pass = |hint, f, m: Do| input(p, hint, s.typed(f), f).secure(true).on_submit(M::Panel(m));
             let mut c = if s.lock.is_some() {
                 column![
-                    body("Dak asks for your password when it starts, and after 15 minutes in the background.", p.ink_muted),
+                    body("whats-rs asks for your password when it starts, and after 15 minutes in the background.", p.ink_muted),
                     primary(p, "Lock now", Some(act(Do::Lock))),
                     strong("Turn off app lock", p.ink_muted),
                     pass("Your password", Field::Password, Do::DropLock).id(PASSWORD),
@@ -713,7 +719,7 @@ fn you(a: &App, page: Page) -> Element<'_> {
                 ]
             } else {
                 column![
-                    body("Asks for a password when Dak starts, and after 15 minutes in the background. If you forget it, you can log out and link Dak again.", p.ink_muted),
+                    body("Asks for a password when whats-rs starts, and after 15 minutes in the background. If you forget it, you can log out and link whats-rs again.", p.ink_muted),
                     pass("New password", Field::Password, Do::SetLock).id(PASSWORD),
                     pass("The same password again", Field::Again, Do::SetLock),
                     primary(p, "Turn on", Some(act(Do::SetLock))),
@@ -751,8 +757,8 @@ fn you(a: &App, page: Page) -> Element<'_> {
         Page::Help => sheet(a, "Help".into(), column![
             entry(p, &icon::help, "WhatsApp Help Centre", "faq.whatsapp.com", M::Browse("https://faq.whatsapp.com".into())),
             entry(p, &icon::shield, "Terms and Privacy Policy", "whatsapp.com/legal", M::Browse("https://www.whatsapp.com/legal".into())),
-            note(p, "Dak is an independent app. It is not made or supported by WhatsApp."),
-            container(meta(format!("Dak {} · Baileys {}", env!("CARGO_PKG_VERSION"), a.baileys), p.ink_muted)).padding([4, 14]),
+            note(p, "whats-rs is an independent app. It is not made or supported by WhatsApp."),
+            container(meta(format!("whats-rs {} · Baileys {}", env!("CARGO_PKG_VERSION"), a.baileys), p.ink_muted)).padding([4, 14]),
         ].spacing(2)),
     }
 }
@@ -917,7 +923,7 @@ pub fn locked(a: &App) -> Element<'_> {
     let p = a.p;
     let mut c = column![
         boxed(draw(&icon::lock, 32.0, p.accent), p.accent_soft, 36.0).center(72),
-        title("Dak is locked", p.ink),
+        title("whats-rs is locked", p.ink),
         input(p, "Password", a.side.typed(Field::Password), Field::Password).id(PASSWORD).secure(true).on_submit(M::Panel(Do::Unlock)).width(280),
         primary(p, "Unlock", Some(M::Panel(Do::Unlock))),
     ]
@@ -947,11 +953,12 @@ pub fn photo_head<'a>(a: &'a App, id: &'a str) -> Element<'a> {
 }
 
 /// The menu behind the list's three dots.
-pub fn app_menu() -> [Option<(&'static Icon, &'static str, M)>; 8] {
+pub fn app_menu() -> [Option<(&'static Icon, &'static str, M)>; 9] {
     [
         Some((&icon::add, "New group", M::Go(Screen::NewGroup))),
         Some((&icon::archive, "Archived", M::Filter(Filter::Archived))),
         Some((&icon::star, "Starred messages", M::Go(Screen::Starred))),
+        Some((&icon::phone, "Join call link", M::Menu(Some(Menu::JoinCall)))),
         Some((&icon::checkbox, "Select chats", M::Panel(Do::Select(true)))),
         Some((&icon::delivered, "Mark all as read", M::MarkAllRead)),
         None,

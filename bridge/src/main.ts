@@ -60,6 +60,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'connect': return wa.connect();
     case 'pair': return wa.pair(params);
     case 'send': return wa.send(params);
+    case 'edit': return wa.edit(params);
     case 'sendFile': return wa.sendFile(params);
     case 'react': return wa.react(params);
     case 'forward': return wa.forward(params);
@@ -68,6 +69,8 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'remove': return wa.remove(params);
     case 'read': return wa.read(params);
     case 'typing': return wa.typing(params);
+    case 'presence': return wa.presence(params);
+    case 'watch': return wa.watch(params);
     case 'download': return wa.download(params);
     case 'profilePhoto': return wa.profilePhoto(params);
     case 'fullPhoto': return wa.fullPhoto(params);
@@ -78,6 +81,13 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'deleteChat': return wa.deleteChat(params);
     case 'leave': return wa.leave(params);
     case 'callLink': return wa.callLink(params);
+    case 'call': return wa.call(params);
+    case 'joinCall': return wa.joinCall(params);
+    case 'answer': return wa.answer(params);
+    case 'decline': return wa.decline(params);
+    case 'hangup': return wa.hangup(params);
+    case 'callMute': return wa.callMute(params);
+    case 'callVideo': return wa.callVideo(params);
     case 'account': return wa.account();
     case 'setPrivacy': return wa.setPrivacy(params);
     case 'setTimer': return wa.setTimer(params);

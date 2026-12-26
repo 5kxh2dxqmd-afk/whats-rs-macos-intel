@@ -1,10 +1,12 @@
 use super::theme::Palette;
 use super::bubble::{self, Bubble, Piece, line};
 use super::{Message as M, widgets::*, *};
+use crate::store::{Mention, Pinned};
 use iced::{
     Center, Fill, Right,
-    widget::{button, column, container, image, row, scrollable, stack, text_input},
+    widget::{button, column, container, image, row, scrollable, stack, text, text_input},
 };
+use std::borrow::Cow;
 pub const THREAD: &str = "thread";
 pub const CHATS: &str = "chats";
 pub const LIST_TOP: f32 = 156.;
@@ -19,10 +21,25 @@ pub(super) fn time(ts: i64) -> String {
     }
 }
 
+/// WhatsApp's wording for when someone was last seen, in local time.
+pub fn last_seen(ts: i64) -> String {
+    // Presence timestamps are Unix seconds; tolerate milliseconds from odd bridges.
+    let ts = if ts > 10_000_000_000 { ts / 1000 } else { ts };
+    let Some(d) = chrono::DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&chrono::Local)) else { return String::new() };
+    let clock = d.format("%-I:%M %P");
+    match (chrono::Local::now().date_naive() - d.date_naive()).num_days() {
+        ..=0 => format!("last seen today at {clock}"),
+        1 => format!("last seen yesterday at {clock}"),
+        _ => format!("last seen {} at {clock}", d.format("%d/%m/%Y")),
+    }
+}
+
 pub fn view(a: &App) -> Element<'_> {
     let p = a.p;
     let rail = (iced::Length::Fixed(RAIL_W), p.surface_rail);
-    let main = (Fill, if a.thread.is_some() { p.surface_rail } else { p.ground });
+    // The title bar continues the conversation header's colour, so the two
+    // read as one bar instead of two stacked bands.
+    let main = (Fill, if a.thread.is_some() { p.surface } else { p.ground });
     let under = if !a.linked {
         vec![(Fill, link_ground(p))]
     } else if a.side.locked || matches!(a.menu, Some(Menu::Photo(_))) {
@@ -32,8 +49,10 @@ pub fn view(a: &App) -> Element<'_> {
     } else {
         vec![rail, if a.thread.is_some() && a.screen == Screen::Chats { main } else { (Fill, p.surface) }]
     };
+    // The call screen sits over the app, with notices still readable above it.
+    let call_layer: Element = if a.call.is_some() { call::view(a) } else { gap(0.0, 0.0) };
     // Always a stack, so that a notice coming or going leaves the rest alone.
-    let inside = stack![content(a), a.problem.as_ref().map_or_else(|| gap(0.0, 0.0), |s| toast(a, s)), Element::new(Pointer(a.pointer.clone()))];
+    let inside = stack![content(a), call_layer, a.problem.as_ref().map_or_else(|| gap(0.0, 0.0), |s| toast(a, s)), Element::new(Pointer(a.pointer.clone()))];
     frame::framed(p, a.maximized, under, inside.into())
 }
 
@@ -117,7 +136,7 @@ fn link(a: &App) -> Element<'_> {
     let page = column![
         card,
         row![draw(&icon::lock, 16., p.ink_muted), preview("Your personal messages are end-to-end encrypted", p.ink_muted)].spacing(6).align_y(Center),
-        meta("Dak is an unofficial client. WhatsApp may restrict your account.", p.ink_muted),
+        meta("whats-rs is an unofficial client. WhatsApp may restrict your account.", p.ink_muted),
     ]
     .spacing(18)
     .align_x(Center);
@@ -137,7 +156,7 @@ fn content(a: &App) -> Element<'_> {
         let chats = round(&icon::chat, M::Go(Screen::Chats), matches!(a.screen, Screen::Chats).then_some(p.surface_raised), p.surface_raised, p.ink);
         let rail = boxed(column![chats, iced::widget::Space::new().height(Fill), panels::rail_face(a)].padding(10), p.surface_rail, 0.);
         let content: Element = if a.size.0 >= 800. {
-            stack![row![panels::side(a), thread(a)], frame::Divider { at: a.list_width(), color: p.accent }].into()
+            stack![row![panels::side(a), thread(a)], frame::Divider { at: a.list_width(), color: p.accent, line: p.line }].into()
         } else if a.thread.is_some() && a.screen == Screen::Chats {
             thread(a)
         } else {
@@ -176,7 +195,7 @@ fn content(a: &App) -> Element<'_> {
         // Logging out stays a confirmation, centred over the window.
         Menu::LogOut => {
             let body = MenuBody::dialog()
-                .push(heading("Log out of Dak?", p.ink), 22.0)
+                .push(heading("Log out of whats-rs?", p.ink), 22.0)
                 .item(p, &icon::logout, "Confirm logout", M::LogOut)
                 .item(p, &icon::x, "Cancel", M::Menu(None));
             stack![base, dismiss, container(show.on(body.panel(p), MIDDLE)).center(Fill)].into()
@@ -206,6 +225,7 @@ fn content(a: &App) -> Element<'_> {
             stack![base, dismiss, container(show.on(body.panel(p), MIDDLE)).center(Fill)].into()
         }
         Menu::Photo(id) => stack![base, dismiss, bubble::viewer(panels::photo_head(a, id), a.viewer.clone(), a.viewer_from, p.surface, leaving)].into(),
+        Menu::JoinCall => stack![base, dismiss, container(show.on(join_popup(a), MIDDLE)).center(Fill)].into(),
         // Opened from a chat row's arrow or by right-click, at the pointer.
         Menu::Chat { id } => {
             let Some(c) = a.chat(id) else {
@@ -237,8 +257,10 @@ fn content(a: &App) -> Element<'_> {
                         }),
                     ),
                 );
-            if c.unread > 0 {
+            if c.unread != 0 {
                 body = body.item(p, &icon::delivered, "Mark read", M::MarkRead(id.clone()));
+            } else if c.last.is_some() {
+                body = body.item(p, &icon::delivered, "Mark unread", M::Flag(id.clone(), Flag::Reminder(true)));
             }
             if a.thread.as_ref().is_some_and(|t| &t.chat == id) {
                 body = body.item(p, &icon::x, "Close chat", M::Close);
@@ -268,6 +290,9 @@ fn content(a: &App) -> Element<'_> {
                 return stack![base, dismiss, anchored(top, across(at.x - tray_w / 2.0, tray_w), show.on(react, bubble::POP))].into();
             }
             let mut body = MenuBody::sized(176.0, 8.0, 0.0).item(p, &icon::reply, "Reply", M::Reply(id.clone()));
+            if m.from_me && m.kind == "text" && m.status >= 2 && a.composer.voice.is_none() {
+                body = body.item(p, &icon::edit, "Edit", M::Amend(id.clone()));
+            }
             if !m.text.trim().is_empty() {
                 body = body.item(p, &icon::copy, "Copy", M::Copy(id.clone()));
             }
@@ -410,6 +435,10 @@ fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu, show: &Show) -> Ele
                 .item(p, &icon::info, if group { "Group info" } else { "Contact info" }, open(Menu::Info))
                 .item(p, &icon::search, "Search", open(Menu::Find))
                 .item(p, &icon::checkbox, "Select messages", M::Select(true));
+            if a.access.enabled() {
+                let shared = a.access.scope.as_ref() == Some(&t.chat);
+                body = body.item(p, &icon::info, if shared { "Revoke MCP access" } else { "Allow MCP to read chat" }, M::ToggleAccess);
+            }
             if muted {
                 body = body.item(p, &icon::bell, "Unmute notifications", M::Flag(t.chat.clone(), Flag::MutedUntil(0)));
             } else if !own {
@@ -502,6 +531,8 @@ fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu, show: &Show) -> Ele
                 .push(preview("Anyone with the link can join. It is put in the message bar for you to send.", p.ink_muted), 40.0)
                 .item(p, &icon::link, "Video call link", M::CallLink(true))
                 .item(p, &icon::link, "Voice call link", M::CallLink(false))
+                .rule(p)
+                .item(p, &icon::phone, "Join a call link", open(Menu::JoinCall))
                 .item(p, &icon::x, "Cancel", M::Menu(None)),
         ),
         Menu::Sure(what) => {
@@ -521,6 +552,41 @@ fn chat_popup<'a>(a: &'a App, t: &'a Thread, menu: &'a Menu, show: &Show) -> Ele
         }
         _ => gap(0.0, 0.0),
     }
+}
+
+/// Pasting or picking a WhatsApp call link from anywhere in the app.
+fn join_popup<'a>(a: &'a App) -> Element<'a> {
+    let p = a.p;
+    let parsed = call::call_link_in(&a.join_link);
+    let video = parsed.as_deref().is_some_and(call::link_is_video);
+    let input = text_input("https://call.whatsapp.com/…", &a.join_link).id(JOIN).on_input(M::JoinInput).size(15.0).padding([10, 14]).style(move |_, _| iced::widget::text_input::Style {
+        background: p.surface_raised.into(),
+        border: iced::Border { radius: 14.0.into(), ..iced::Border::default() },
+        icon: p.ink_muted,
+        placeholder: p.ink_muted,
+        value: p.ink,
+        selection: p.selection,
+    });
+    let mut body = MenuBody::sized(380.0, 14.0, 2.0)
+        .push(heading("Join a call link", p.ink), 26.0)
+        .push(preview("Paste a WhatsApp call link to join in whats-rs. Voice links stay voice; video links can join with or without your camera.", p.ink_muted), 44.0)
+        .push(container(input).padding(pad(0.0, 8.0, 4.0, 8.0)), 54.0);
+    if !a.join_link.trim().is_empty() && parsed.is_none() {
+        body = body.push(container(meta("That does not look like a WhatsApp call link.", p.danger)).padding(pad(0.0, 12.0, 0.0, 12.0)), 24.0);
+    }
+    if let Some(link) = parsed {
+        if video {
+            body = body
+                .item(p, &icon::video, "Join with video", M::JoinCall { link: link.clone(), video: true })
+                .item(p, &icon::phone, "Join without video", M::JoinCall { link, video: false });
+        } else {
+            body = body.item(p, &icon::phone, "Join call", M::JoinCall { link, video: false });
+        }
+    } else {
+        let disabled = row![draw(&icon::phone, 20.0, p.ink_muted), preview("Join call", p.ink_muted)].spacing(12).align_y(Center).padding(8);
+        body = body.push(disabled, MENU_ROW);
+    }
+    body.item(p, &icon::x, "Cancel", M::Menu(None)).panel(p)
 }
 
 /// "Muted always", in the largest number the bridge can hold exactly.
@@ -998,6 +1064,92 @@ fn emoji_tray<'a>(p: &'static Palette, mine: &str, pick: impl Fn(&'static str) -
     line.push(button(container(draw(&icon::plus, 20.0, p.ink)).center(EMOJI)).padding(0).on_press(M::MoreReactions).style(flat(None, p.surface_raised, p.ink, EMOJI / 2.0))).into()
 }
 
+/// How a piece of a message's text should be drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seg {
+    Plain,
+    Link,
+    Mention,
+}
+
+/// WhatsApp writes mentions as `@<phone or lid>`. Replace each with the name
+/// the app already knows for that person, keeping the raw `@user` key too.
+fn mention_replacements(mentions: &[Mention]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for m in mentions {
+        let name = m.name.trim();
+        if name.is_empty() || name == "Unknown contact" {
+            continue;
+        }
+        let mut keys = vec![m.user.clone()];
+        if let Some((user, _)) = m.id.split_once('@') && !user.is_empty() && !keys.iter().any(|k| k == user) {
+            keys.push(user.to_owned());
+        }
+        for key in keys {
+            if key.is_empty() {
+                continue;
+            }
+            let needle = format!("@{key}");
+            if !out.iter().any(|(n, _)| n == &needle) {
+                out.push((needle, format!("@{name}")));
+            }
+        }
+    }
+    // Longer placeholders first so a shorter number cannot split a longer one.
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    out
+}
+
+fn plain_segments<'a>(text: &'a str, replacements: &[(String, String)], out: &mut Vec<(Cow<'a, str>, Seg)>) {
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find('@') {
+        let pos = cursor + rel;
+        let before = text[..pos].chars().next_back();
+        if before.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '@')) {
+            let rest = &text[pos..];
+            if let Some((needle, display)) = replacements.iter().find(|(needle, _)| rest.starts_with(needle.as_str())) {
+                let after = rest[needle.len()..].chars().next();
+                if after.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) {
+                    if pos > cursor {
+                        out.push((Cow::Borrowed(&text[cursor..pos]), Seg::Plain));
+                    }
+                    out.push((Cow::Owned(display.clone()), Seg::Mention));
+                    cursor = pos + needle.len();
+                    continue;
+                }
+            }
+        }
+        cursor = pos + 1;
+    }
+    if cursor < text.len() {
+        out.push((Cow::Borrowed(&text[cursor..]), Seg::Plain));
+    }
+}
+
+/// Splits text into plain, link and mention pieces, resolving mention names.
+fn text_segments<'a>(text: &'a str, mentions: &[Mention]) -> Vec<(Cow<'a, str>, Seg)> {
+    let replacements = mention_replacements(mentions);
+    let mut out = Vec::new();
+    for (chunk, link) in web_links(text) {
+        if chunk.is_empty() {
+            continue;
+        }
+        if link {
+            out.push((Cow::Borrowed(chunk), Seg::Link));
+        } else if replacements.is_empty() {
+            out.push((Cow::Borrowed(chunk), Seg::Plain));
+        } else {
+            plain_segments(chunk, &replacements, &mut out);
+        }
+    }
+    out
+}
+
+/// Mention placeholders replaced with names, without link or colour styling.
+fn shown_text(text: &str, mentions: &[Mention]) -> String {
+    text_segments(text, mentions).into_iter().map(|(s, _)| s.into_owned()).collect()
+}
+
 /// Splits text into what is and is not a web address.
 pub(super) fn web_links(text: &str) -> Vec<(&str, bool)> {
     let mut parts = vec![];
@@ -1095,12 +1247,14 @@ pub(super) fn list(a: &App) -> Element<'_> {
         photo: Option<&image::Handle>,
         q: &str,
         tick: Option<Element<'a>>,
+        presence: Presence,
+        typing_label: &'a str,
     ) -> Element<'a> {
         let first = row![
             panels::lit(p, &c.name, q, 16.0, 22.0, p.ink),
             meta(
                 time(c.ts),
-                if c.unread > 0 { p.accent } else { p.ink_muted }
+                if c.unread != 0 { p.accent } else { p.ink_muted }
             ),
         ]
         .spacing(8)
@@ -1110,7 +1264,9 @@ pub(super) fn list(a: &App) -> Element<'_> {
 
         let quiet = |s: std::borrow::Cow<'a, str>, c| line(s, 14.0, 20.0, REGULAR, c);
         let mut lead = row![].spacing(4).align_y(Center).width(Fill);
-        if !c.draft.is_empty() {
+        if presence.typing {
+            lead = lead.push(quiet(typing_label.into(), p.accent));
+        } else if !c.draft.is_empty() {
             let line = c.draft.trim().lines().next().unwrap_or_default();
             lead = lead.push(quiet(format!("Draft: {line}").into(), p.accent));
         } else if let Some(l) = &c.last {
@@ -1149,7 +1305,7 @@ pub(super) fn list(a: &App) -> Element<'_> {
             if c.pinned {
                 side = side.push(draw(&icon::pin, 16.0, p.ink_muted));
             }
-            if c.unread > 0 {
+            if c.unread != 0 {
                 side = side.push(badge(p, c.unread));
             }
             side
@@ -1220,8 +1376,9 @@ pub(super) fn list(a: &App) -> Element<'_> {
                 ..iced::widget::button::Style::default()
             }
         });
+    let wordmark = column![title("WhatsApp", p.accent), tiny("by whats-rs", p.ink_muted)].spacing(0);
     let header = row![
-        title("Dak", p.accent),
+        wordmark,
         container(meta(if a.notice == Notice::Connecting { "Connecting…" } else { "" }, p.ink_muted)).width(Fill).padding(pad(5.0, 0.0, 0.0, 6.0)),
         tool(p, &MORE, M::Menu(Some(Menu::App))),
         new_chat,
@@ -1270,7 +1427,7 @@ pub(super) fn list(a: &App) -> Element<'_> {
     let unread = a
         .chats
         .iter()
-        .filter(|c| c.unread > 0 && !c.archived)
+        .filter(|c| c.unread != 0 && !c.archived)
         .count();
     let groups = a
         .chats
@@ -1343,7 +1500,7 @@ pub(super) fn list(a: &App) -> Element<'_> {
         // highlight; rebuilding a second "hovered" row here was what made
         // sliding between chats lag.
         iced::widget::mouse_area(
-            container(chat_row(p, c, i, active, a.avatar(&c.id), a.search.trim(), panels::tick(a, &c.id)))
+            container(chat_row(p, c, i, active, a.avatar(&c.id), a.search.trim(), panels::tick(a, &c.id), a.presence(&c.id), a.typing_label(&c.id)))
                 .width(Fill)
                 .height(ROW)
                 .align_y(Center),
@@ -1367,10 +1524,13 @@ pub(super) fn list(a: &App) -> Element<'_> {
         .height(LIST_TOP)
         .width(Fill);
     let mut panel = column![top];
+    if let Some(card) = call::list_card(a) {
+        panel = panel.push(card);
+    }
     if a.notice == Notice::Offline {
         let notice = row![
             draw(&icon::alert, 20.0, p.ink_muted),
-            column![strong("No connection", p.ink), meta("Dak keeps trying to reach WhatsApp", p.ink_muted)].spacing(1).width(Fill),
+            column![strong("No connection", p.ink), meta("whats-rs keeps trying to reach WhatsApp", p.ink_muted)].spacing(1).width(Fill),
             button(strong("Retry", p.accent)).padding([6, 12]).on_press(M::Reconnect).style(flat(None, p.surface_raised, p.accent, 16.0)),
         ]
         .spacing(12)
@@ -1411,12 +1571,83 @@ pub(super) fn list(a: &App) -> Element<'_> {
     .into()
 }
 
+/// The preview shown in the pinned bar: mention names resolved, one line.
+fn pin_preview(pin: &Pinned) -> String {
+    let raw = shown_text(pin.text.trim(), &pin.mentions);
+    let mut text = if raw.trim().is_empty() {
+        crate::store::label(&pin.kind).to_owned()
+    } else {
+        raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    if text.chars().count() > 120 {
+        text = text.chars().take(119).collect::<String>();
+        text.push('…');
+    }
+    text
+}
+
+/// The strip below the conversation header listing the pinned message.
+fn pinned_bar<'a>(p: &'static Palette, t: &'a Thread) -> Option<Element<'a>> {
+    let pin = t.pins.get(t.pin_at)?;
+    let mut lead = row![].spacing(8).align_y(Center);
+    if t.pins.len() > 1 {
+        let mut rails = column![].spacing(2).align_x(Center);
+        let active = t.pin_at.min(3);
+        for i in 0..t.pins.len().min(4) {
+            rails = rails.push(boxed(gap(2.0, 8.0), if i == active { p.ink } else { p.line_strong }, 2.0));
+        }
+        lead = lead.push(rails);
+    }
+    lead = lead.push(draw(&icon::pin, 24.0, p.ink_muted));
+
+    let preview = pin_preview(pin);
+    let mut spans = Vec::new();
+    let sender = pin.sender.trim();
+    if !sender.is_empty() {
+        spans.push((Cow::Owned(format!("{sender}: ")), Some(p.ink_muted), None, Some(MEDIUM)));
+    }
+    spans.push((Cow::Owned(preview), Some(p.ink_muted), None, None));
+    let text_box = container(bubble::rich_words(spans, 14.0, 20.0, p.ink_muted)).width(Fill).height(20.0).clip(true);
+
+    Some(
+        button(row![lead, text_box].spacing(18).align_y(Center).width(Fill).height(Fill))
+            .width(Fill)
+            .height(49.0)
+            .padding(pad(0.0, 16.0, 0.0, 16.0))
+            .on_press(M::JumpPinned)
+            .style(move |_, status| {
+                let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(iced::Background::Color(if over { p.surface_raised } else { p.surface_rail })),
+                    text_color: p.ink,
+                    border: iced::Border::default(),
+                    ..button::Style::default()
+                }
+            })
+            .into(),
+    )
+}
+
+/// A centred notice in the timeline, such as "Aarav pinned a message.".
+fn system_notice<'a>(p: &'static Palette, m: &crate::store::MessageRow) -> Element<'a> {
+    let who = if m.from_me || m.sender_name == "You" { "You" } else { m.sender_name.trim() };
+    let line = if who.is_empty() { m.text.clone() } else { format!("{who} {}", m.text) };
+    container(
+        container(text(line).size(12.5).line_height(iced::Pixels(17.0)).color(p.ink_muted))
+            .padding(pad(5.0, 12.0, 6.0, 12.0))
+            .style(move |_| fill(p.surface_rail, 7.5)),
+    )
+    .width(Fill)
+    .center_x(Fill)
+    .into()
+}
+
 fn thread(a: &App) -> Element<'_> {
     let p = a.p;
     let Some(t) = &a.thread else {
         return boxed(
             column![
-                display("Dak", p.ink),
+                display("whats-rs", p.ink),
                 body("Select a chat to start messaging", p.ink_muted)
             ]
             .spacing(10)
@@ -1428,27 +1659,49 @@ fn thread(a: &App) -> Element<'_> {
         .into();
     };
     let who = a.chat(&t.chat).map_or(t.chat.as_str(), |c| &c.name);
-    let mut label = column![line(who, 16.0, 22.0, REGULAR, p.ink)].spacing(1).width(Fill);
-    if t.typing {
-        label = label.push(preview("typing…", p.accent));
+    let presence = a.presence(&t.chat);
+    // WhatsApp Web's conversation header: 64px tall, 40px avatar with a 15px
+    // gap, 16px semibold name on a 21px line, and a 13px muted status on 20px.
+    let mut label = column![line(who, 16.0, 21.0, MEDIUM, p.ink)].spacing(0).width(Fill);
+    let status = |s: String| preview(s, p.ink_muted).size(13.0).line_height(iced::Pixels(20.0));
+    if a.access.scope.as_ref() == Some(&t.chat) {
+        label = label.push(status("MCP read access on · revoke in chat menu".into()));
+    } else if presence.typing {
+        label = label.push(status(a.typing_label(&t.chat).into()));
+    } else if !t.chat.ends_with("@g.us") {
+        if presence.online {
+            label = label.push(status("online".into()));
+        } else if let Some(at) = presence.last_seen {
+            label = label.push(status(last_seen(at)));
+        }
     }
-    let mut head = row![].spacing(10).align_y(Center).width(Fill);
+    let mut head = row![].spacing(8).align_y(Center).width(Fill).height(64.0);
     if a.size.0 < 800.0 {
         head = head.push(tool(p, &icon::x, M::Close));
     }
-    head = head
-        .push(avatar(p, &t.chat, who, 34.0, a.avatar(&t.chat)))
-        .push(label)
-        .push(tool(
-            p,
-            &THREAD_MORE,
-            M::Menu(Some(Menu::Thread)),
-        ));
+    let callable = a.chat(&t.chat).is_some_and(|c| !c.blocked && !c.name.ends_with(" (You)"));
+    head = head.push(
+        row![avatar(p, &t.chat, who, 40.0, a.avatar(&t.chat)), label]
+            .spacing(15)
+            .align_y(Center)
+            .width(Fill),
+    );
+    if callable && a.link == Link::Open {
+        head = head
+            .push(tool(p, &icon::phone, M::StartCall { chat: t.chat.clone(), video: false }))
+            .push(tool(p, &icon::video, M::StartCall { chat: t.chat.clone(), video: true }));
+    }
+    head = head.push(tool(
+        p,
+        &THREAD_MORE,
+        M::Menu(Some(Menu::Thread)),
+    ));
     let header = container(head)
         .width(Fill)
-        .padding(pad(8.0, 12.0, 8.0, 12.0))
+        .height(64.0)
+        .padding(pad(0.0, 16.0, 0.0, 16.0))
         .style(move |_| container::Style {
-            background: Some(iced::Background::Color(p.surface_rail)),
+            background: Some(iced::Background::Color(p.surface)),
             ..container::Style::default()
         });
 
@@ -1462,6 +1715,9 @@ fn thread(a: &App) -> Element<'_> {
         // The tails need room beside the scrollbar.
         .padding(pad(12.0, 22.0, 12.0, 22.0))
         .width(Fill);
+    if !t.messages.is_empty() && t.messages.len() < t.limit {
+        messages = messages.push(container(preview("Start of local history · Check your phone for older messages", p.ink_muted)).center_x(Fill).padding(8));
+    }
     let mut prev_day: Option<chrono::NaiveDate> = None;
     // Who wrote the message above: us, or in a group which person.
     let mut prev_from: Option<(bool, &str)> = None;
@@ -1491,6 +1747,12 @@ fn thread(a: &App) -> Element<'_> {
         } else if prev_from.is_some_and(|who| who != from) {
             messages = messages.push(gap(1.0, 5.0));
         }
+        if m.kind == "system" {
+            messages = messages.push(system_notice(p, m));
+            prev_from = None;
+            prev_day = day;
+            continue;
+        }
         let first = prev_from != Some(from);
         prev_from = Some(from);
         prev_day = day;
@@ -1518,12 +1780,17 @@ fn thread(a: &App) -> Element<'_> {
             let tint = if s == "You" { p.you } else { tint };
             b.push((Piece::Wide, quoted(tint, s, q, p.ink_muted, if out { inset } else { p.quote_in }, Fill)));
         }
-        let caption = album.iter().map(|m| m.text.as_str()).find(|s| !s.trim().is_empty()).unwrap_or(&m.text);
-        let captioned = !caption.trim().is_empty();
+        let caption_msg = if !m.text.trim().is_empty() {
+            m
+        } else {
+            album.iter().copied().find(|x| !x.text.trim().is_empty()).unwrap_or(m)
+        };
+        let caption = caption_msg.text.as_str();
+        let captioned = !caption.trim().is_empty() && m.kind != "deleted";
         // The time goes on the picture when there are no words below it.
         let over = !captioned && album.len() < 2 && m.pictured();
-        let parts = if captioned && m.kind != "deleted" { web_links(caption) } else { vec![] };
-        let linked = m.link.is_some() || parts.iter().any(|(_, link)| *link);
+        let segments = if captioned { text_segments(caption, &caption_msg.mentions) } else { Vec::new() };
+        let linked = m.link.is_some() || segments.iter().any(|(_, kind)| *kind == Seg::Link);
         if let Some(l) = &m.link {
             b.push((Piece::Wide, link_card(p, l, t.thumbs.get(&m.id), inset)));
         }
@@ -1540,6 +1807,9 @@ fn thread(a: &App) -> Element<'_> {
                 "Downloading…"
             } else if a.failed_to_load(&m.id) {
                 "Retry download"
+            } else if m.kind == "voice" {
+                if a.composer.playback.as_ref().is_some_and(|(id, _)| id == &m.id) { "Stop voice note" }
+                else if m.path.is_some() { "Play voice note" } else { "Download voice note" }
             } else {
                 m.file_name
                     .as_deref()
@@ -1552,6 +1822,8 @@ fn thread(a: &App) -> Element<'_> {
                     .on_press(M::File(m.id.clone()))
                     .into(),
             ));
+        } else if m.kind == "poll" {
+            b.push((Piece::Block, body("Poll · Open on your phone to vote or see results", p.ink_muted).into()));
         } else if m.kind == "viewOnce" {
             let tell = if out { "You sent a view once message. It can only be opened on a phone." } else { "You received a view once message. For added privacy, you can only open it on your phone." };
             let words = body(tell, p.ink_muted).font(ITALIC).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
@@ -1559,11 +1831,36 @@ fn thread(a: &App) -> Element<'_> {
         } else if !captioned {
             b.push((Piece::Text, body(crate::store::label(&m.kind), p.ink_muted).into()));
         }
-        if captioned && parts.iter().any(|(_, link)| *link) {
-            let parts = parts.into_iter().map(|(s, link)| (s, link.then_some(p.link), link.then(|| s.to_owned()))).collect();
-            b.push((Piece::Words, bubble::words(parts, 15.0, 20.0, p.ink)));
+        if captioned && segments.iter().any(|(_, kind)| *kind != Seg::Plain) {
+            let parts = segments
+                .into_iter()
+                .map(|(s, kind)| match kind {
+                    Seg::Plain => (s, None, None, None),
+                    Seg::Link => {
+                        let link = s.to_string();
+                        (s, Some(p.link), Some(link), None)
+                    }
+                    Seg::Mention => (s, Some(p.link), None, Some(MEDIUM)),
+                })
+                .collect();
+            b.push((Piece::Words, bubble::rich_words(parts, 15.0, 20.0, p.ink)));
         } else if captioned {
             b.push((Piece::Text, body(caption, p.ink).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into()));
+        }
+        if m.kind != "deleted" && let Some(link) = call::call_link_in(caption) {
+            let video = call::link_is_video(&link);
+            let join = button(
+                row![
+                    draw(if video { &icon::video } else { &icon::phone }, 18.0, p.on_accent),
+                    strong(if video { "Join video call" } else { "Join voice call" }, p.on_accent),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .padding([7, 12])
+            .on_press(M::JoinLinkPrompt(link))
+            .style(flat(Some(p.accent), p.accent, p.on_accent, 18.0));
+            b.push((Piece::Block, join.into()));
         }
         let parent = m.album.as_deref().filter(|_| m.pictured()).and_then(|id| a.message(id));
         let mut reactions = parent.map_or_else(String::new, |m| m.reactions.clone());
@@ -1636,6 +1933,9 @@ fn thread(a: &App) -> Element<'_> {
         }))
         .hang(cheers)
         .named(&m.id, (t.lit.as_ref() == Some(&m.id)).then(|| p.accent.scale_alpha(0.18)));
+        let bubble = if a.focused && t.scroll.following && t.ticked.is_none() {
+            bubble.animate(&t.motion, p.ink_muted)
+        } else { bubble };
         let bubble: Element = if group && !out {
             let photo: Element = match m.sender.as_deref().filter(|_| first) {
                 Some(id) => avatar(p, id, m.sender_name.trim_start_matches('~'), FACE, a.avatar(id)),
@@ -1658,6 +1958,11 @@ fn thread(a: &App) -> Element<'_> {
         });
     }
 
+    if a.focused && t.scroll.following && t.ticked.is_none() &&
+        (presence.typing || t.paused.is_some_and(|at| at.elapsed().as_millis() < 650)) {
+        messages = messages.push(container(bubble::dots(p.bubble_in, p.ink_muted))
+            .padding(pad(4.0, 0.0, 0.0, face)));
+    }
     let meter = a.thread_scroll.clone();
     let history = scrollable(
         container(messages)
@@ -1739,8 +2044,32 @@ fn thread(a: &App) -> Element<'_> {
     .align_y(Center);
     if !a.draft.text().trim().is_empty() {
         entry = entry.push(round(&icon::send, M::Submit, Some(p.send), p.accent, p.on_send));
+    } else if a.call.is_none() && a.composer.edit.is_none() && t.reply.is_none() {
+        entry = entry.push(tool(p, &icon::mic, M::Voice(super::compose::Action::Record)));
+    }
+    if let Some(v) = &a.composer.voice {
+        use super::compose::Action as V;
+        entry = row![tool(p, &icon::trash, M::Voice(V::Cancel))].spacing(6).align_y(Center);
+        if v.recording() {
+            let secs = v.started.elapsed().as_secs();
+            entry = entry.push(body(format!("Recording  {}:{:02}", secs/60, secs%60), p.ink).width(Fill))
+                .push(button("Stop").on_press_maybe((!v.stopping).then_some(M::Voice(V::Stop))));
+        } else {
+            entry = entry.push(body("Voice note", p.ink).width(Fill))
+                .push(button("Preview").on_press(M::Voice(V::Preview)))
+                .push(round(&icon::send, M::Voice(V::Send), Some(p.send), p.accent, p.on_send));
+        }
     }
     let mut composer = column![].width(Fill);
+    if a.composer.edit.is_some() {
+        composer = composer.push(row![draw(&icon::edit, 16.0, p.accent), body("Edit message", p.accent).width(Fill),
+            tool(p, &icon::x, M::CancelAmend)].align_y(Center).spacing(8).padding([0, 12]));
+    }
+    for (id, name) in &a.composer.suggestions {
+        let choice = format!("{}  ·  @{}", name, id.split('@').next().unwrap_or_default());
+        composer = composer.push(button(body(choice, p.ink)).width(Fill).padding([6, 14])
+            .style(flat(None, p.surface_raised, p.ink, 12.0)).on_press(M::Mention(id.clone())));
+    }
     if let Some(r) = &t.reply {
         let (tint, _) = person(p, &r.sender);
         let close = container(tool(p, &icon::x, M::Unreply))
@@ -1785,13 +2114,18 @@ fn thread(a: &App) -> Element<'_> {
             },
             ..container::Style::default()
         });
-    let footer = container(composer).width(Fill).padding(pad(4.0, 12.0, 10.0, 12.0));
+    let footer = container(stack![composer, t.motion.measure()]).width(Fill).padding(pad(4.0, 12.0, 10.0, 12.0));
     // The message bar floats on the same wallpaper as the messages.
     let mut below = stack![column![area, footer].width(Fill).height(Fill)].width(Fill).height(Fill);
+    below = below.push(t.motion.overlay(p.accent, p.bubble_out));
     if a.pattern {
         below = below.push_under(iced::Element::new(Wallpaper(p)));
     }
-    boxed(column![header, hairline(p), below].width(Fill).height(Fill), p.ground, 0.0)
+    let mut top = column![header].width(Fill);
+    if let Some(bar) = pinned_bar(p, t) {
+        top = top.push(bar);
+    }
+    boxed(column![top, hairline(p), below].width(Fill).height(Fill), p.ground, 0.0)
         .width(Fill)
         .height(Fill)
         .into()
@@ -1905,11 +2239,16 @@ fn day_label(ts: i64) -> String {
 }
 
 fn day_separator<'a>(p: &'static Palette, ts: i64) -> Element<'a> {
+    // WhatsApp Web's date chip: 12px semibold, #1d1f1f in dark mode, 6px radius,
+    // 4x12 padding, 12px of breathing room below.
     container(
-        boxed(meta(day_label(ts), p.ink_muted), p.surface_raised, 8.0).padding([3.0, 10.0]),
+        container(text(day_label(ts)).size(12.0).line_height(iced::Pixels(16.0)).font(MEDIUM).color(p.ink_muted))
+            .padding([4.0, 12.0])
+            .style(move |_| fill(p.surface_rail, 6.0)),
     )
     .width(Fill)
     .center_x(Fill)
+    .padding(pad(2.0, 0.0, 10.0, 0.0))
     .into()
 }
 

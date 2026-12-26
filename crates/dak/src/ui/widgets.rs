@@ -19,9 +19,16 @@ macro_rules! icons {
 #[allow(non_upper_case_globals)]
 pub mod icon {
     use super::*;
-    icons!(eye folder add back edit shield key keyboard help at phone person next bellring alert archive arrow belloff bell block check checkbox clear link timer uncheck recent face animal food sport travel object symbol flag video chat clip clock closec copy delivered down download file forward group info lock logout maximize media mic minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
+    icons!(eye folder add back edit shield key keyboard help at phone person next bellring alert archive arrow belloff bell block call_end check checkbox clear link timer uncheck recent face animal food sport travel object symbol flag video video_off chat clip clock closec copy delivered down download file forward group info lock logout maximize media mic mic_off minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
 }
 pub type Icon = LazyLock<svg::Handle>;
+
+/// The whats-rs mark, drawn from the vector master used for the README and icon set.
+pub static BRAND: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../../assets/icon.svg")));
+
+pub fn brand<'a>(size: f32) -> svg::Svg<'a> {
+    svg((*BRAND).clone()).width(size).height(size)
+}
 
 pub fn draw<'a>(i: &'static Icon, size: f32, color: Color) -> svg::Svg<'a> {
     svg((**i).clone()).width(size).height(size).style(move |_, _| svg::Style { color: Some(color) })
@@ -37,6 +44,7 @@ pub fn body<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced
 pub fn preview<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 14.0, 20.0, REGULAR, c) }
 pub fn strong<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 14.0, 20.0, MEDIUM, c) }
 pub fn meta<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 12.0, 16.0, REGULAR, c) }
+pub fn tiny<'a>(s: impl text::IntoFragment<'a>, c: Color) -> text::Text<'a, iced::Theme> { label(s, 10.0, 11.0, REGULAR, c) }
 
 pub fn fill(c: Color, radius: f32) -> container::Style {
     container::Style { background: Some(Background::Color(c)), border: Border { radius: radius.into(), ..Border::default() }, ..container::Style::default() }
@@ -115,7 +123,7 @@ pub fn avatar<'a>(p: &'static Palette, id: &str, who: &str, size: f32, photo: Op
     boxed(label(initial, size * 0.38, size * 0.5, MEDIUM, ink), ground, size / 2.0).center(size).into()
 }
 pub fn badge<'a>(p: &'static Palette, n: i64) -> Element<'a> {
-    let s = if n > 99 { "99+".into() } else { n.to_string() };
+    let s = if n < 0 { " ".into() } else if n > 99 { "99+".into() } else { n.to_string() };
     boxed(label(s, 12.0, 16.0, MEDIUM, p.on_accent), p.accent, 10.0).padding([2, 6]).center_x(Length::Shrink).into()
 }
 

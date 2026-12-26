@@ -1,10 +1,42 @@
+# Builds the single-file Windows release: dist\whats-rs.exe.
+# The bridge must already be built (cd bridge; npm ci; npm run build).
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot\.."
-$stage = 'target\windows-package'
+
+if (!(Test-Path 'bridge\dist\bridge.mjs')) {
+    throw 'bridge\dist\bridge.mjs is missing. Run: cd bridge; npm ci; npm run build'
+}
+$cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+if (!(Test-Path $cargo)) {
+    $cmd = Get-Command cargo -ErrorAction SilentlyContinue
+    if (!$cmd) { throw 'cargo was not found on PATH or in ~/.cargo/bin' }
+    $cargo = $cmd.Source
+}
+
+# Stage exactly what a standalone install needs and compress it. build.rs embeds
+# the archive into dak.exe, so the resulting binary runs without Node or an installer.
+$stage = 'target\bundle-stage'
+$zip = Join-Path (Get-Location) 'target\bundle.zip'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -Type Directory -Force "$stage\app\runtime",dist | Out-Null
-Copy-Item target\release\dak.exe,LICENSE "$stage\app"
-Copy-Item (Get-Command node.exe).Source "$stage\app\runtime"
-Copy-Item -Recurse bridge\dist "$stage\app\bridge"
-Copy-Item packaging\install.cmd $stage
-Compress-Archive "$stage\*" dist\Dak-Windows-x64.zip -Force
+if (Test-Path $zip) { Remove-Item -Force $zip }
+New-Item -ItemType Directory -Force $stage | Out-Null
+Copy-Item (Get-Command node.exe).Source "$stage\node.exe"
+Copy-Item -Recurse 'bridge\dist' "$stage\bridge"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    (Resolve-Path $stage).Path, $zip,
+    [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+$env:WHATS_RS_BUNDLE_ZIP = $zip
+try {
+    & $cargo build --release --locked
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+} finally {
+    Remove-Item Env:\WHATS_RS_BUNDLE_ZIP -ErrorAction SilentlyContinue
+}
+
+if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+New-Item -ItemType Directory -Force dist | Out-Null
+Copy-Item 'target\release\dak.exe' 'dist\whats-rs.exe'
+$mb = (Get-Item 'dist\whats-rs.exe').Length / 1MB
+'Built dist\whats-rs.exe ({0:N1} MB)' -f $mb

@@ -27,6 +27,7 @@ class FakeSocket extends EventEmitter {
   getStatus() { return 'open' }
   async destroy() {}
   async groupFetchAllParticipating() { return {} }
+  async groupMetadata(id: string) { return { id, participants: [{ id: PEER }] } }
   async getUsername() { this.user = { ...this.user, username: 'meera' }; return { username: 'meera' } }
   async resyncAppState(names: string[]) {
     this.calls.push(['resync', names, this.keys.critical_unblock_low]);
@@ -80,6 +81,54 @@ const receive = (extra: object = {}) => {
   return drain();
 };
 
+test('a message lookup never crosses unrelated chats on an ID collision', async () => {
+  receive();
+  assert.ok(store.getRaw(PEER, 'M1'));
+  assert.equal(store.getRaw(OTHER, 'M1'), undefined);
+  await assert.rejects(wa.forward({chat:OTHER, id:'M1', to:ME}), /not found/);
+});
+
+test('editing uses the original key and only commits after acceptance', async () => {
+  receive();
+  await assert.rejects(wa.edit({ chat: PEER, id: 'M1', text: 'other' }), /cannot edit/);
+  receive({ key: { remoteJid: PEER, fromMe: true, id: 'mine' } });
+  await wa.edit({ chat: PEER, id: 'mine', text: 'corrected' });
+  assert.equal(sock.calls.at(-1)[2].edit.id, 'mine');
+  assert.deepEqual(drain(), [{ event: 'edit', chat: PEER, id: 'mine', text: 'corrected', mentions: [] }]);
+  sock.sendMessage = async () => { throw new Error('rejected') };
+  await assert.rejects(wa.edit({ chat: PEER, id: 'mine', text: 'late' }), /rejected/);
+  assert.deepEqual(drain(), []);
+});
+
+test('only selected current participants receive mention metadata', async () => {
+  const message = { chat: '7@g.us', id: 'out', text: '@919800000011 hi' };
+  await wa.send(message);
+  assert.equal(sock.calls.at(-1)[2].mentions, undefined);
+  await wa.send({ ...message, mentions: [PEER, PEER] });
+  assert.deepEqual(sock.calls.at(-1)[2].mentions, [PEER]);
+  await assert.rejects(wa.send({ ...message, text: '@919800000012', mentions: [OTHER] }), /invalid group/);
+});
+
+test('recordings use PTT, ordinary files remain documents', async () => {
+  const file = { chat: PEER, id: 'note', path: 'note.ogg' };
+  await wa.sendFile({ ...file, voice: true });
+  assert.deepEqual(sock.calls.at(-1)[2], { audio: { url: file.path }, mimetype: 'audio/ogg; codecs=opus', ptt: true });
+  await wa.sendFile(file);
+  assert.equal(sock.calls.at(-1)[2].document.url, file.path);
+});
+
+test('expiry deletes cached content once and queues a durable removal', () => {
+  const now = Math.floor(Date.now()/1000);
+  const message = { extendedTextMessage: { text: 'temporary', contextInfo: { expiration: 60 } } };
+  receive({ message, messageTimestamp: now });
+  assert.ok(store.getRaw(PEER, 'M1'));
+  assert.equal(store.expire(now + 59, wa.id), false);
+  assert.equal(store.expire(now + 60, wa.id), true);
+  assert.equal(store.getRaw(PEER, 'M1'), undefined);
+  assert.deepEqual(drain(), [{ event: 'delete', chat: PEER, id: 'M1' }]);
+  assert.equal(store.expire(now + 61, wa.id), false);
+});
+
 test('a masked number never becomes a name', () => {
   sock.emit('contacts.upsert', [{ id: PEER, name: '+91∙∙∙∙∙∙∙∙18' }, { id: OTHER, name: '+91 98∙∙∙∙∙∙18', notify: 'Bea' }]);
   assert.deepEqual(drain(), [{ event: 'contacts', contacts: [{ id: OTHER, notify: 'Bea' }] }]);
@@ -128,7 +177,41 @@ test('pins and stars made on the phone are followed', () => {
   receive();
   sock.emit('messages.upsert', { messages: [{ key: { remoteJid: PEER, id: 'P1', fromMe: false }, message: { pinInChatMessage: { key: { id: 'M1' }, type: 1 } }, messageTimestamp: 6 }], type: 'notify' });
   sock.emit('messages.update', [{ key: { remoteJid: PEER, id: 'M1' }, update: { starred: true } }]);
-  assert.deepEqual(drain(), [{ event: 'mark', chat: PEER, id: 'M1', pinned: true }, { event: 'mark', chat: PEER, id: 'M1', starred: true }]);
+  assert.deepEqual(drain(), [
+    { event: 'mark', chat: PEER, id: 'M1', pinned: true },
+    { event: 'messages', origin: 'live', messages: [{ id: 'P1', chat: PEER, sender: PEER, fromMe: false, ts: 6, kind: 'system', text: 'pinned a message.', status: 3 }] },
+    { event: 'mark', chat: PEER, id: 'M1', starred: true },
+  ]);
+  sock.emit('messages.upsert', { messages: [{ key: { remoteJid: PEER, id: 'P2', fromMe: false }, message: { pinInChatMessage: { key: { id: 'M1' }, type: 2 } }, messageTimestamp: 7 }], type: 'notify' });
+  assert.deepEqual(drain(), [
+    { event: 'mark', chat: PEER, id: 'M1', pinned: false },
+    { event: 'messages', origin: 'live', messages: [{ id: 'P2', chat: PEER, sender: PEER, fromMe: false, ts: 7, kind: 'system', text: 'unpinned a message.', status: 3 }] },
+  ]);
+});
+
+test('mentions keep their raw @user placeholder so the app can show names', () => {
+  const lid = '339310807870@lid';
+  const message = {
+    extendedTextMessage: {
+      text: '@339310807870 @919800000011 hello',
+      contextInfo: { mentionedJid: [lid, PEER, PEER] },
+    },
+  };
+  const [event] = receive({ message });
+  assert.deepEqual(event.messages[0].mentions, [
+    { id: lid, user: '339310807870' },
+    { id: PEER, user: '919800000011' },
+  ]);
+  assert.equal(event.messages[0].text, '@339310807870 @919800000011 hello');
+
+  // Older stored messages get their mentions backfilled once on open.
+  sock.emit('connection.update', { connection: 'open' });
+  return new Promise<void>(resolve => setTimeout(() => {
+    const events = drain();
+    const recovered = events.find(e => e.event === 'forwarded');
+    assert.deepEqual(recovered?.mentions, [{ chat: PEER, id: 'M1', mentions: event.messages[0].mentions }]);
+    resolve();
+  }, 50));
 });
 
 test('a one-to-one message with an empty author belongs to that person', () => {
@@ -138,9 +221,10 @@ test('a one-to-one message with an empty author belongs to that person', () => {
 
 test('forwarded messages say so, also those stored before', async () => {
   const message = { extendedTextMessage: { text: 'pass it on', contextInfo: { isForwarded: true, forwardingScore: 6, expiration: 86400 } } };
-  assert.equal(receive({ message })[0].messages[0].forwarded, 6);
+  const messageTimestamp = Math.floor(Date.now()/1000);
+  assert.equal(receive({ message, messageTimestamp })[0].messages[0].forwarded, 6);
   assert.equal(receive()[0].messages[0].forwarded, undefined);
-  receive({ message });
+  receive({ message, messageTimestamp });
   sock.emit('connection.update', { connection: 'open' });
   await new Promise(r => setTimeout(r, 40));
   const events = drain();
@@ -159,6 +243,26 @@ test('a synced group message without a sender in its key does not stop archiving
   const [, mod] = sock.calls.pop()!;
   assert.equal(mod.archive, false);
   assert.equal(mod.lastMessages[0].key.participant, PEER);
+});
+
+test('phone reminders and clears survive incremental chat updates', () => {
+  for (const unreadCount of [-1, 0]) {
+    sock.emit('chats.update', [{ id: PEER, unreadCount }]);
+    assert.equal(drain().find(e => e.event === 'chats')?.chats[0].unread, unreadCount);
+  }
+});
+
+test('manual unread uses the group message range and can be cleared', async () => {
+  const chat = '987@g.us';
+  await assert.rejects(wa.modify({ chat, markRead: false }), /no messages/);
+  sock.emit('messages.upsert', { type: 'append', messages: [{ key: { remoteJid: chat, id: 'U1', fromMe: false }, participant: PEER, messageTimestamp: 1700000100, message: { conversation: 'hi' } }] });
+  for (const markRead of [false, true]) {
+    await wa.modify({ chat, markRead });
+    const [, mod] = sock.calls.pop()!;
+    assert.equal(mod.markRead, markRead);
+    assert.equal(mod.lastMessages[0].key.participant, PEER);
+    assert.equal(mod.lastMessages[0].key.id, 'U1');
+  }
 });
 
 test('our own account', async () => {

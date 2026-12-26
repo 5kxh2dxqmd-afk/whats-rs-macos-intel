@@ -87,7 +87,7 @@ test('edits, deletes, ticks and reactions', () => {
   sock.ev.emit('message-receipt.update', [{ key: { remoteJid: GROUP, id: 'E2', fromMe: true }, receipt: { userJid: PN, readTimestamp: 5 } }]);
   sock.ev.emit('messages.reaction', [{ key, reaction: { key: { remoteJid: PN, fromMe: false, id: 'x' }, text: '❤️' } }]);
   assert.deepEqual(out(), [
-    { event: 'edit', chat: PN, id: 'E1', text: 'fixed' },
+    { event: 'edit', chat: PN, id: 'E1', text: 'fixed', mentions: [] },
     { event: 'delete', chat: PN, id: 'E1' },
     { event: 'status', updates: [{ chat: PN, id: 'E1', status: 3 }] },
     { event: 'status', updates: [{ chat: GROUP, id: 'E2', status: 4 }] },

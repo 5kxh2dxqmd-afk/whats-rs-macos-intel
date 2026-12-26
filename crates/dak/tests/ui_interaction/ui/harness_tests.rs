@@ -23,7 +23,8 @@ fn boots_linked_offline_with_synthetic_chats() {
     let mut h = Harness::new();
 
     // Two chats have unread messages (1 + 2), so the window title says (2).
-    assert_eq!(h.title(), "(2) Dak");
+    assert_eq!(h.title(), "(2) whats-rs");
+    assert!(h.has_text("WhatsApp", Scope::Window) && h.has_text("by whats-rs", Scope::Window));
     assert!(h.thread_chat().is_none(), "no chat should be open at boot");
     assert!(h.has_text("Aarav Short", Scope::List));
     assert!(h.has_text("Meera Long", Scope::List));
@@ -53,7 +54,7 @@ fn opens_short_chat_focuses_composer_and_sends_a_message() {
     assert!(h.has_text("short message 1", Scope::Thread));
     assert!(h.has_text("short message 4", Scope::Thread));
     assert!(!h.has_text("long message 180", Scope::Thread));
-    assert_eq!(h.title(), "(2) Dak", "the other chats' unread counts are still in the title");
+    assert_eq!(h.title(), "(2) whats-rs", "the other chats' unread counts are still in the title");
 
     let commands = h.take_commands();
     let (reads, rest) = take_matching(commands, |c| matches!(c, Command::Read { chat } if chat == SHORT_ID));
@@ -68,13 +69,21 @@ fn opens_short_chat_focuses_composer_and_sends_a_message() {
 
     let commands = h.take_commands();
     let (sends, rest) = take_matching(commands, |c| {
-        matches!(c, Command::Send { chat, text, quote: None } if chat == SHORT_ID && text == "hello from short")
+        matches!(c, Command::Send { chat, text, quote: None, .. } if chat == SHORT_ID && text == "hello from short")
     });
     assert_eq!(sends.len(), 1, "Enter should send the typed text to the open chat");
-    // Typing also announced "typing…" to the bridge; nothing else should be here.
+    // Typing was announced, then stopped when the message was sent.
     assert!(
-        rest.iter().all(|c| matches!(c, Command::Typing { chat, active: true } if chat == SHORT_ID)),
+        rest.iter().all(|c| matches!(c, Command::Typing { chat, .. } if chat == SHORT_ID)),
         "unexpected commands after submit: {rest:?}"
+    );
+    assert!(
+        rest.iter().any(|c| matches!(c, Command::Typing { active: true, .. })),
+        "typing should have been announced: {rest:?}"
+    );
+    assert!(
+        rest.iter().any(|c| matches!(c, Command::Typing { active: false, .. })),
+        "sending must end the typing status: {rest:?}"
     );
 }
 
@@ -236,6 +245,17 @@ fn long_chat_wheel_up_paginates_keeps_position_and_jump_latest_returns() {
 }
 
 #[test]
+fn mark_unread_closes_the_active_thread_to_preserve_the_reminder() {
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+    h.take_commands();
+    h.right_click_text("Aarav Short", Scope::List);
+    h.click_text("Mark unread", Scope::Window);
+    assert!(h.thread_chat().is_none());
+    assert!(h.take_commands().iter().any(|c| matches!(c, Command::Flag { chat, flag: Flag::Reminder(true) } if chat == SHORT_ID)));
+}
+
+#[test]
 fn chat_menu_opens_by_right_click_dismisses_without_click_through_and_runs_actions() {
     let mut h = Harness::new();
 
@@ -383,7 +403,7 @@ fn app_menu_settings_search_and_logout_confirmation() {
 
     // Logout is a confirmation; Escape and Cancel dismiss it without a command.
     h.system(Message::Menu(Some(Menu::LogOut)));
-    assert!(h.has_text("Log out of Dak?", Scope::Window));
+    assert!(h.has_text("Log out of whats-rs?", Scope::Window));
     assert!(h.has_text("Confirm logout", Scope::Window));
     h.press_escape();
     assert!(h.app().menu.is_none());
@@ -615,7 +635,7 @@ fn the_lock_hides_everything_until_the_password() {
 
     h.system(Message::Panel(Do::Lock));
     assert!(h.app().side.locked && h.thread_chat().is_none());
-    assert!(h.has_text("Dak is locked", Scope::Window) && !h.has_text("Aarav Short", Scope::Window));
+    assert!(h.has_text("whats-rs is locked", Scope::Window) && !h.has_text("Aarav Short", Scope::Window));
     h.take_commands();
     h.system(Message::Open(SHORT_ID.into()));
     h.press_search_shortcut();
@@ -692,4 +712,605 @@ fn a_notification_waits_for_its_photo_but_not_for_long() {
     assert!(h.app().notes.is_empty(), "shown as soon as we know");
     h.system(Message::Engine(Update::Notify { chat: SHORT_ID.into(), id }));
     assert!(h.app().notes.is_empty(), "and at once from then on");
+}
+
+fn call_info(id: &str, chat: &str, direction: crate::protocol::CallDirection, phase: crate::protocol::CallPhase) -> crate::protocol::CallInfo {
+    crate::protocol::CallInfo {
+        id: id.into(), chat: Some(chat.into()), direction, group: false,
+        video: false, video_on: false, muted: false, phase, name: Some("Meera".into()),
+        since: None, upgrade: false, reason: None, detail: None,
+    }
+}
+
+#[test]
+fn incoming_voice_call_can_be_answered_muted_upgraded_and_ended() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.take_commands();
+    let ringing = call_info("call-1", SHORT_ID, CallDirection::Incoming, CallPhase::Ringing);
+    h.system(Message::Engine(Update::Call(ringing.clone())));
+    assert!(h.has_text("Incoming voice call", Scope::Window));
+    assert!(h.has_text("Accept", Scope::Window) && h.has_text("Decline", Scope::Window));
+    assert!(h.has_text(SHORT_NAME, Scope::Window), "the call screen names the caller");
+
+    h.click_text("Accept", Scope::Window);
+    let commands = h.take_commands();
+    assert!(matches!(&commands[..], [Command::Answer { id, video: false }] if id == "call-1"), "{commands:?}");
+    assert_eq!(h.app().call.as_ref().unwrap().info.phase, CallPhase::Ringing);
+    assert!(h.app().call.as_ref().unwrap().accepting, "the call stays ringing visually until the bridge answers");
+    assert!(h.has_text("Answering…", Scope::Window) && !h.has_text("Accept", Scope::Window));
+
+    let mut connecting = ringing.clone();
+    connecting.phase = CallPhase::Connecting;
+    h.system(Message::Engine(Update::Call(connecting)));
+    assert!(h.has_text("Connecting…", Scope::Window));
+    let mut active = ringing.clone();
+    active.phase = CallPhase::Active;
+    active.since = Some(1_000);
+    h.system(Message::Engine(Update::Call(active.clone())));
+    assert!(h.has_text("Voice call", Scope::Window));
+    for label in ["Mute", "Video", "End"] { assert!(h.has_text(label, Scope::Window), "missing {label}"); }
+
+    h.click_text("Mute", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::MuteCall { id, muted: true }] if id == "call-1"));
+    assert!(h.has_text("Unmute", Scope::Window), "the button flips at once");
+
+    h.click_text("Video", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::VideoCall { id, on: true }] if id == "call-1"));
+
+    let mut upgraded = active.clone();
+    upgraded.video = true;
+    upgraded.video_on = true;
+    h.system(Message::Engine(Update::Call(upgraded)));
+    assert!(h.has_text("Video call", Scope::Window));
+    assert!(h.has_text("Camera off", Scope::Window));
+    h.click_text("Camera off", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::VideoCall { id, on: false }] if id == "call-1"));
+
+    h.click_text("End", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Hangup { id }] if id == "call-1"));
+    assert!(h.has_text("Call ended", Scope::Window));
+    h.click_text("Close", Scope::Window);
+    assert!(h.app().call.is_none(), "Close dismisses the ended call");
+}
+
+#[test]
+fn incoming_video_call_offers_video_or_voice_answer_and_decline() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.take_commands();
+    let mut ringing = call_info("call-v", LONG_ID, CallDirection::Incoming, CallPhase::Ringing);
+    ringing.video = true;
+    h.system(Message::Engine(Update::Call(ringing.clone())));
+    assert!(h.has_text("Incoming video call", Scope::Window));
+    for label in ["Accept", "Voice only", "Decline"] { assert!(h.has_text(label, Scope::Window), "missing {label}"); }
+
+    h.click_text("Voice only", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Answer { id, video: false }] if id == "call-v"));
+    h.system(Message::Engine(Update::Call(ringing)));
+    h.click_text("Accept", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Answer { id, video: true }] if id == "call-v"));
+
+    h.system(Message::Engine(Update::Call(call_info("call-v", LONG_ID, CallDirection::Incoming, CallPhase::Ringing))));
+    h.click_text("Decline", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Decline { id }] if id == "call-v"));
+    assert!(h.has_text("Call declined", Scope::Window));
+}
+
+#[test]
+fn a_video_upgrade_request_is_shown_and_accepted() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.take_commands();
+    let mut active = call_info("call-u", SHORT_ID, CallDirection::Incoming, CallPhase::Active);
+    active.since = Some(1_000);
+    active.upgrade = true;
+    h.system(Message::Engine(Update::Call(active)));
+    assert!(h.has_text("Aarav Short wants to turn on video", Scope::Window));
+    assert!(h.has_text("Turn on", Scope::Window));
+    h.click_text("Turn on", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::VideoCall { id, on: true }] if id == "call-u"));
+}
+
+#[test]
+fn the_call_screen_hides_who_is_calling_when_locked_and_can_still_decline() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.app.side.locked = true;
+    h.take_commands();
+    let ringing = call_info("call-l", SHORT_ID, CallDirection::Incoming, CallPhase::Ringing);
+    h.system(Message::Engine(Update::Call(ringing)));
+    assert!(h.has_text("Incoming call", Scope::Window));
+    assert!(!h.has_text("Incoming voice call", Scope::Window));
+    assert!(!h.has_text(SHORT_NAME, Scope::Window), "the caller's name stays behind the lock");
+    h.click_text("Decline", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Decline { id }] if id == "call-l"));
+}
+
+#[test]
+fn starting_a_call_needs_a_connection_and_a_free_line() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.take_commands();
+    h.system(Message::StartCall { chat: SHORT_ID.into(), video: false });
+    assert!(h.take_commands().is_empty());
+    assert!(h.app().problem.as_deref().is_some_and(|p| p.contains("Connect to WhatsApp")));
+
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.take_commands();
+    h.system(Message::StartCall { chat: SHORT_ID.into(), video: true });
+    assert!(matches!(&h.take_commands()[..], [Command::Call { chat, video: true }] if chat == SHORT_ID));
+
+    h.system(Message::Engine(Update::Call(call_info("call-o", SHORT_ID, CallDirection::Outgoing, CallPhase::Offering))));
+    h.take_commands();
+    h.system(Message::StartCall { chat: LONG_ID.into(), video: false });
+    assert!(h.take_commands().is_empty());
+    assert_eq!(h.app().problem.as_deref(), Some("You are already in a call."));
+}
+
+#[test]
+fn a_missed_call_while_offline_leaves_a_notice_and_a_lost_bridge_ends_the_screen() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.take_commands();
+    let mut missed = call_info("call-m", SHORT_ID, CallDirection::Incoming, CallPhase::Ended);
+    missed.reason = Some("missed".into());
+    missed.detail = Some("Missed while offline".into());
+    h.system(Message::Engine(Update::Call(missed)));
+    assert!(h.app().call.is_none());
+    assert!(h.app().problem.as_deref().is_some_and(|p| p.contains("Missed call from Aarav Short")));
+
+    let mut active = call_info("call-a", SHORT_ID, CallDirection::Outgoing, CallPhase::Active);
+    active.since = Some(1_000);
+    h.system(Message::Engine(Update::Call(active)));
+    assert!(h.app().call.is_some());
+    h.system(Message::Engine(Update::CallLost));
+    assert_eq!(h.app().call.as_ref().unwrap().info.phase, CallPhase::Ended);
+    assert!(h.has_text("Connection lost", Scope::Window));
+}
+
+#[test]
+fn a_call_can_be_minimized_to_a_bar_and_expanded_or_redialled() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.take_commands();
+    let mut active = call_info("call-m", SHORT_ID, CallDirection::Outgoing, CallPhase::Active);
+    active.since = Some(1_000);
+    h.system(Message::Engine(Update::Call(active)));
+    assert!(h.has_text("Mute", Scope::Window));
+    h.only(Message::Call(call::CallAction::Minimize));
+    assert!(h.app().call_minimized);
+    assert!(!h.has_text("End", Scope::Window), "the full call screen is gone");
+    assert!(h.has_text("Voice call", Scope::Window) || h.has_text("Voice call · ", Scope::Window) || h.has_text("Aarav Short", Scope::Window));
+    // The compact bar controls still work.
+    h.only(Message::Call(call::CallAction::ToggleMute));
+    assert!(matches!(&h.take_commands()[..], [Command::MuteCall { id, muted: true }] if id == "call-m"));
+    h.only(Message::Call(call::CallAction::Expand));
+    assert!(!h.app().call_minimized);
+    assert!(h.has_text("Mute", Scope::Window) || h.has_text("Unmute", Scope::Window));
+
+    h.only(Message::Call(call::CallAction::Hangup));
+    assert!(matches!(&h.take_commands()[..], [Command::Hangup { id }] if id == "call-m"));
+    assert!(h.has_text("Call ended", Scope::Window));
+    assert!(h.has_text("Call again", Scope::Window), "a direct call can be redialled from the ended screen");
+    h.click_text("Call again", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Call { chat, video: false }] if chat == SHORT_ID));
+}
+
+#[test]
+fn a_waiting_call_link_says_it_is_waiting_and_a_video_link_can_be_joined_with_or_without_video() {
+    use crate::protocol::{CallInfo, CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.take_commands();
+    h.system(Message::Menu(Some(Menu::JoinCall)));
+    assert!(h.has_text("Join a call link", Scope::Window));
+    assert!(h.has_text("Join call", Scope::Window) && h.take_commands().is_empty(), "nothing to join until a valid link is typed");
+    h.only(Message::JoinInput("https://call.whatsapp.com/video/ABC123".into()));
+    assert!(h.has_text("Join with video", Scope::Window) && h.has_text("Join without video", Scope::Window), "{}", h.diagnostics());
+    h.click_text("Join without video", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::JoinCall { link, video: false }] if link == "https://call.whatsapp.com/video/ABC123"));
+    assert!(h.app().menu.is_none());
+
+    let link = CallInfo {
+        id: "L1".into(), chat: None, direction: CallDirection::Outgoing, group: true, video: true, video_on: false, muted: false,
+        phase: CallPhase::Waiting, name: Some("Call link".into()), since: None, upgrade: false, reason: None, detail: None,
+    };
+    h.system(Message::Engine(Update::Call(link)));
+    assert!(h.has_text("Call link", Scope::Window));
+    assert!(h.has_text("Waiting to be let in…", Scope::Window));
+    assert!(h.has_text("Cancel", Scope::Window) && !h.has_text("Mute", Scope::Window));
+}
+
+#[test]
+fn call_links_in_messages_offer_a_join_button_and_prefill_the_dialog() {
+    use crate::protocol::Event as BridgeEvent;
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    let event: BridgeEvent = serde_json::from_str(r#"{"event":"messages","origin":"live","messages":[{"id":"link-1","chat":"919800000001@s.whatsapp.net","sender":"919800000001@s.whatsapp.net","senderName":"Aarav Short","fromMe":false,"ts":4102444800,"kind":"text","text":"Join the call: https://call.whatsapp.com/voice/TOKEN123","status":3}]}"#).unwrap();
+    h.app.store.apply(910_000, &event, 4_102_444_800).unwrap();
+    h.system(Message::Engine(Update::Changed { chats: true, in_chats: vec![SHORT_ID.into()], merged: vec![] }));
+    h.click_text("Aarav Short", Scope::List);
+    assert!(h.has_text("Join voice call", Scope::Thread), "a call link in a message gets a Join button");
+    h.click_text("Join voice call", Scope::Thread);
+    assert_eq!(h.app().menu, Some(Menu::JoinCall));
+    assert!(h.has_text("Join call", Scope::Window), "a voice link offers a voice call");
+    h.take_commands();
+    h.click_text("Join call", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::JoinCall { link, video: false }] if link == "https://call.whatsapp.com/voice/TOKEN123"));
+}
+
+#[test]
+fn call_link_parsing_accepts_whatsapp_links_and_rejects_lookalikes() {
+    assert_eq!(call::call_link_in("Hey https://call.whatsapp.com/video/ABC. join!"), Some("https://call.whatsapp.com/video/ABC".into()));
+    assert_eq!(call::call_link_in("(https://web.whatsapp.com/call/voice/XYZ)"), Some("https://web.whatsapp.com/call/voice/XYZ".into()));
+    assert!(call::link_is_video("https://call.whatsapp.com/video/ABC"));
+    assert!(!call::link_is_video("https://call.whatsapp.com/voice/ABC"));
+    assert_eq!(call::call_link_in("https://example.com/video/ABC"), None);
+    assert_eq!(call::call_link_in("https://call.whatsapp.com/video/"), None);
+    assert_eq!(call::call_link_in("no links here"), None);
+}
+
+#[test]
+fn local_self_view_frames_show_while_the_camera_is_on() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    let mut active = call_info("call-s", SHORT_ID, CallDirection::Outgoing, CallPhase::Active);
+    active.video = true;
+    active.video_on = true;
+    active.since = Some(1_000);
+    h.system(Message::Engine(Update::Call(active)));
+    h.system(Message::Engine(Update::CallFrame { id: "call-s".into(), jpeg: vec![1, 2, 3], local: true }));
+    assert!(h.app().call.as_ref().unwrap().local_frame.is_some());
+    let mut off = h.app().call.as_ref().unwrap().info.clone();
+    off.video_on = false;
+    h.system(Message::Engine(Update::Call(off)));
+    assert!(h.app().call.as_ref().unwrap().local_frame.is_none(), "turning the camera off clears the self-view");
+}
+
+#[test]
+fn a_group_notification_uses_the_senders_photo() {
+    use crate::protocol::Event as BridgeEvent;
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.take_commands();
+    for raw in [
+        r#"{"event":"chats","chats":[{"id":"120363000000000099@g.us","name":"Trip","ts":4102444800}]}"#,
+        r#"{"event":"messages","origin":"live","messages":[{"id":"g1","chat":"120363000000000099@g.us","sender":"919800000002@s.whatsapp.net","senderName":"Meera Long","fromMe":false,"ts":4102444800,"kind":"text","text":"hello group","status":3}]}"#,
+    ] {
+        let event: BridgeEvent = serde_json::from_str(raw).unwrap();
+        h.app.store.apply(920_000 + raw.len() as i64, &event, 4_102_444_800).unwrap();
+    }
+    h.forget_photos();
+    h.take_commands();
+    h.only(Message::Engine(Update::Notify { chat: "120363000000000099@g.us".into(), id: "g1".into() }));
+    assert_eq!(h.app().notes.len(), 1);
+    assert_eq!(h.app().notes[0].3, LONG_ID, "the picture comes from the group member who wrote, not the group icon");
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::ProfilePhoto { chat } if chat == LONG_ID)), "{sent:?}");
+    h.only(Message::Engine(Update::ProfilePhoto { chat: LONG_ID.into(), path: Some("C:/photos/meera.jpg".into()) }));
+    assert!(h.app().notes.is_empty(), "the notification is shown as soon as the sender's photo arrives");
+}
+
+#[test]
+fn group_photo_and_timeout_cannot_flush_another_senders_notification() {
+    let mut h = Harness::new();
+    let group = "123@g.us";
+    for id in [SHORT_ID, LONG_ID] {
+        h.app.avatars.inflight.insert(id.into());
+        h.app.notes.push((group.into(), "Trip".into(), "hello".into(), id.into(), id.into()));
+    }
+    h.app.avatars.known.insert(group.into(), "group.jpg".into());
+    h.app.announce(group, None);
+    assert_eq!(h.app.notes.len(), 2);
+    h.app.announce("", Some(SHORT_ID));
+    assert_eq!(h.app.notes.len(), 1);
+    assert_eq!(h.app.notes[0].3, LONG_ID);
+    h.app.avatars.inflight.remove(LONG_ID);
+    h.app.announce(LONG_ID, None);
+    assert!(h.app.notes.is_empty());
+}
+
+#[test]
+fn own_presence_follows_focus_and_reconnects() {
+    let mut h = Harness::new();
+    h.take_commands();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Presence { online: true })), "focused at connect means online: {sent:?}");
+    assert!(
+        sent.iter().any(|c| matches!(c, Command::Watch { chats } if chats.contains(&SHORT_ID.to_owned()) && chats.contains(&LONG_ID.to_owned()))),
+        "connecting watches recent chats: {sent:?}"
+    );
+
+    h.system(Message::Focus(false));
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Presence { online: false })), "blurring means unavailable: {sent:?}");
+    h.system(Message::Focus(false));
+    assert!(!h.take_commands().iter().any(|c| matches!(c, Command::Presence { .. })), "unchanged focus does not repeat presence");
+    h.system(Message::Focus(true));
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Presence { online: true })), "focusing means available: {sent:?}");
+
+    h.click_text("Aarav Short", Scope::List);
+    let sent = h.take_commands();
+    assert!(
+        sent.iter().any(|c| matches!(c, Command::Watch { chats } if chats == &vec![SHORT_ID.to_owned()])),
+        "opening a chat watches it too: {sent:?}"
+    );
+
+    // Unfocused while the connection drops, then connected again: still unavailable.
+    h.system(Message::Focus(false));
+    h.take_commands();
+    h.system(Message::Engine(Update::Link { state: Link::Offline, qr: None }));
+    h.take_commands();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Presence { online: false })), "reconnect keeps the unfocused state: {sent:?}");
+    assert!(
+        sent.iter().any(|c| matches!(c, Command::Watch { chats } if chats.contains(&SHORT_ID.to_owned()))),
+        "reconnect watches chats again: {sent:?}"
+    );
+}
+
+#[test]
+fn presence_shows_online_and_typing_in_header_and_chat_list() {
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.click_text("Aarav Short", Scope::List);
+    h.take_commands();
+
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: false, last_seen: None }));
+    assert!(h.has_text("online", Scope::Window), "an online contact shows in the header");
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: true, last_seen: None }));
+    assert!(h.has_text("typing…", Scope::Window), "typing shows in the header");
+    assert!(h.has_text("typing…", Scope::List), "the open chat's list row also shows typing");
+    assert!(!h.has_text("online", Scope::Window), "typing replaces online in the header");
+
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: false, last_seen: None }));
+    assert!(h.has_text("online", Scope::Window));
+    assert!(!h.has_text("typing…", Scope::List), "typing clears when it pauses");
+
+    // A chat that is not open still shows typing in the chat list.
+    h.system(Message::Engine(Update::Presence { chat: LONG_ID.into(), online: true, typing: true, last_seen: None }));
+    assert!(h.has_text("typing…", Scope::List));
+    assert!(h.has_text("online", Scope::Window), "the open chat keeps its own online status");
+
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: false, typing: false, last_seen: None }));
+    h.system(Message::Engine(Update::Presence { chat: LONG_ID.into(), online: false, typing: false, last_seen: None }));
+    assert!(!h.has_text("online", Scope::Window));
+    assert!(!h.has_text("typing…", Scope::Window));
+    assert!(!h.has_text("typing…", Scope::List));
+    assert!(!h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen")), "no last seen when WhatsApp did not share one");
+
+    // Last seen shows while the contact is away, survives another unavailable
+    // update without a fresh timestamp, and is hidden and forgotten when online.
+    let now = engine::now();
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: false, typing: false, last_seen: Some(now) }));
+    assert!(h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen today at ")), "last seen shows in the header: {:?}", h.visible_texts(Scope::Window));
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: false, typing: false, last_seen: None }));
+    assert!(h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen today at ")), "known last seen survives an unavailable update without a timestamp");
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: false, last_seen: None }));
+    assert!(h.has_text("online", Scope::Window));
+    assert!(!h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen")), "online hides last seen");
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: false, typing: false, last_seen: None }));
+    assert!(!h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen")), "old last seen is not reused after they were online");
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: true, last_seen: None }));
+    assert!(h.has_text("typing…", Scope::Window));
+    assert!(!h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen")), "typing hides last seen");
+
+    // A message ends typing immediately (keeping online) when the paused update is lost.
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: true, last_seen: None }));
+    assert!(h.has_text("typing…", Scope::Window));
+    h.system(Message::Engine(Update::TypingEnded { chat: SHORT_ID.into() }));
+    assert!(h.has_text("online", Scope::Window), "a message makes them online, not typing");
+    assert!(!h.has_text("typing…", Scope::Window));
+    assert!(!h.has_text("typing…", Scope::List));
+
+    // Typing also expires after 12 seconds if no pause ever arrives.
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: true, last_seen: None }));
+    assert!(h.has_text("typing…", Scope::Window));
+    h.app.presence.get_mut(SHORT_ID).unwrap().typing_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(13));
+    h.only(Message::PresenceTick);
+    assert!(h.has_text("online", Scope::Window), "after the timeout they still show as online");
+    assert!(!h.has_text("typing…", Scope::Window));
+    assert!(!h.has_text("typing…", Scope::List));
+
+    // A dropped connection clears stale live presence, including last seen.
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: false, typing: false, last_seen: Some(now) }));
+    assert!(h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen today at ")));
+    h.system(Message::Engine(Update::Link { state: Link::Offline, qr: None }));
+    assert!(!h.has_text("typing…", Scope::Window));
+    assert!(!h.has_text("online", Scope::Window));
+    assert!(!h.visible_texts(Scope::Window).iter().any(|t| t.starts_with("last seen")), "disconnect clears last seen");
+}
+
+#[test]
+fn call_chip_sits_between_filters_and_first_chat_and_voice_calls_stay_compact() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.take_commands();
+    let ringing = call_info("call-chip", SHORT_ID, CallDirection::Incoming, CallPhase::Ringing);
+    h.system(Message::Engine(Update::Call(ringing.clone())));
+    assert!(!h.app().call.as_ref().unwrap().expanded, "an incoming call starts in the chip");
+    assert!(h.has_text("Incoming voice call", Scope::Window));
+    assert!(h.has_text("Decline", Scope::Window) && h.has_text("Accept", Scope::Window));
+
+    let chip = h.hit("Incoming voice call", Scope::Window).bounds;
+    let filters = h.hit("All", Scope::Window).bounds;
+    let first_chat = h.hit(SHORT_NAME, Scope::List).bounds;
+    assert!(filters.y + filters.height <= chip.y, "chip sits below the filter chips: filters {filters:?}, chip {chip:?}");
+    assert!(chip.y + chip.height <= first_chat.y, "chip sits above the first chat: chip {chip:?}, first chat {first_chat:?}");
+
+    h.click_text("Accept", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Answer { id, video: false }] if id == "call-chip"));
+    let mut active = ringing;
+    active.phase = CallPhase::Active;
+    active.since = Some(1_000);
+    h.system(Message::Engine(Update::Call(active)));
+    assert!(!h.app().call.as_ref().unwrap().expanded, "an answered voice call stays in the chip");
+    assert!(h.has_text("Voice call", Scope::Window) && h.has_text("Mute", Scope::Window) && h.has_text("End", Scope::Window));
+    assert!(h.has_text(SHORT_NAME, Scope::List), "the chat list stays visible under the call chip");
+}
+
+#[test]
+fn video_calls_enlarge_only_when_answered_with_video() {
+    use crate::protocol::{CallDirection, CallPhase};
+    let mut h = Harness::new();
+    h.take_commands();
+
+    // An incoming video call rings as a chip; answering voice-only keeps it compact.
+    let mut ringing = call_info("call-v2", LONG_ID, CallDirection::Incoming, CallPhase::Ringing);
+    ringing.video = true;
+    h.system(Message::Engine(Update::Call(ringing.clone())));
+    assert!(!h.app().call.as_ref().unwrap().expanded);
+    assert!(h.has_text("Incoming video call", Scope::Window) && h.has_text("Voice only", Scope::Window) && h.has_text("Accept", Scope::Window));
+    h.click_text("Voice only", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Answer { id, video: false }] if id == "call-v2"));
+    let mut voice = ringing.clone();
+    voice.phase = CallPhase::Active;
+    voice.since = Some(1_000);
+    h.system(Message::Engine(Update::Call(voice)));
+    assert!(!h.app().call.as_ref().unwrap().expanded, "voice-only answer stays in the chip");
+    h.only(Message::Call(call::CallAction::Hangup));
+    h.take_commands();
+    h.only(Message::Call(call::CallAction::Close));
+
+    // Answering the same video call with video enlarges it when it connects.
+    let mut ringing = call_info("call-v3", LONG_ID, CallDirection::Incoming, CallPhase::Ringing);
+    ringing.video = true;
+    h.system(Message::Engine(Update::Call(ringing.clone())));
+    h.click_text("Accept", Scope::Window);
+    assert!(matches!(&h.take_commands()[..], [Command::Answer { id, video: true }] if id == "call-v3"));
+    let mut connecting = ringing.clone();
+    connecting.phase = CallPhase::Connecting;
+    connecting.video_on = true;
+    h.system(Message::Engine(Update::Call(connecting)));
+    assert!(h.app().call.as_ref().unwrap().expanded, "an answered video call enlarges to full screen");
+    assert!(h.has_text("Camera off", Scope::Window), "the full video controls are shown");
+
+    // Folding the full-screen video call returns it to the list chip; expanding brings it back.
+    h.only(Message::Call(call::CallAction::Minimize));
+    assert!(!h.app().call.as_ref().unwrap().expanded && !h.app().call_minimized);
+    assert!(h.has_text("Camera off", Scope::Window));
+    h.only(Message::Call(call::CallAction::Expand));
+    assert!(h.app().call.as_ref().unwrap().expanded);
+    h.only(Message::Call(call::CallAction::Hangup));
+    h.take_commands();
+    h.only(Message::Call(call::CallAction::Close));
+
+    // An outgoing video call stays a chip while ringing, then enlarges once answered.
+    let mut offering = call_info("call-out", SHORT_ID, CallDirection::Outgoing, CallPhase::Offering);
+    offering.video = true;
+    offering.video_on = true;
+    h.system(Message::Engine(Update::Call(offering.clone())));
+    assert!(!h.app().call.as_ref().unwrap().expanded, "outgoing video rings in the chip");
+    assert!(h.has_text("Cancel", Scope::Window));
+    let mut active = offering;
+    active.phase = CallPhase::Active;
+    active.since = Some(1_000);
+    h.system(Message::Engine(Update::Call(active)));
+    assert!(h.app().call.as_ref().unwrap().expanded, "the answered outgoing video call opens full screen");
+}
+
+#[test]
+fn presence_refreshes_on_timer_and_follows_a_chat_rename() {
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.click_text("Aarav Short", Scope::List);
+    h.take_commands();
+
+    // The 15-second timer re-subscribes the open chat.
+    h.system(Message::PresenceRefresh);
+    let sent = h.take_commands();
+    assert!(matches!(&sent[..], [Command::Watch { chats }] if chats == &vec![SHORT_ID.to_owned()]), "{sent:?}");
+
+    // Every fourth tick (a minute) also refreshes our availability and all recent chats.
+    for _ in 0..2 {
+        h.system(Message::PresenceRefresh);
+        let sent = h.take_commands();
+        assert!(!sent.iter().any(|c| matches!(c, Command::Presence { .. })), "ordinary ticks only refresh the open chat: {sent:?}");
+    }
+    h.system(Message::PresenceRefresh);
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Presence { online: true })), "the minute tick re-announces availability: {sent:?}");
+    assert!(
+        sent.iter().any(|c| matches!(c, Command::Watch { chats } if chats.contains(&SHORT_ID.to_owned()) && chats.contains(&LONG_ID.to_owned()))),
+        "the minute tick refreshes recent chats: {sent:?}"
+    );
+
+    // Presence moves with a LID-to-phone rename, and the new id is watched.
+    h.system(Message::Engine(Update::Presence { chat: SHORT_ID.into(), online: true, typing: true, last_seen: None }));
+    let pn = "919899999999@s.whatsapp.net";
+    h.system(Message::Engine(Update::Changed { chats: false, in_chats: vec![], merged: vec![(SHORT_ID.into(), pn.into())] }));
+    assert_eq!(h.thread_chat(), Some(pn));
+    assert!(h.app().presence(pn).online && h.app().presence(pn).typing, "the live typing state follows the renamed chat");
+    assert!(h.has_text("typing…", Scope::Window));
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Watch { chats } if chats == &vec![pn.to_owned()])), "the renamed chat is subscribed under its new id: {sent:?}");
+
+    // A repeated open (for example after the username arrives) refreshes
+    // watches and own availability without blanking the visible presence.
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    assert!(h.app().presence(pn).typing, "repeated open keeps live presence");
+    assert!(h.has_text("typing…", Scope::Window));
+    let sent = h.take_commands();
+    assert!(sent.iter().any(|c| matches!(c, Command::Presence { online: true })), "{sent:?}");
+    assert!(sent.iter().any(|c| matches!(c, Command::Watch { chats } if chats.contains(&pn.to_owned()))), "{sent:?}");
+}
+
+#[test]
+fn mentions_use_names_and_pinned_messages_have_a_bar_notice_and_cycle() {
+    use crate::protocol::Event as BridgeEvent;
+    let mut h = Harness::new();
+    h.system(Message::Engine(Update::Link { state: Link::Open, qr: None }));
+    h.take_commands();
+
+    let apply = |h: &mut Harness, seq: i64, raw: String| {
+        let event: BridgeEvent = serde_json::from_str(&raw).expect("bridge event");
+        h.app.store.apply(seq, &event, 4_102_444_900).unwrap();
+    };
+    apply(&mut h, 930_001, format!(
+        r#"{{"event":"messages","origin":"live","messages":[{{"id":"mention-1","chat":"{SHORT_ID}","sender":"{SHORT_ID}","senderName":"Aarav Short","fromMe":false,"ts":4102444900,"kind":"text","text":"@111 @222 PR reviewed","status":3,"mentions":[{{"id":"{SHORT_ID}","user":"111"}},{{"id":"{LONG_ID}","user":"222"}}]}}]}}"#
+    ));
+    apply(&mut h, 930_002, format!(
+        r#"{{"event":"messages","origin":"live","messages":[{{"id":"pin-sys-1","chat":"{SHORT_ID}","sender":"{SHORT_ID}","senderName":"Aarav Short","fromMe":false,"ts":4102444901,"kind":"system","text":"pinned a message.","status":3}}]}}"#
+    ));
+    apply(&mut h, 930_003, format!(r#"{{"event":"mark","chat":"{SHORT_ID}","id":"short-002","pinned":true}}"#));
+    h.system(Message::Engine(Update::Changed { chats: true, in_chats: vec![SHORT_ID.into()], merged: vec![] }));
+    h.click_text("Aarav Short", Scope::List);
+
+    // Mention placeholders are shown as the people's names, bold/green via rich words,
+    // while the raw @numbers never show.
+    assert!(h.has_text("@Aarav Short @Meera Long PR reviewed", Scope::Thread), "{}", h.diagnostics());
+    assert!(!h.has_text("@111 @222 PR reviewed", Scope::Thread));
+    assert!(h.has_text("Aarav Short pinned a message.", Scope::Thread), "{}", h.diagnostics());
+    assert!(h.has_text("Aarav Short: short message 2", Scope::Window), "{}", h.diagnostics());
+    assert_eq!(h.app().thread.as_ref().unwrap().pins.len(), 1);
+
+    // Tapping the pinned bar jumps to that message.
+    h.click_text("Aarav Short: short message 2", Scope::Window);
+    assert_eq!(h.app().thread.as_ref().unwrap().lit.as_deref(), Some("short-002"));
+
+    // A second pin joins the list and tapping cycles to it.
+    apply(&mut h, 930_004, format!(r#"{{"event":"mark","chat":"{SHORT_ID}","id":"short-003","pinned":true}}"#));
+    h.system(Message::Engine(Update::Changed { chats: false, in_chats: vec![SHORT_ID.into()], merged: vec![] }));
+    assert_eq!(h.app().thread.as_ref().unwrap().pins.len(), 2);
+    assert_eq!(h.app().thread.as_ref().unwrap().pin_at, 0, "the shown pin stays selected");
+    h.click_text("Aarav Short: short message 2", Scope::Window);
+    assert_eq!(h.app().thread.as_ref().unwrap().pin_at, 1);
+    assert_eq!(h.app().thread.as_ref().unwrap().lit.as_deref(), Some("short-003"));
+    assert!(h.has_text("You: short message 3", Scope::Window), "{}", h.diagnostics());
+
+    // Unpinning removes the bar; the notice appears in the timeline.
+    apply(&mut h, 930_005, format!(r#"{{"event":"mark","chat":"{SHORT_ID}","id":"short-002","pinned":false}}"#));
+    apply(&mut h, 930_006, format!(r#"{{"event":"mark","chat":"{SHORT_ID}","id":"short-003","pinned":false}}"#));
+    apply(&mut h, 930_007, format!(
+        r#"{{"event":"messages","origin":"live","messages":[{{"id":"unpin-sys-1","chat":"{SHORT_ID}","sender":"{SHORT_ID}","senderName":"Aarav Short","fromMe":false,"ts":4102444902,"kind":"system","text":"unpinned a message.","status":3}}]}}"#
+    ));
+    h.system(Message::Engine(Update::Changed { chats: false, in_chats: vec![SHORT_ID.into()], merged: vec![] }));
+    assert!(h.app().thread.as_ref().unwrap().pins.is_empty());
+    assert!(!h.has_text("Aarav Short: short message 2", Scope::Window), "the pinned bar is gone");
+    assert!(h.has_text("Aarav Short unpinned a message.", Scope::Thread), "{}", h.diagnostics());
 }

@@ -17,6 +17,8 @@
 
 #![allow(dead_code, unused_imports, unused_variables)]
 
+#[path = "../src/bundle.rs"]
+mod bundle;
 #[path = "../src/engine.rs"]
 mod engine;
 #[path = "../src/platform.rs"]

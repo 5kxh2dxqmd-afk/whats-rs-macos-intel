@@ -1,7 +1,8 @@
 //! Everything the app shows lives here, so it opens with full chats before the
 //! network is up.
-use crate::protocol::{Event, LinkCard, Origin};
+use crate::protocol::{Event, LinkCard, Mention as MentionRef, Origin};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub type Result<T> = rusqlite::Result<T>;
@@ -27,15 +28,19 @@ CREATE TABLE receipts (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat, 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 ";
 
-/// Added in version 5.
+/// Added in version 5, and message mentions in version 6.
 const EXTRAS: &str = "
-CREATE TABLE thumbs (chat TEXT NOT NULL, id TEXT NOT NULL, jpeg BLOB NOT NULL, PRIMARY KEY (chat, id));
-CREATE TABLE members (chat TEXT NOT NULL, person TEXT NOT NULL, PRIMARY KEY (chat, person)) WITHOUT ROWID;
-CREATE INDEX members_person ON members (person);
+CREATE TABLE IF NOT EXISTS thumbs (chat TEXT NOT NULL, id TEXT NOT NULL, jpeg BLOB NOT NULL, PRIMARY KEY (chat, id));
+CREATE TABLE IF NOT EXISTS members (chat TEXT NOT NULL, person TEXT NOT NULL, PRIMARY KEY (chat, person)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS members_person ON members (person);
+CREATE TABLE IF NOT EXISTS message_mentions (
+  chat TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL, user TEXT NOT NULL, n INTEGER NOT NULL,
+  PRIMARY KEY (chat, id, user)
+) WITHOUT ROWID;
 ";
 
 /// Tables with rows for single messages.
-const PER_MESSAGE: [&str; 4] = ["messages", "reactions", "receipts", "thumbs"];
+const PER_MESSAGE: [&str; 5] = ["messages", "reactions", "receipts", "thumbs", "message_mentions"];
 
 pub struct Store {
     db: Connection,
@@ -46,6 +51,7 @@ pub struct ChatRow {
     pub id: String,
     pub name: String,
     pub ts: i64,
+    /// -1 is a manual reminder, never a receipt count.
     pub unread: i64,
     pub pinned: bool,
     pub muted: bool,
@@ -70,6 +76,25 @@ pub struct Last {
     pub text: String,
     pub status: u8,
     pub sender: Option<String>,
+}
+
+/// A person mentioned in a message, with the name to show in place of the raw @number.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mention {
+    pub id: String,
+    pub user: String,
+    pub name: String,
+}
+
+/// A currently pinned message, for the bar under the conversation header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pinned {
+    pub id: String,
+    pub ts: i64,
+    pub kind: String,
+    pub text: String,
+    pub sender: String,
+    pub mentions: Vec<Mention>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +125,8 @@ pub struct MessageRow {
     /// The album message this was sent in.
     pub album: Option<String>,
     pub link: Option<LinkCard>,
+    /// People mentioned in `text`, resolved to their display names.
+    pub mentions: Vec<Mention>,
     /// The emoji we reacted with, empty for none.
     pub mine: String,
 }
@@ -181,7 +208,7 @@ pub fn search(path: &Path, text: &str) -> Result<Hits> {
         })?
         .collect::<Result<_>>()?;
     let messages = db
-        .prepare(&format!("{HIT} WHERE m.kind <> 'deleted' AND m.text LIKE ?1 ESCAPE '\\' ORDER BY m.ts DESC, m.n DESC LIMIT 100"))?
+        .prepare(&format!("{HIT} WHERE m.kind NOT IN ('deleted', 'system') AND m.text LIKE ?1 ESCAPE '\\' ORDER BY m.ts DESC, m.n DESC LIMIT 100"))?
         .query_map([&find], hit)?
         .collect::<Result<_>>()?;
     Ok(Hits { people, groups, messages })
@@ -189,6 +216,8 @@ pub fn search(path: &Path, text: &str) -> Result<Hits> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Waiting {
+    pub mentions: Vec<String>,
+    pub voice: bool,
     pub chat: String,
     pub id: String,
     pub text: String,
@@ -206,6 +235,7 @@ pub struct Changes {
     pub merged: Vec<(String, String)>,
     /// (chat, message) for new incoming live messages in chats that are not muted.
     pub notify: Vec<(String, String)>,
+    pub arrivals: Vec<(String, String, Option<String>)>,
 }
 
 impl Changes {
@@ -222,6 +252,7 @@ impl Changes {
         }
         self.merged.extend(other.merged);
         self.notify.extend(other.notify);
+        self.arrivals.extend(other.arrivals);
     }
 }
 
@@ -283,7 +314,7 @@ impl Store {
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(EXTRAS)?;
-            tx.execute_batch("PRAGMA user_version = 5")?;
+            tx.execute_batch("PRAGMA user_version = 6")?;
         }
         if version == 1 {
             // Also drops masked numbers (+91∙∙∙∙∙∙∙∙18) that were saved as names;
@@ -317,6 +348,10 @@ impl Store {
             tx.execute_batch(EXTRAS)?;
             tx.execute_batch("PRAGMA user_version = 5;")?;
         }
+        if (1..=5).contains(&version) {
+            tx.execute_batch(EXTRAS)?;
+            tx.execute_batch("PRAGMA user_version = 6;")?;
+        }
         tx.commit()?;
         Ok(store)
     }
@@ -346,9 +381,20 @@ impl Store {
         if seq <= done {
             return Ok(changes);
         }
+        let removed: Option<String> = if let Event::Delete {chat,id} = event {
+            tx.query_row("SELECT path FROM messages WHERE chat=? AND id=? AND path IS NOT NULL",
+                [chat,id], |r| r.get(0)).optional()?
+        } else { None };
         effects(&tx, event, now, &mut changes)?;
         tx.execute("INSERT INTO meta VALUES ('seq', ?) ON CONFLICT DO UPDATE SET value = excluded.value", [seq.to_string()])?;
         tx.commit()?;
+        if let Some(path) = removed && let Some(db) = self.path() && let Some(root) = db.parent() {
+            // Never delete the original of an attachment the user selected.
+            let path = Path::new(&path);
+            if [root.join("media"), root.join("voice")].iter().any(|dir| path.parent() == Some(dir.as_path())) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         Ok(changes)
     }
 
@@ -419,17 +465,106 @@ impl Store {
         )?;
         let mut rows: Vec<MessageRow> = q.query_map(params![chat, limit as i64], message_row)?.collect::<Result<_>>()?;
         rows.reverse();
+        let ids: HashSet<String> = rows.iter().map(|m| m.id.clone()).collect();
+        if !ids.is_empty() {
+            let mut mentions = self.mention_map(chat, &ids)?;
+            for row in &mut rows {
+                if let Some(list) = mentions.remove(&row.id) {
+                    row.mentions = list;
+                }
+            }
+        }
         if self.meta("me")?.as_deref() == Some(chat) {
             rows.iter_mut().filter(|m| m.from_me).for_each(|m| m.status = seen(true, m.status));
         }
         Ok(rows)
     }
 
+    /// Mentions for the selected messages, resolved to the names the app shows.
+    fn mention_map(&self, chat: &str, ids: &HashSet<String>) -> Result<HashMap<String, Vec<Mention>>> {
+        let me = self.meta("me")?;
+        let mut q = self.db.prepare_cached(
+            "SELECT mm.id, mm.person, mm.user, k.name, c.name, k.notify
+             FROM message_mentions mm
+             LEFT JOIN contacts k ON k.id = mm.person
+             LEFT JOIN chats c ON c.id = mm.person
+             WHERE mm.chat = ?1
+             ORDER BY mm.id, mm.n",
+        )?;
+        let mut rows = q.query(params![chat])?;
+        let mut out: HashMap<String, Vec<Mention>> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let message: String = r.get(0)?;
+            if !ids.contains(&message) {
+                continue;
+            }
+            let id: String = r.get(1)?;
+            let user: String = r.get(2)?;
+            let saved: Option<String> = r.get(3)?;
+            let chat_name: Option<String> = r.get(4)?;
+            let notify: Option<String> = r.get(5)?;
+            let name = person(&id, saved.as_deref(), chat_name.as_deref(), notify.as_deref(), me.as_deref());
+            let list = out.entry(message).or_default();
+            if !list.iter().any(|m| m.user == user && m.id == id) {
+                list.push(Mention { id, user, name });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Messages pinned in this chat, oldest first, with resolved author names.
+    pub fn pinned(&self, chat: &str) -> Result<Vec<Pinned>> {
+        let me = self.meta("me")?;
+        let me_ref = me.as_deref();
+        let mut q = self.db.prepare_cached(
+            "SELECT m.id, m.ts, m.kind, m.text, m.sender, k.name, sc.name, k.notify, m.from_me
+             FROM messages m
+             LEFT JOIN contacts k ON k.id = m.sender
+             LEFT JOIN chats sc ON sc.id = m.sender
+             WHERE m.chat = ?1 AND m.pinned = 1 AND m.kind <> 'deleted'
+             ORDER BY m.ts ASC, m.n ASC",
+        )?;
+        let mut rows: Vec<Pinned> = q
+            .query_map([chat], |r| {
+                let from_me: bool = r.get(8)?;
+                let sender_id: Option<String> = r.get(4)?;
+                let saved: Option<String> = r.get(5)?;
+                let chat_name: Option<String> = r.get(6)?;
+                let notify: Option<String> = r.get(7)?;
+                let sender = if from_me {
+                    "You".to_owned()
+                } else {
+                    person(sender_id.as_deref().unwrap_or(""), saved.as_deref(), chat_name.as_deref(), notify.as_deref(), me_ref)
+                };
+                Ok(Pinned { id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?, text: r.get(3)?, sender, mentions: vec![] })
+            })?
+            .collect::<Result<_>>()?;
+        let ids: HashSet<String> = rows.iter().map(|m| m.id.clone()).collect();
+        if !ids.is_empty() {
+            let mut mentions = self.mention_map(chat, &ids)?;
+            for row in &mut rows {
+                if let Some(list) = mentions.remove(&row.id) {
+                    row.mentions = list;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     /// The newest messages in a chat that contain `text`.
+    pub fn access_text(&self, chat: &str, query: &str) -> Result<Vec<serde_json::Value>> {
+        self.db.prepare_cached("SELECT m.ts,m.from_me,substr(m.text,1,2000) FROM messages m JOIN chats c ON c.id=m.chat
+            WHERE m.chat=?1 AND m.kind='text' AND m.status>=2 AND c.disappearing=0 AND c.blocked=0
+            AND m.text LIKE ?2 ESCAPE '\\' ORDER BY m.ts DESC,m.n DESC LIMIT 20")?
+            .query_map(params![chat, like(query)], |r| Ok(serde_json::json!({
+                "timestamp":r.get::<_,i64>(0)?, "fromMe":r.get::<_,bool>(1)?, "text":r.get::<_,String>(2)?
+            })))?.collect()
+    }
+
     pub fn find(&self, chat: &str, text: &str, limit: usize) -> Result<Vec<Found>> {
         let like = like(text);
         self.db
-            .prepare_cached("SELECT id, ts, text FROM messages WHERE chat = ?1 AND text LIKE ?2 ESCAPE '\\' ORDER BY ts DESC, n DESC LIMIT ?3")?
+            .prepare_cached("SELECT id, ts, text FROM messages WHERE chat = ?1 AND kind <> 'system' AND text LIKE ?2 ESCAPE '\\' ORDER BY ts DESC, n DESC LIMIT ?3")?
             .query_map(params![chat, like, limit as i64], |r| Ok(Found { id: r.get(0)?, ts: r.get(1)?, text: r.get(2)? }))?
             .collect()
     }
@@ -442,7 +577,17 @@ impl Store {
         self.db.prepare_cached(&format!("{HIT} WHERE m.starred ORDER BY m.ts DESC, m.n DESC LIMIT 300"))?.query_map([], hit)?.collect()
     }
 
-    /// Saved contacts whose name contains `text`, as (id, name).
+    /// Current group participants, including people outside the address book.
+    pub fn group_people(&self, chat: &str) -> Result<Vec<(String, String)>> {
+        self.db.prepare_cached("SELECT m.person,k.name,k.notify FROM members m LEFT JOIN contacts k ON k.id=m.person
+            WHERE m.chat=? ORDER BY coalesce(k.name,k.notify,m.person) COLLATE NOCASE,m.person")?
+            .query_map([chat], |r| {
+                let id: String = r.get(0)?;
+                let name = person(&id, r.get::<_,Option<String>>(1)?.as_deref(), None, r.get::<_,Option<String>>(2)?.as_deref(), None);
+                Ok((id, name))
+            })?.collect()
+    }
+
     pub fn people(&self, text: &str) -> Result<Vec<(String, String)>> {
         self.db
             .prepare_cached(
@@ -505,6 +650,16 @@ impl Store {
         Ok(self.db.query_row(&format!("{HIT} WHERE m.chat = ? AND m.id = ?"), [chat, id], hit).optional()?.map(|h| h.sender).filter(|s| !s.is_empty()))
     }
 
+    /// The jid of the person who wrote a received message, for their profile photo.
+    pub fn message_author(&self, chat: &str, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT sender FROM messages WHERE chat = ? AND id = ? AND from_me = 0", [chat, id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+            .filter(|s| !s.is_empty()))
+    }
+
     pub fn message_text(&self, chat: &str, id: &str) -> Result<Option<(String, String, String)>> {
         self.db
             .query_row(
@@ -548,24 +703,32 @@ impl Store {
             "INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status, quote_id, quote_sender, quote_text, file_name, size, path) VALUES (?, ?, ?, 1, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
             params![w.chat, w.id, me, ts, kind, w.text, w.quote, quote_sender, quote_text, file, size, w.path],
         )?;
+        if !w.mentions.is_empty() {
+            let refs = w.mentions.iter().map(|id| MentionRef {
+                id: id.clone(), user: id.split('@').next().unwrap_or_default().to_string()
+            }).collect::<Vec<_>>();
+            set_mentions(&tx, &w.chat, &w.id, &refs)?;
+        }
         tx.execute("INSERT INTO chats (id, ts) VALUES (?, ?) ON CONFLICT DO UPDATE SET ts = excluded.ts, draft = '', archived = 0", params![w.chat, ts])?;
         tx.commit()
     }
 
     pub fn waiting(&self) -> Result<Vec<Waiting>> {
         self.db
-            .prepare_cached("SELECT m.chat, m.id, m.text, m.quote_id, m.path, m.chat NOT LIKE '%@g.us' AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.chat = m.chat AND o.id <> m.id)
+            .prepare_cached("SELECT m.chat, m.id, m.text, m.quote_id, m.path, m.chat NOT LIKE '%@g.us' AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.chat = m.chat AND o.id <> m.id), m.kind='voice',
+                 (SELECT group_concat(person, ',') FROM message_mentions WHERE chat=m.chat AND id=m.id)
                  FROM messages m WHERE m.status = 1 AND m.from_me ORDER BY m.n")?
-            .query_map([], |r| Ok(Waiting { chat: r.get(0)?, id: r.get(1)?, text: r.get(2)?, quote: r.get(3)?, path: r.get(4)?, fresh: r.get(5)? }))?
+            .query_map([], |r| Ok(Waiting { chat: r.get(0)?, id: r.get(1)?, text: r.get(2)?, quote: r.get(3)?, path: r.get(4)?, fresh: r.get(5)?, voice: r.get(6)?,
+                mentions: r.get::<_, Option<String>>(7)?.unwrap_or_default().split_terminator(',').map(str::to_owned).collect() }))?
             .collect()
     }
 
     pub fn set_status(&self, chat: &str, id: &str, status: u8) -> Result<()> {
-        self.db.execute("UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2 AND (status < ?3 OR ?3 <= 1)", params![chat, id, status]).map(drop)
+        self.db.execute("UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2 AND (status < ?3 OR (status = 1 AND ?3 = 0))", params![chat, id, status]).map(drop)
     }
 
     pub fn set_path(&self, chat: &str, id: &str, path: &str) -> Result<()> {
-        self.db.execute("UPDATE messages SET path = ? WHERE chat = ? AND id = ?", [path, chat, id]).map(drop)
+        self.db.execute("UPDATE messages SET path = ? WHERE chat = ? AND id = ? AND kind <> 'deleted'", [path, chat, id]).map(drop)
     }
 
     pub fn set_draft(&self, chat: &str, draft: &str) -> Result<()> {
@@ -574,12 +737,16 @@ impl Store {
 
     /// What `flag` would change, as it is now.
     pub fn flag(&self, chat: &str, flag: Flag) -> Result<Flag> {
+        if matches!(flag, Flag::Reminder(_)) {
+            return self.db.query_row("SELECT unread = -1 FROM chats WHERE id = ?", [chat], |r| Ok(Flag::Reminder(r.get(0)?)));
+        }
         let row = self.db.query_row("SELECT pinned, archived, muted_until FROM chats WHERE id = ?", [chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         let (pinned, archived, until) = row.unwrap_or_default();
         Ok(match flag {
             Flag::Pinned(_) => Flag::Pinned(pinned),
             Flag::Archived(_) => Flag::Archived(archived),
             Flag::MutedUntil(_) => Flag::MutedUntil(until),
+            Flag::Reminder(_) => unreachable!(),
         })
     }
 
@@ -588,21 +755,27 @@ impl Store {
             Flag::Pinned(v) => ("pinned", v as i64),
             Flag::Archived(v) => ("archived", v as i64),
             Flag::MutedUntil(v) => ("muted_until", v),
+            Flag::Reminder(v) => {
+                // A late rollback must never erase new incoming messages.
+                return self.db.execute("UPDATE chats SET unread = ? WHERE id = ? AND unread <= 0", params![if v { -1 } else { 0 }, chat]).map(drop);
+            }
         };
         self.db.execute(&format!("UPDATE chats SET {column} = ? WHERE id = ?"), params![value, chat]).map(drop)
     }
 
-    /// Clears the count and remembers which receipts are owed. False when nothing was unread.
-    pub fn mark_read(&mut self, chat: &str) -> Result<bool> {
+    /// Return the previous count so the engine can clear a reminder separately.
+    pub fn mark_read(&mut self, chat: &str) -> Result<i64> {
         let tx = self.db.transaction()?;
         let unread: i64 = tx.query_row("SELECT unread FROM chats WHERE id = ?", [chat], |r| r.get(0)).optional()?.unwrap_or(0);
         if unread == 0 {
-            return Ok(false);
+            return Ok(0);
         }
-        tx.execute("INSERT OR IGNORE INTO receipts SELECT chat, id FROM messages WHERE chat = ? AND NOT from_me ORDER BY ts DESC, n DESC LIMIT ?", params![chat, unread])?;
+        if unread > 0 {
+            tx.execute("INSERT OR IGNORE INTO receipts SELECT chat, id FROM messages WHERE chat = ? AND NOT from_me ORDER BY ts DESC, n DESC LIMIT ?", params![chat, unread])?;
+        }
         tx.execute("UPDATE chats SET unread = 0 WHERE id = ?", [chat])?;
         tx.commit()?;
-        Ok(true)
+        Ok(unread)
     }
 
     pub fn receipts(&self) -> Result<Vec<(String, Vec<String>)>> {
@@ -625,12 +798,13 @@ impl Store {
 
     /// After unlinking: the account's data goes, preferences stay.
     pub fn wipe(&self) -> Result<()> {
-        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM thumbs; DELETE FROM members; DELETE FROM meta WHERE key IN ('me', 'me_name', 'me_username', 'emoji_recent', 'lock'); COMMIT; VACUUM;")
+        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM message_mentions; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM thumbs; DELETE FROM members; DELETE FROM meta WHERE key IN ('me', 'me_name', 'me_username', 'emoji_recent', 'lock'); COMMIT; VACUUM;")
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Flag {
+    Reminder(bool),
     Pinned(bool),
     Archived(bool),
     MutedUntil(i64),
@@ -690,6 +864,7 @@ fn message_row(r: &Row) -> Result<MessageRow> {
         reactions: r.get::<_, Option<String>>(25)?.unwrap_or_default(),
         forwarded: r.get(29)?, album: r.get(30)?,
         link: match (r.get(31)?, r.get(32)?) { (Some(url), Some(title)) => Some(LinkCard { url, title, text: r.get(33)? }), _ => None },
+        mentions: vec![],
         mine: r.get::<_, Option<String>>(34)?.unwrap_or_default(),
     })
 }
@@ -717,13 +892,25 @@ fn jpeg(base64: &Option<String>) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(base64.as_ref()?).ok()
 }
 
+fn set_mentions(tx: &Transaction, chat: &str, id: &str, list: &[MentionRef]) -> Result<()> {
+    tx.execute("DELETE FROM message_mentions WHERE chat = ? AND id = ?", [chat, id])?;
+    if list.is_empty() {
+        return Ok(());
+    }
+    let mut insert = tx.prepare_cached("INSERT OR REPLACE INTO message_mentions (chat, id, person, user, n) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+    for (n, m) in list.iter().enumerate() {
+        insert.execute(params![chat, id, m.id, m.user, n as i64])?;
+    }
+    Ok(())
+}
+
 fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Result<()> {
     match event {
         Event::Chats { chats } => {
             let mut q = tx.prepare_cached(
                 "INSERT INTO chats (id, name, ts, unread, pinned, muted_until, archived, disappearing, blocked)
                  VALUES (?1, nullif(trim(?2), ''), coalesce(?3, 0), coalesce(?4, 0), coalesce(?5, 0), coalesce(?6, 0), coalesce(?7, 0), coalesce(?8, 0), coalesce(?9, 0))
-                 ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(?2), ''), name), ts = max(ts, coalesce(?3, 0)), unread = coalesce(?4, unread),
+                 ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(?2), ''), name), ts = max(ts, coalesce(?3, 0)), unread = CASE WHEN ?4 = -1 AND unread > 0 THEN unread ELSE coalesce(?4, unread) END,
                    pinned = coalesce(?5, pinned), muted_until = coalesce(?6, muted_until), archived = coalesce(?7, archived),
                    disappearing = coalesce(?8, disappearing), blocked = coalesce(?9, blocked)",
             )?;
@@ -757,7 +944,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             )?;
             let mut chat = tx.prepare_cached(
                 "INSERT INTO chats (id, ts, unread) VALUES (?1, ?2, ?3)
-                 ON CONFLICT DO UPDATE SET ts = max(ts, ?2), unread = unread + ?3
+                 ON CONFLICT DO UPDATE SET ts = max(ts, ?2), unread = CASE WHEN ?3 > 0 THEN max(0, unread) + ?3 ELSE unread END
                  RETURNING (muted_until > ?4 OR archived) != 0",
             )?;
             let mut notify = tx.prepare_cached(
@@ -784,7 +971,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                 }
                 if let Some(jpeg) = jpeg(&m.thumb) { thumb.execute(params![m.chat, m.id, jpeg])?; }
                 if let Some(l) = &m.link { card.execute(params![m.chat, m.id, l.url, l.title, l.text])?; }
-                let counts = new && !m.from_me && *origin != Origin::History && !matches!(m.kind.as_str(), "deleted" | "album");
+                if let Some(list) = &m.mentions && !list.is_empty() { set_mentions(tx, &m.chat, &m.id, list)?; }
+                let counts = new && !m.from_me && *origin != Origin::History && !matches!(m.kind.as_str(), "deleted" | "album" | "system");
                 let muted: bool = chat.query_row(params![m.chat, m.ts, counts as i64, now], |r| r.get(0))?;
                 // Only a direct/group peer's incoming push name is learned. Our own
                 // name and group ids never become a title.
@@ -801,6 +989,9 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                     }
                 }
                 out.touch(&m.chat);
+                if counts && *origin == Origin::Live {
+                    out.arrivals.push((m.chat.clone(), m.id.clone(), m.sender.clone()));
+                }
                 if counts && *origin == Origin::Live && !muted {
                     out.notify.push((m.chat.clone(), m.id.clone()));
                 }
@@ -815,14 +1006,21 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                 }
             }
         }
-        Event::Edit { chat, id, text } => {
-            tx.execute("UPDATE messages SET text = ?, edited = 1 WHERE chat = ? AND id = ?", [text, chat, id])?;
+        Event::Edit { chat, id, text, mentions } => {
+            if tx.execute("UPDATE messages SET text = ?, edited = 1, link_url = NULL, link_title = NULL, link_text = NULL WHERE chat = ? AND id = ? AND kind != 'deleted'", [text, chat, id])? == 0 {
+                return Ok(());
+            }
+            if let Some(list) = mentions {
+                set_mentions(tx, chat, id, list)?;
+            }
             out.touch(chat);
         }
         Event::Delete { chat, id } => {
-            tx.execute("UPDATE messages SET kind = 'deleted', text = '', quote_id = NULL, path = NULL, mime = NULL, file_name = NULL, link_url = NULL WHERE chat = ? AND id = ?", [chat, id])?;
+            tx.execute("UPDATE messages SET kind = 'deleted', text = '', quote_id = NULL, quote_text = NULL, quote_sender = NULL, path = NULL, mime = NULL, file_name = NULL, link_url = NULL, link_title = NULL, link_text = NULL, pinned = 0, starred = 0 WHERE chat = ? AND id = ?", [chat, id])?;
+            tx.execute("UPDATE messages SET quote_text = NULL, quote_id = NULL, quote_sender = NULL WHERE chat = ? AND quote_id = ?", [chat, id])?;
             tx.execute("DELETE FROM thumbs WHERE chat = ? AND id = ?", [chat, id])?;
             tx.execute("DELETE FROM reactions WHERE chat = ? AND id = ?", [chat, id])?;
+            tx.execute("DELETE FROM message_mentions WHERE chat = ? AND id = ?", [chat, id])?;
             out.touch(chat);
         }
         Event::Reaction { chat, id, sender, emoji } => {
@@ -876,7 +1074,11 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             let mut q = tx.prepare_cached("INSERT INTO members VALUES (?, ?) ON CONFLICT DO NOTHING")?;
             people.iter().try_for_each(|who| q.execute([chat, who]).map(drop))?;
         }
-        Event::Forwarded { messages, view_once, albums, previews } => {
+        Event::Forwarded { messages, view_once, albums, previews, mentions } => {
+            for m in mentions {
+                set_mentions(tx, &m.chat, &m.id, &m.mentions)?;
+                out.touch(&m.chat);
+            }
             for m in previews {
                 if let Some(jpeg) = jpeg(&m.thumb) {
                     tx.prepare_cached("INSERT INTO thumbs SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND kind <> 'deleted') ON CONFLICT DO NOTHING")?.execute(params![m.chat, m.id, jpeg])?;
@@ -910,7 +1112,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             tx.execute(
                 "INSERT INTO chats (id, name, ts, unread, pinned, muted_until, archived, draft, disappearing, blocked)
                  SELECT ?2, nullif(trim(name), ''), ts, unread, pinned, muted_until, archived, draft, disappearing, blocked FROM chats WHERE id = ?1
-                 ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(name), ''), excluded.name), ts = max(ts, excluded.ts), unread = unread + excluded.unread,
+                 ON CONFLICT DO UPDATE SET name = coalesce(nullif(trim(name), ''), excluded.name), ts = max(ts, excluded.ts),
+                   unread = CASE WHEN unread > 0 OR excluded.unread > 0 THEN max(0, unread) + max(0, excluded.unread) ELSE min(unread, excluded.unread) END,
                    pinned = max(pinned, excluded.pinned), muted_until = max(muted_until, excluded.muted_until), draft = iif(draft = '', excluded.draft, draft),
                    disappearing = max(disappearing, excluded.disappearing), blocked = max(blocked, excluded.blocked)",
                 [from, to],
@@ -928,10 +1131,11 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             tx.execute("UPDATE messages SET quote_sender = ?2 WHERE quote_sender = ?1", [from, to])?;
             tx.execute("UPDATE OR REPLACE members SET person = ?2 WHERE person = ?1", [from, to])?;
             tx.execute("UPDATE OR REPLACE reactions SET sender = ?2 WHERE sender = ?1", [from, to])?;
+            tx.execute("UPDATE OR REPLACE message_mentions SET person = ?2 WHERE person = ?1", [from, to])?;
             out.merged.push((from.clone(), to.clone()));
             out.touch(to);
         }
-        Event::Connection { .. } | Event::History { .. } | Event::Typing { .. } | Event::Unknown => {}
+        Event::Connection { .. } | Event::History { .. } | Event::PhotoChanged { .. } | Event::Presence { .. } | Event::Call { .. } | Event::CallVideo { .. } | Event::Unknown => {}
     }
     Ok(())
 }
@@ -1020,13 +1224,30 @@ mod tests {
     }
 
     #[test]
+    fn reminder_never_queues_old_receipts_or_hides_a_new_message() {
+        let (dir, mut s) = store();
+        s.apply(1, &msg("1", 10, "history", ""), 0).unwrap();
+        s.set_flag(A, Flag::Reminder(true)).unwrap();
+        drop(s);
+        let mut s = Store::open(&dir.path().join("t.db")).unwrap();
+        assert_eq!(only(&s).unread, -1);
+        assert_eq!(s.mark_read(A).unwrap(), -1);
+        assert!(s.receipts().unwrap().is_empty());
+        s.set_flag(A, Flag::Reminder(true)).unwrap();
+        s.apply(2, &msg("2", 11, "live", ""), 0).unwrap();
+        s.set_flag(A, Flag::Reminder(false)).unwrap();
+        assert_eq!(s.mark_read(A).unwrap(), 1);
+        assert_eq!(s.receipts().unwrap()[0].1, ["2"]);
+    }
+
+    #[test]
     fn reading_owes_a_receipt_until_it_is_sent() {
         let (_d, mut s) = store();
         for i in 1..=3 {
             s.apply(i, &msg(&i.to_string(), i, if i == 1 { "history" } else { "live" }, ""), 0).unwrap();
         }
-        assert!(s.mark_read(A).unwrap());
-        assert!(!s.mark_read(A).unwrap());
+        assert!(s.mark_read(A).unwrap() > 0);
+        assert_eq!(s.mark_read(A).unwrap(), 0);
         let owed = s.receipts().unwrap();
         assert_eq!(owed, [(A.to_owned(), vec!["2".to_owned(), "3".to_owned()])]);
         s.receipts_sent(A, &owed[0].1).unwrap();
@@ -1037,7 +1258,7 @@ mod tests {
     fn a_queued_message_waits_then_ticks_only_move_forward() {
         let (_d, mut s) = store();
         s.apply(1, &msg("1", 1000, "live", ""), 0).unwrap();
-        let w = Waiting { chat: A.into(), id: "OUT".into(), text: "yo".into(), quote: Some("1".into()), path: None, fresh: false };
+        let w = Waiting { chat: A.into(), id: "OUT".into(), text: "yo".into(), quote: Some("1".into()), path: None, fresh: false, voice: false, mentions: vec![] };
         s.queue(&w, "text", 500).unwrap();
         assert_eq!(s.waiting().unwrap(), [w]);
         let last = s.messages(A, 1).unwrap().remove(0);
@@ -1048,6 +1269,9 @@ mod tests {
         s.apply(2, &tick(4), 0).unwrap();
         s.apply(3, &tick(3), 0).unwrap();
         s.apply(4, &tick(0), 0).unwrap();
+        s.set_status(A, "OUT", 0).unwrap();
+        s.set_status(A, "OUT", 1).unwrap();
+        assert!(s.waiting().unwrap().is_empty());
         assert_eq!(s.messages(A, 1).unwrap()[0].status, 4);
     }
 
@@ -1457,6 +1681,75 @@ mod tests {
         s.apply(9, &serde_json::from_str(r#"{"event":"chatCleared","chat":"1@s.whatsapp.net"}"#).unwrap(), 0).unwrap();
         assert!(s.messages("1@s.whatsapp.net", 10).unwrap().is_empty());
         assert_eq!(only(&s).name, "Asha", "the chat itself stays");
+    }
+
+    #[test]
+    fn mentions_resolve_names_and_follow_contacts_edits_and_merges() {
+        let (_d, mut s) = store();
+        let lid = "123456789012345@lid";
+        s.apply(1, &event(&format!(
+            r#"{{"event":"contacts","contacts":[{{"id":"{A}","name":"Asha"}},{{"id":"{lid}","notify":"M"}}]}}"#
+        )), 0).unwrap();
+        s.apply(2, &event(&format!(
+            r#"{{"event":"messages","origin":"live","messages":[{{"id":"m1","chat":"{G}","sender":"{A}","fromMe":false,"ts":10,"kind":"text","text":"@123456789012345 @919876543210 hi","status":3,"mentions":[{{"id":"{lid}","user":"123456789012345"}},{{"id":"{A}","user":"919876543210"}}]}}]}}"#
+        )), 0).unwrap();
+        let m = &s.messages(G, 10).unwrap()[0];
+        assert_eq!(
+            m.mentions.iter().map(|m| (m.user.as_str(), m.name.as_str())).collect::<Vec<_>>(),
+            [("123456789012345", "~M"), ("919876543210", "Asha")]
+        );
+
+        // Contact name changes are reflected without touching the message.
+        s.apply(3, &event(&format!(r#"{{"event":"contacts","contacts":[{{"id":"{A}","name":"Asha Rao"}}]}}"#)), 0).unwrap();
+        assert_eq!(s.messages(G, 10).unwrap()[0].mentions[1].name, "Asha Rao");
+
+        // A learned alias rekeys the mention's person id.
+        s.apply(4, &event(&format!(r#"{{"event":"merge","from":"{lid}","to":"{A}"}}"#)), 0).unwrap();
+        let m = &s.messages(G, 10).unwrap()[0];
+        assert_eq!((m.mentions[0].id.as_str(), m.mentions[0].name.as_str()), (A, "Asha Rao"));
+
+        // Editing replaces the mentions (including clearing them).
+        s.apply(5, &event(&format!(
+            r#"{{"event":"edit","chat":"{G}","id":"m1","text":"@333 renamed","mentions":[{{"id":"{A}","user":"333"}}]}}"#
+        )), 0).unwrap();
+        let m = &s.messages(G, 10).unwrap()[0];
+        assert_eq!((m.text.as_str(), m.mentions.len(), m.mentions[0].user.as_str()), ("@333 renamed", 1, "333"));
+        s.apply(6, &event(&format!(r#"{{"event":"edit","chat":"{G}","id":"m1","text":"plain","mentions":[]}}"#)), 0).unwrap();
+        assert!(s.messages(G, 10).unwrap()[0].mentions.is_empty());
+
+        // Older messages get mentions through the forwarded backfill event.
+        s.apply(7, &event(&format!(
+            r#"{{"event":"messages","origin":"history","messages":[{{"id":"old","chat":"{G}","sender":"{A}","fromMe":false,"ts":9,"kind":"text","text":"@444 old","status":3}}]}}"#
+        )), 0).unwrap();
+        s.apply(8, &event(&format!(
+            r#"{{"event":"forwarded","messages":[],"mentions":[{{"chat":"{G}","id":"old","mentions":[{{"id":"{A}","user":"444"}}]}}]}}"#
+        )), 0).unwrap();
+        let old = s.messages(G, 10).unwrap().into_iter().find(|m| m.id == "old").unwrap();
+        assert_eq!((old.mentions[0].user.as_str(), old.mentions[0].name.as_str()), ("444", "Asha Rao"));
+    }
+
+    #[test]
+    fn pinned_messages_are_listed_in_order_and_system_notices_do_not_count_as_unread() {
+        let (_d, mut s) = store();
+        s.apply(1, &event(&format!(r#"{{"event":"contacts","contacts":[{{"id":"{A}","name":"Asha"}}]}}"#)), 0).unwrap();
+        s.apply(2, &msg("1", 10, "live", ""), 0).unwrap();
+        s.apply(3, &msg("2", 11, "live", ""), 0).unwrap();
+        s.apply(4, &event(&format!(r#"{{"event":"mark","chat":"{A}","id":"2","pinned":true}}"#)), 0).unwrap();
+        s.apply(5, &event(&format!(r#"{{"event":"mark","chat":"{A}","id":"1","pinned":true}}"#)), 0).unwrap();
+        let pins = s.pinned(A).unwrap();
+        assert_eq!(pins.iter().map(|p| (p.id.as_str(), p.sender.as_str())).collect::<Vec<_>>(), [("1", "Asha"), ("2", "Asha")]);
+
+        // A live pin notice is shown in the thread but never adds unread or notifies.
+        let changes = s.apply(6, &event(&format!(
+            r#"{{"event":"messages","origin":"live","messages":[{{"id":"p1","chat":"{A}","sender":"{A}","senderName":"Asha","fromMe":false,"ts":12,"kind":"system","text":"pinned a message.","status":3}}]}}"#
+        )), 0).unwrap();
+        assert!(changes.notify.is_empty());
+        assert_eq!(only(&s).unread, 2);
+        assert_eq!(s.messages(A, 10).unwrap().last().unwrap().kind, "system");
+        assert_eq!(s.find(A, "pinned", 10).unwrap().len(), 0, "notices are not search hits");
+
+        s.apply(7, &event(&format!(r#"{{"event":"mark","chat":"{A}","id":"2","pinned":false}}"#)), 0).unwrap();
+        assert_eq!(s.pinned(A).unwrap().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["1"]);
     }
 
     #[test]

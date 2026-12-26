@@ -3,16 +3,19 @@ mod theme;
 #[cfg(test)]
 mod bench;
 mod bubble;
+mod call;
 mod emoji;
 mod frame;
 mod panels;
 mod view;
 mod widgets;
+mod compose;
+mod access;
 
 use crate::engine::{self, Command, Update};
 use crate::platform;
 use crate::protocol::Link;
-use crate::store::{ChatRow, Flag, Found, MessageRow, Store};
+use crate::store::{ChatRow, Flag, Found, MessageRow, Pinned, Store};
 use iced::widget::operation::AbsoluteOffset;
 use iced::widget::{image, operation, text_editor};
 use iced::{Point, Subscription, Task, keyboard, window};
@@ -22,6 +25,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use call::CallAction;
 use panels::{Do, Page, Side};
 use theme::{DARK, LIGHT, Palette};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -35,6 +39,7 @@ pub const SEARCH: &str = "search";
 pub const COMPOSER: &str = "composer";
 pub const FORWARD: &str = "forward";
 pub const FIND: &str = "find";
+pub const JOIN: &str = "join-link";
 /// Loading more than this to reach an old message would make the chat slow.
 const REACH: usize = 1500;
 pub const ROW: f32 = 76.0;
@@ -81,7 +86,7 @@ pub enum Menu { App, Chat { id: String }, Message(String), React(String), Delete
     /// The rest is about the open chat: the menu behind its three dots, and what that opens.
     /// Who reacted to a message.
     Reactions(String),
-    Thread, Info, Find, Disappearing, CallLink, Sure(Sure),
+    Thread, Info, Find, Disappearing, CallLink, JoinCall, Sure(Sure),
     /// Our own profile photo: what can be done with it, and whether to remove it.
     OwnPhoto, DropPhoto,
     /// Somebody's photo over the whole window.
@@ -109,6 +114,12 @@ pub enum Message {
     JumpLatest,
     Edit(text_editor::Action),
     Submit,
+    Amend(String),
+    CancelAmend,
+    Mention(String),
+    Voice(compose::Action),
+    ServiceTick,
+    ToggleAccess,
     Attach,
     Attached(Option<PathBuf>),
     Menu(Option<Menu>),
@@ -145,12 +156,33 @@ pub enum Message {
     Find(String),
     /// Shows a message in the open chat; its position comes back in `Found`.
     Jump(String),
+    /// Cycles through the chat's pinned messages and jumps to the active one.
+    JumpPinned,
     Located(f32),
     Unlight(String),
     Export,
     Exported(String, Option<PathBuf>),
     Disappearing(i64),
     CallLink(bool),
+    /// Places a voice or video call in a chat.
+    StartCall { chat: String, video: bool },
+    /// Opens the join dialog with a link found in a message.
+    JoinLinkPrompt(String),
+    /// The call link typed into the join dialog.
+    JoinInput(String),
+    /// Joins a call link, optionally with our camera on.
+    JoinCall { link: String, video: bool },
+    /// Controls the call on screen.
+    Call(CallAction),
+    /// Closes the call screen after it has ended.
+    CallDismiss(String),
+    /// Once a second while a call is on screen, for its timer.
+    CallTick,
+    /// Once a second while anyone shows as typing, to expire stale typing.
+    PresenceTick,
+    HideDots,
+    /// Periodically re-subscribes presence so a missed update cannot leave stale status.
+    PresenceRefresh,
     Unblock,
     Sure(Sure),
     ForwardQuery(String),
@@ -179,6 +211,8 @@ pub enum Message {
     Focus(bool),
     Resized(f32, f32),
     Key(Shortcut),
+    /// The native window id, used for Windows taskbar call controls.
+    WindowHandle(u64),
     CloseWindow(window::Id),
     Window(Chrome),
 }
@@ -188,12 +222,32 @@ pub enum Shortcut { Search, Escape }
 
 pub struct Reply { pub id: String, pub sender: String, pub name: String, pub text: String }
 
+/// Live presence of the other side of a chat. Nothing is persisted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Presence {
+    pub online: bool,
+    pub typing: bool,
+    /// Unix seconds, when WhatsApp shares it and the person is not online.
+    pub last_seen: Option<i64>,
+    /// When the current typing update arrived, for the 12-second expiry.
+    pub(super) typing_at: Option<std::time::Instant>,
+}
+
+/// Typing stops by itself if WhatsApp's paused update never arrives.
+const TYPING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
 pub struct Thread {
+    motion: bubble::Motion,
+    typist: Option<String>,
+    paused: Option<std::time::Instant>,
     pub chat: String,
     pub messages: Vec<MessageRow>,
     pub limit: usize,
+    /// Currently pinned messages, oldest first, for the bar under the header.
+    pub pins: Vec<Pinned>,
+    /// Which pinned message the bar shows and jumps to.
+    pub pin_at: usize,
     pub reply: Option<Reply>,
-    pub typing: bool,
     pub pictures: HashMap<String, image::Handle>,
     decoding: HashSet<String>,
     /// `pictures`, oldest first, so that the ones seen last are kept.
@@ -283,11 +337,15 @@ fn latest() -> Task<Message> { offset_from_bottom(0.0) }
 impl Thread {
     fn new(chat: String) -> Self {
         Self {
+            motion: Default::default(),
+            typist: None,
+            paused: None,
             chat,
             messages: vec![],
             limit: PAGE,
+            pins: vec![],
+            pin_at: 0,
             reply: None,
-            typing: false,
             pictures: HashMap::new(),
             decoding: HashSet::new(),
             kept: Default::default(),
@@ -533,6 +591,7 @@ impl ScrollMeter {
 /// decoded-thumbnail cache is bounded separately from that tiny metadata.
 #[derive(Default)]
 struct Avatars {
+    checked: HashMap<String, std::time::Instant>,
     epoch: u64,
     inflight: HashSet<String>,
     known: HashMap<String, String>,
@@ -554,6 +613,7 @@ impl Avatars {
     /// running finish under the old epoch and their results are ignored.
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.checked.clear();
         self.inflight.clear();
         self.known.clear();
         self.missing.clear();
@@ -592,6 +652,7 @@ impl Avatars {
             return;
         }
         let path = self.known.remove(from);
+        if let Some(at) = self.checked.remove(from) { self.checked.entry(to.to_owned()).or_insert(at); }
         let missing = self.missing.remove(from);
         let failed = self.failed.remove(from);
         let inflight = self.inflight.remove(from);
@@ -613,6 +674,8 @@ impl Avatars {
 }
 
 pub struct App {
+    composer: compose::State,
+    access: access::Access,
     store: Store,
     commands: UnboundedSender<Command>,
     pub p: &'static Palette,
@@ -652,11 +715,19 @@ pub struct App {
     /// The panel that is sliding away, how, and how many did before.
     turn: Option<(Screen, bubble::Turn)>,
     turns: u64,
+    /// The call on screen, if one is ringing, running or just ended.
+    pub call: Option<call::CallUi>,
+    /// Whether the call is collapsed into the small bar at the top.
+    pub call_minimized: bool,
+    /// Keeps Windows' call platform and incoming-call notification up to date.
+    windows_call: platform::WindowsCall,
+    /// What is typed into the "Join a call link" dialog.
+    pub join_link: String,
     /// The photo that fills the window, and where it grew from.
     viewer: Option<image::Handle>,
     viewer_from: Point,
-    /// Notifications that wait for a photo: chat, title, words.
-    notes: Vec<(String, String, String)>,
+    /// Notifications that wait for a photo: chat, title, words, and whose photo to show.
+    notes: Vec<(String, String, String, String, String)>,
     pub problem: Option<String>,
     /// Counts them, so that each leaves by itself in time.
     problems: u64,
@@ -676,6 +747,13 @@ pub struct App {
     notice: Notice,
     outage: u32,
     focused: bool,
+    /// Last availability sent for us, so focus changes and reconnects do not repeat it.
+    online: Option<bool>,
+    /// Other people's online and typing state per chat.
+    presence: HashMap<String, Presence>,
+    activity: HashMap<String, String>,
+    /// Counts 15-second presence refreshes; every fourth refreshes every watched chat.
+    refresh_ticks: u32,
     composing: bool,
     maximized: bool,
     /// Room for everything below the title bar.
@@ -703,8 +781,13 @@ pub fn run(store: Store, commands: UnboundedSender<Command>, updates: UnboundedR
         move || {
             let (store, commands) = boot.lock().unwrap().take().expect("one window");
             let mut app = App::new(store, commands);
+            if std::env::args_os().any(|s| s == "--mcp") { app.access.start(); }
             let watch = app.watch_outage();
-            (app, Task::batch([iced::system::theme().map(Message::System), watch]))
+            let handle = window::latest().then(|id| match id {
+                Some(id) => window::raw_id::<Message>(id).map(Message::WindowHandle),
+                None => Task::none(),
+            });
+            (app, Task::batch([iced::system::theme().map(Message::System), watch, handle]))
         },
         App::update,
         view::view,
@@ -749,10 +832,13 @@ impl App {
         let side = Side::load(meta);
         let (pattern, linked) = (meta("pattern").as_deref() != Some("off"), meta("me").is_some());
         let list_w = meta("list_w").and_then(|w| w.parse().ok()).unwrap_or(view::LIST_W);
+        let windows_call = platform::WindowsCall::new(commands.clone());
         let mut app = Self {
+            composer: Default::default(), access: Default::default(),
+            activity: HashMap::new(),
             store, commands, p: &DARK, look, system_dark: true, pattern, link: Link::Connecting, linked, qr: None, by_phone: false, phone: String::new(), code: None, history: None,
             baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, list_w, thread: None,
-            draft: text_editor::Content::new(), menu: None, closing: None, menu_at: Point::ORIGIN, menu_more: false, picker, reactors: vec![], forward_query: String::new(), find: Default::default(), problem: None, problems: 0, side, turn: None, turns: 0, viewer: None, viewer_from: Point::ORIGIN, notes: vec![], fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), pointer: Default::default(), notice: Notice::None, outage: 0, focused: true, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
+            draft: text_editor::Content::new(), menu: None, closing: None, menu_at: Point::ORIGIN, menu_more: false, picker, reactors: vec![], forward_query: String::new(), find: Default::default(), problem: None, problems: 0, side, turn: None, turns: 0, call: None, call_minimized: false, windows_call, join_link: String::new(), viewer: None, viewer_from: Point::ORIGIN, notes: vec![], fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), pointer: Default::default(), notice: Notice::None, outage: 0, focused: true, online: None, presence: HashMap::new(), refresh_ticks: 0, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
         };
         app.repaint();
         app.load_chats();
@@ -760,12 +846,12 @@ impl App {
     }
 
     fn title(&self) -> String {
-        match self.chats.iter().filter(|c| c.unread > 0 && !c.archived).count() { 0 => "Dak".into(), n => format!("({n}) Dak") }
+        match self.chats.iter().filter(|c| c.unread != 0 && !c.archived).count() { 0 => "whats-rs".into(), n => format!("({n}) whats-rs") }
     }
 
     fn theme(&self) -> iced::Theme {
         let p = self.p;
-        iced::Theme::custom("Dak", iced::theme::Palette { background: p.surface, text: p.ink, primary: p.accent, success: p.accent, warning: p.danger, danger: p.danger })
+        iced::Theme::custom("whats-rs", iced::theme::Palette { background: p.surface, text: p.ink, primary: p.accent, success: p.accent, warning: p.danger, danger: p.danger })
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -785,10 +871,98 @@ impl App {
                 },
                 _ => None,
             }),
+            if self.composer.voice.is_some() || self.composer.playback.is_some() || self.access.enabled() {
+                iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::ServiceTick)
+            } else { Subscription::none() },
+            if self.call.is_some() {
+                iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::CallTick)
+            } else {
+                Subscription::none()
+            },
+            if self.presence.values().any(|p| p.typing) {
+                iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::PresenceTick)
+            } else {
+                Subscription::none()
+            },
+            if self.linked && self.link == Link::Open && self.focused && !self.side.locked {
+                iced::time::every(std::time::Duration::from_secs(15)).map(|_| Message::PresenceRefresh)
+            } else {
+                Subscription::none()
+            },
         ])
     }
 
     fn tell(&self, c: Command) { let _ = self.commands.send(c); }
+
+    pub fn presence(&self, chat: &str) -> Presence { self.presence.get(chat).copied().unwrap_or_default() }
+
+    fn typing_label(&self, chat: &str) -> &str {
+        self.activity.get(chat).map_or("typing…", String::as_str)
+    }
+
+    /// Tells WhatsApp we are online only while the window is focused and unlocked.
+    fn share_presence(&mut self) {
+        let online = self.focused && !self.side.locked;
+        if self.link == Link::Open && self.online != Some(online) {
+            self.online = Some(online);
+            self.tell(Command::Presence { online });
+        }
+    }
+
+    /// Asks the bridge for presence updates on the open chat and the recent chats
+    /// visible in the list, so typing and online state work beyond the open thread.
+    fn watch_presence(&mut self) {
+        if self.link != Link::Open || !self.linked || self.side.locked {
+            return;
+        }
+        let mut chats = Vec::new();
+        if let Some(t) = &self.thread {
+            chats.push(t.chat.clone());
+        }
+        for row in self.visible_rows() {
+            if let Some(c) = self.shown.get(row).and_then(|i| self.chats.get(*i))
+                && !c.blocked && !chats.contains(&c.id) && chats.len() < 25 {
+                chats.push(c.id.clone());
+            }
+        }
+        for c in self.chats.iter().filter(|c| !c.archived && !c.blocked) {
+            if chats.len() >= 25 {
+                break;
+            }
+            if !chats.contains(&c.id) {
+                chats.push(c.id.clone());
+            }
+        }
+        if !chats.is_empty() {
+            self.tell(Command::Watch { chats });
+        }
+    }
+
+    /// Ends someone's typing state while keeping their online or last-seen status.
+    fn end_typing(&mut self, chat: &str) {
+        if self.presence(chat).typing && let Some(t) = self.thread.as_mut().filter(|t| t.chat == chat) {
+            t.paused = Some(std::time::Instant::now());
+        }
+        self.activity.remove(chat);
+        let Some(p) = self.presence.get_mut(chat) else { return };
+        p.typing = false;
+        p.typing_at = None;
+        if *p == Presence::default() {
+            self.presence.remove(chat);
+        }
+    }
+
+    /// Expires typing indicators whose paused update never arrived.
+    fn expire_typing(&mut self, now: std::time::Instant) {
+        for p in self.presence.values_mut() {
+            if p.typing && p.typing_at.is_some_and(|at| now.saturating_duration_since(at) >= TYPING_TIMEOUT) {
+                p.typing = false;
+                p.typing_at = None;
+            }
+        }
+        self.presence.retain(|_, p| *p != Presence::default());
+        self.activity.retain(|chat,_| self.presence.get(chat).is_some_and(|p| p.typing));
+    }
 
     /// Connecting takes a moment at every start and after short drops, so say
     /// nothing at first, then a word, and only then that something is wrong.
@@ -811,7 +985,7 @@ impl App {
                 self.chats = c;
                 if self.side.me.is_none() { self.side.me = self.store.meta("me").ok().flatten(); }
             }
-            Err(e) => self.problem = Some(format!("Dak could not read its files: {e}")),
+            Err(e) => self.problem = Some(format!("whats-rs could not read its files: {e}")),
         }
         self.sift();
     }
@@ -822,7 +996,7 @@ impl App {
         let fits = |c: &ChatRow| {
             let kind = match self.filter {
                 Filter::All => !c.archived,
-                Filter::Unread => c.unread > 0 && !c.archived,
+                Filter::Unread => c.unread != 0 && !c.archived,
                 Filter::Groups => c.is_group() && !c.archived,
                 Filter::Archived => c.archived,
             };
@@ -866,7 +1040,7 @@ impl App {
         if total == 0 {
             return 0..0;
         }
-        let chrome = view::LIST_TOP + if self.notice == Notice::Offline { NOTICE_H } else { 0.0 };
+        let chrome = view::LIST_TOP + call::list_reserved(self) + if self.notice == Notice::Offline { NOTICE_H } else { 0.0 };
         let viewport = (self.size.1 - chrome).max(0.0);
         if viewport <= 0.0 {
             return 0..0;
@@ -921,6 +1095,9 @@ impl App {
             return Task::none();
         }
         let mut targets = self.avatar_targets();
+        if let Some(chat) = self.call.as_ref().and_then(|c| c.info.chat.clone()) {
+            if !targets.contains(&chat) { targets.push(chat); }
+        }
         for who in self.panel_faces() { if !targets.contains(&who) { targets.push(who); } }
         let mut want_paths: Vec<String> = Vec::new();
         for chat in &targets {
@@ -956,11 +1133,10 @@ impl App {
                 if self.avatars.inflight.len() + asks.len() >= AVATAR_REQUESTS {
                     break;
                 }
-                if self.avatars.inflight.contains(chat)
-                    || self.avatars.known.contains_key(chat)
-                    || self.avatars.missing.contains(chat)
-                    || self.avatars.failed.contains(chat)
-                {
+                if self.avatars.inflight.contains(chat) { continue; }
+                let failed = self.avatars.failed.contains(chat);
+                let stale = self.avatars.checked.get(chat).is_some_and(|at| at.elapsed().as_secs() >= if failed { 30 } else { 300 });
+                if !stale && (self.avatars.known.contains_key(chat) || self.avatars.missing.contains(chat) || failed) {
                     continue;
                 }
                 asks.push(chat.clone());
@@ -1000,7 +1176,7 @@ impl App {
         let mut fetched = match self.store.messages(&t.chat, t.limit) {
             Ok(m) => m,
             Err(e) => {
-                self.problem = Some(format!("Dak could not read its files: {e}"));
+                self.problem = Some(format!("whats-rs could not read its files: {e}"));
                 return Task::none();
             }
         };
@@ -1013,13 +1189,22 @@ impl App {
                 match self.store.messages(&t.chat, t.limit) {
                     Ok(m) => fetched = m,
                     Err(e) => {
-                        self.problem = Some(format!("Dak could not read its files: {e}"));
+                        self.problem = Some(format!("whats-rs could not read its files: {e}"));
                         break;
                     }
                 }
             }
         }
         let effect = t.absorb(fetched);
+        // Keep the pinned bar in step with pins/unpins, including ones made
+        // elsewhere. When the shown pin disappears, fall back to the newest.
+        if let Ok(pins) = self.store.pinned(&t.chat) {
+            if t.pins != pins {
+                let was = t.pins.get(t.pin_at).map(|p| p.id.clone());
+                t.pins = pins;
+                t.pin_at = was.and_then(|id| t.pins.iter().position(|p| p.id == id)).unwrap_or_else(|| t.pins.len().saturating_sub(1));
+            }
+        }
         let chat = t.chat.clone();
         let mut pictures = Vec::new();
         // Prefetch only the photos most likely to be visible on opening. The
@@ -1069,9 +1254,34 @@ impl App {
         Task::batch([scroll, decode, small])
     }
 
+    /// Loads far enough to show `id` and scrolls to it, lighting it briefly.
+    fn jump(&mut self, id: String) -> Task<Message> {
+        self.menu = None;
+        let Some(chat) = self.thread.as_ref().map(|t| t.chat.clone()) else { return Task::none() };
+        let depth = self.store.depth(&chat, &id).unwrap_or(0);
+        if depth == 0 || depth > REACH {
+            self.problem = Some(if depth == 0 { "That message is not on this computer." } else { "That message is too far back to show here." }.into());
+            return Task::none();
+        }
+        self.thread_glide.stop();
+        if let Some(t) = &mut self.thread {
+            t.limit = t.limit.max(depth + 20);
+            t.scroll.following = false;
+            t.scroll.settling = false;
+            t.scroll.hold_top = None;
+        }
+        // Its old position no longer counts; reading it again would undo the above.
+        self.thread_scroll.reset();
+        let load = self.load_thread();
+        let id = self.together(&id).swap_remove(0);
+        if let Some(t) = &mut self.thread { t.lit = Some(id.clone()); }
+        let dim = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1600)).await }, { let id = id.clone(); move |()| Message::Unlight(id.clone()) });
+        Task::batch([load, iced::advanced::widget::operate(view::Locate::new(&id)).map(Message::Located), dim])
+    }
+
     fn save_draft(&mut self) {
         if let Some(t) = &self.thread {
-            let text = self.draft.text();
+            let text = self.composer.edit.as_ref().map(|(_, draft, _)| draft.clone()).unwrap_or_else(|| self.draft.text());
             let text = text.trim_end();
             if let Some(c) = self.chats.iter_mut().find(|c| c.id == t.chat) {
                 if c.draft != text && self.store.set_draft(&t.chat, text).is_ok() {
@@ -1092,8 +1302,12 @@ impl App {
     /// Opens a chat, at its newest message or wherever a jump goes next.
     fn enter(&mut self, id: String, newest: bool) -> Task<Message> {
         self.save_draft();
+        self.composer = Default::default();
         let draft = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
         self.draft = text_editor::Content::with_text(&draft);
+        if self.link == Link::Open && self.linked && !self.side.locked {
+            self.tell(Command::Watch { chats: vec![id.clone()] });
+        }
         self.thread = Some(Thread::new(id));
         self.thread_scroll.reset(); self.thread_glide.stop();
         self.fetching.clear();
@@ -1168,6 +1382,17 @@ impl App {
         let was = self.menu.clone();
         let trouble = self.problem.clone();
         let mut task = self.apply(message);
+        if self.access.scope.as_ref().is_some_and(|chat| self.thread.as_ref().is_none_or(|t| &t.chat != chat)) {
+            self.access.scope = None;
+        }
+        if self.side.locked || !self.linked {
+            self.access.scope = None;
+            self.composer.voice = None;
+        }
+        if self.call.is_some() || self.side.locked || !self.linked { self.composer.playback = None; }
+        if self.call.is_some() && self.composer.voice.take().is_some() {
+            self.problem = Some("Voice recording cancelled for a call.".into());
+        }
         if self.problem.is_some() && self.problem != trouble {
             self.problems += 1;
             let n = self.problems;
@@ -1189,7 +1414,7 @@ impl App {
             Message::Engine(u) => return self.engine(u),
             Message::Go(s) => return self.go(s),
             Message::Open(id) => return self.open(id),
-            Message::Close => { self.save_draft(); self.thread = None; self.thread_scroll.reset(); self.thread_glide.stop(); self.draft = text_editor::Content::new(); self.menu = None; return self.pump_avatars(); }
+            Message::Close => { self.save_draft(); self.composer = Default::default(); self.thread = None; self.thread_scroll.reset(); self.thread_glide.stop(); self.draft = text_editor::Content::new(); self.menu = None; return self.pump_avatars(); }
             Message::Search(q) => {
                 self.search = q;
                 self.sift();
@@ -1224,9 +1449,26 @@ impl App {
                     return latest();
                 }
             }
+            Message::ToggleAccess => {
+                self.menu = None;
+                if self.access.enabled() && !self.side.locked && self.linked {
+                    if let Some(t) = &self.thread {
+                        self.access.scope = (self.access.scope.as_ref() != Some(&t.chat)).then(|| t.chat.clone());
+                    }
+                }
+            }
+            Message::ServiceTick => {
+                self.access.process(&self.store, self.linked && !self.side.locked && self.link == Link::Open);
+                self.voice_action(compose::Action::Tick);
+            }
+            Message::Voice(action) => self.voice_action(action),
+            Message::Amend(id) => return self.amend(id),
+            Message::CancelAmend => self.cancel_amend(),
+            Message::Mention(id) => return self.choose_mention(id),
             Message::Edit(a) => {
                 let edits = a.is_edit();
                 self.draft.perform(a);
+                if edits { self.update_mentions(); }
                 if edits && let Some(t) = &self.thread {
                     let active = !self.draft.text().trim().is_empty();
                     if active != self.composing {
@@ -1238,15 +1480,32 @@ impl App {
             Message::Submit => {
                 let text = self.draft.text().trim().to_owned();
                 if !text.is_empty() && self.thread.is_some() {
+                    let mentions = self.composer.targets(&text);
+                    if let Some((id, _, _)) = &self.composer.edit {
+                        if self.link != Link::Open {
+                            self.problem = Some("Reconnect before editing.".into());
+                            return Task::none();
+                        }
+                        let chat = self.thread.as_ref().unwrap().chat.clone();
+                        self.tell(Command::EditText { chat, id: id.clone(), text, mentions });
+                        self.cancel_amend();
+                        return operation::focus(COMPOSER);
+                    }
+                    self.composer.selected.clear();
+                    self.composer.suggestions.clear();
                     let (quote, chat) = {
                         let t = self.thread.as_mut().unwrap();
+                        t.motion.capture();
                         let quote = t.reply.take().map(|r| r.id);
                         t.jump_latest();
                         (quote, t.chat.clone())
                     };
                     self.draft = text_editor::Content::new();
-                    self.composing = false;
-                    self.tell(Command::Send { chat, text, quote });
+                    if self.composing {
+                        self.composing = false;
+                        self.tell(Command::Typing { chat: chat.clone(), active: false });
+                    }
+                    self.tell(Command::Send { chat, text, quote, mentions });
                     return Task::batch([latest(), operation::focus(COMPOSER)]);
                 }
             }
@@ -1282,6 +1541,7 @@ impl App {
                     }
                     Some(Menu::Emoji) => { self.picker.reset(); return operation::focus(emoji::SEARCH); }
                     Some(Menu::Find) => { self.find = Default::default(); return operation::focus(FIND); }
+                    Some(Menu::JoinCall) => { self.join_link.clear(); return operation::focus(JOIN); }
                     Some(Menu::Forward(_)) => { self.forward_query.clear(); return operation::focus(FORWARD); }
                     _ => {}
                 }
@@ -1291,7 +1551,7 @@ impl App {
                 if !matches!(self.menu, Some(Menu::Photo(_))) { self.viewer = None; }
             }
             Message::Turned => self.turn = None,
-            Message::NoteDue(chat) => self.announce(&chat),
+            Message::NoteDue(id) => self.announce("", Some(&id)),
             Message::MoreReactions => {
                 self.menu_more = true;
                 if matches!(self.menu, Some(Menu::Message(_) | Menu::React(_))) { self.picker.reset(); return operation::focus(emoji::SEARCH); }
@@ -1371,28 +1631,13 @@ impl App {
                 };
                 self.find = (q, found);
             }
-            Message::Jump(id) => {
-                self.menu = None;
-                let Some(chat) = self.thread.as_ref().map(|t| t.chat.clone()) else { return Task::none() };
-                let depth = self.store.depth(&chat, &id).unwrap_or(0);
-                if depth == 0 || depth > REACH {
-                    self.problem = Some(if depth == 0 { "That message is not on this computer." } else { "That message is too far back to show here." }.into());
-                    return Task::none();
-                }
-                self.thread_glide.stop();
-                if let Some(t) = &mut self.thread {
-                    t.limit = t.limit.max(depth + 20);
-                    t.scroll.following = false;
-                    t.scroll.settling = false;
-                    t.scroll.hold_top = None;
-                }
-                // Its old position no longer counts; reading it again would undo the above.
-                self.thread_scroll.reset();
-                let load = self.load_thread();
-                let id = self.together(&id).swap_remove(0);
-                if let Some(t) = &mut self.thread { t.lit = Some(id.clone()); }
-                let dim = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1600)).await }, { let id = id.clone(); move |()| Message::Unlight(id.clone()) });
-                return Task::batch([load, iced::advanced::widget::operate(view::Locate::new(&id)).map(Message::Located), dim]);
+            Message::Jump(id) => return self.jump(id),
+            Message::JumpPinned => {
+                let Some(t) = &mut self.thread else { return Task::none() };
+                if t.pins.is_empty() { return Task::none(); }
+                t.pin_at = (t.pin_at + 1) % t.pins.len();
+                let id = t.pins[t.pin_at].id.clone();
+                return self.jump(id);
             }
             Message::Located(offset) => return offset_from_bottom(offset),
             Message::Unlight(id) => if let Some(t) = &mut self.thread && t.lit.as_ref() == Some(&id) { t.lit = None },
@@ -1418,6 +1663,53 @@ impl App {
             Message::CallLink(video) => {
                 self.menu = None;
                 if let Some(t) = &self.thread { self.tell(Command::CallLink { chat: t.chat.clone(), video }); }
+            }
+            Message::StartCall { chat, video } => {
+                let task = self.start_call(chat, video);
+                self.sync_platform_call();
+                return task;
+            }
+            Message::JoinLinkPrompt(link) => {
+                self.join_link = link;
+                self.menu = Some(Menu::JoinCall);
+                return operation::focus(JOIN);
+            }
+            Message::JoinInput(value) => self.join_link = value.chars().filter(|c| !c.is_control()).take(512).collect(),
+            Message::JoinCall { link, video } => {
+                let task = self.start_join_call(link, video);
+                self.sync_platform_call();
+                return task;
+            }
+            Message::Call(action) => {
+                let task = self.call_action(action);
+                self.sync_platform_call();
+                return task;
+            }
+            Message::CallDismiss(id) => {
+                if self.call.as_ref().is_some_and(|c| c.info.id == id && c.info.phase == crate::protocol::CallPhase::Ended) {
+                    self.call = None;
+                    self.call_minimized = false;
+                    self.sync_platform_call();
+                }
+            }
+            Message::CallTick => if self.call.is_some() { self.sync_platform_call(); },
+            Message::PresenceTick => self.expire_typing(std::time::Instant::now()),
+            Message::HideDots => {}
+            Message::PresenceRefresh => {
+                if self.link != Link::Open || !self.linked || !self.focused || self.side.locked {
+                    return Task::none();
+                }
+                self.refresh_ticks = self.refresh_ticks.wrapping_add(1);
+                if self.refresh_ticks % 4 == 0 {
+                    // Every minute: refresh our own availability and every recent chat.
+                    self.online = None;
+                    self.share_presence();
+                    self.watch_presence();
+                } else if let Some(t) = &self.thread {
+                    // Every 15 seconds: refresh the open chat, whose presence is on screen.
+                    self.tell(Command::Watch { chats: vec![t.chat.clone()] });
+                }
+                return self.pump_avatars();
             }
             Message::Unblock => if let Some(t) = &self.thread { self.tell(Command::Block { chat: t.chat.clone(), blocked: false }) },
             Message::Sure(what) => {
@@ -1448,6 +1740,7 @@ impl App {
                 }
             }
             Message::Reply(id) => {
+                self.cancel_amend();
                 let reply = self.message(&id).map(|m| Reply {
                     id: m.id.clone(),
                     sender: m.sender.clone().unwrap_or_default(),
@@ -1475,7 +1768,9 @@ impl App {
                 let (Some(t), Some(m)) = (&self.thread, self.message(&id)) else { return Task::none() };
                 match &m.path {
                     Some(path) if std::path::Path::new(path).exists() => {
-                        if let Err(e) = platform::open(path) { self.problem = Some(format!("Could not open the file: {e}")); }
+                        if m.kind == "voice" {
+                            self.play_note(id, path.clone());
+                        } else if let Err(e) = platform::open(path) { self.problem = Some(format!("Could not open the file: {e}")); }
                     }
                     _ => {
                         self.tell(Command::Download { chat: t.chat.clone(), id: id.clone() });
@@ -1522,10 +1817,15 @@ impl App {
                     return self.pump_avatars();
                 }
             }
-            Message::Flag(chat, flag) => { self.menu = None; self.tell(Command::Flag { chat, flag }); }
+            Message::Flag(chat, flag) => {
+                self.menu = None;
+                let close = flag == Flag::Reminder(true) && self.thread.as_ref().is_some_and(|t| t.chat == chat);
+                self.tell(Command::Flag { chat, flag });
+                if close { return self.update(Message::Close); }
+            }
             Message::MarkAllRead => {
                 self.menu = None;
-                for c in self.chats.iter().filter(|c| c.unread > 0) { self.tell(Command::Read { chat: c.id.clone() }); }
+                for c in self.chats.iter().filter(|c| c.unread != 0) { self.tell(Command::Read { chat: c.id.clone() }); }
             }
             Message::MarkRead(chat) => { self.menu = None; self.tell(Command::Read { chat }); }
             Message::ByPhone(on) => { self.by_phone = on; self.code = None; }
@@ -1552,8 +1852,15 @@ impl App {
             Message::Focus(on) => {
                 self.focused = on;
                 let lock = self.seen(on);
-                if on { return Task::batch([lock, self.load_thread(), self.pump_avatars()]); }
-                self.save_draft();
+                if !on {
+                    self.save_draft();
+                    if self.composer.voice.as_ref().is_some_and(|v| v.recording()) { self.voice_action(compose::Action::Stop); }
+                }
+                self.share_presence();
+                if on {
+                    self.watch_presence();
+                    return Task::batch([lock, self.load_thread(), self.pump_avatars()]);
+                }
             }
             Message::Resized(w, h) => {
                 self.size = (w, (h - frame::BAR_H).max(0.0));
@@ -1581,19 +1888,30 @@ impl App {
                 else if self.screen != Screen::Chats { return self.update(panels::back(self.screen)); }
                 else { return self.update(Message::Close); }
             }
+            Message::WindowHandle(raw) => {
+                self.windows_call.set_window(raw as isize);
+                self.sync_platform_call();
+            }
             Message::CloseWindow(id) => { self.save_draft(); return window::close(id); }
         }
         Task::none()
     }
 
-    /// Shows this chat's waiting notifications, with its photo if we have it.
-    fn announce(&mut self, chat: &str) {
-        let (due, rest) = std::mem::take(&mut self.notes).into_iter().partition(|n| n.0 == chat);
+    /// Shows waiting notifications for this chat (or whose sender is `target`),
+    /// with the sender's photo if we have it.
+    fn announce(&mut self, target: &str, deadline: Option<&str>) {
+        let (due, rest) = std::mem::take(&mut self.notes).into_iter().partition(|n| {
+            if let Some(id) = deadline { return n.4 == id; }
+            if n.3 != target && n.0 != target { return false; }
+            // A group picture may arrive before either of two different senders.
+            !self.avatars.inflight.contains(&n.3) &&
+                (self.avatars.known.contains_key(&n.3) || !self.avatars.inflight.contains(&n.0))
+        });
         self.notes = rest;
-        let photo = self.avatars.known.get(chat).map(PathBuf::from);
-        for (_, title, words) in due {
+        for (chat, title, words, face, _) in due {
+            let photo = self.avatars.known.get(&face).or_else(|| self.avatars.known.get(&chat)).map(PathBuf::from);
             // The lock may have closed since.
-            let (title, words, photo) = if self.side.locked { ("Dak".into(), "New message".into(), None) } else { (title, words, photo.clone()) };
+            let (title, words, photo) = if self.side.locked { ("whats-rs".into(), "New message".into(), None) } else { (title, words, photo) };
             if !cfg!(test) { platform::notify(title, words, self.side.on("notify_sound"), photo); }
         }
     }
@@ -1601,7 +1919,8 @@ impl App {
     fn engine(&mut self, u: Update) -> Task<Message> {
         match u {
             Update::Link { state, qr } => {
-                let dropped = self.link == Link::Open && state != Link::Open;
+                let already_open = self.link == Link::Open;
+                let dropped = already_open && state != Link::Open;
                 self.link = state;
                 if state == Link::Open { self.notice = Notice::None; }
                 let watch = if dropped { self.watch_outage() } else { Task::none() };
@@ -1614,11 +1933,24 @@ impl App {
                     // tried again now; confirmed "no photo" answers stay cached.
                     self.avatars.failed.clear();
                     self.unavailable.clear();
+                    // A repeated "open" (for example when the username arrives a
+                    // moment later) must not blank live presence; only a real
+                    // reconnect from offline clears it.
+                    self.online = None;
+                    if !already_open { self.presence.clear(); }
+                    self.share_presence();
+                    self.watch_presence();
                     self.tell(Command::Account);
                     return Task::batch([self.load_thread(), self.pump_avatars()]);
                 }
+                self.online = None;
+                self.presence.clear();
+                self.activity.clear();
+                if let Some(t) = &mut self.thread { t.paused = None; t.typist = None; }
                 if state == Link::Pairing { self.linked = false; }
                 if matches!(state, Link::Unlinked | Link::Pairing | Link::Replaced) {
+                    self.access.scope = None;
+                    self.composer = Default::default();
                     self.avatars.clear();
                     self.thread_scroll.reset(); self.thread_glide.stop();
                 } else if state == Link::Offline {
@@ -1633,9 +1965,27 @@ impl App {
                 return Task::batch([watch, self.pump_avatars()]);
             }
             Update::Changed { chats, in_chats, merged } => {
+                let mut renamed = None;
                 for (from, to) in merged {
-                    if let Some(t) = &mut self.thread { if t.chat == from { t.chat = to.clone(); } }
+                    if let Some(t) = &mut self.thread {
+                        if t.chat == from {
+                            t.chat = to.clone();
+                            renamed = Some(to.clone());
+                        }
+                    }
+                    if let Some(p) = self.presence.remove(&from) && !self.presence.contains_key(&to) {
+                        self.presence.insert(to.clone(), p);
+                    }
                     self.avatars.alias(&from, &to);
+                    for note in &mut self.notes {
+                        if note.0 == from { note.0 = to.clone(); }
+                        if note.3 == from { note.3 = to.clone(); }
+                    }
+                }
+                // A LID chat renamed to its phone number needs its presence
+                // subscription under the new id too.
+                if let Some(chat) = renamed && self.link == Link::Open && self.linked && !self.side.locked {
+                    self.tell(Command::Watch { chats: vec![chat] });
                 }
                 if chats { self.load_chats(); }
                 let load = if self.thread.as_ref().is_some_and(|t| in_chats.contains(&t.chat)) { self.load_thread() } else { Task::none() };
@@ -1648,52 +1998,135 @@ impl App {
                     let name = if name.is_empty() { crate::store::number(&chat) } else { name };
                     let words = if !self.side.on("notify_words") || self.side.locked { "New message".into() } else if text.is_empty() { crate::store::label(&kind).into() } else { text };
                     if self.side.locked {
-                        platform::notify("Dak".into(), words, self.side.on("notify_sound"), None);
+                        platform::notify("whats-rs".into(), words, self.side.on("notify_sound"), None);
                         return Task::none();
                     }
-                    // In a group, who said it.
-                    let who = if chat.ends_with("@g.us") && self.side.on("notify_words") { self.store.message_sender(&chat, &id).ok().flatten() } else { None };
-                    self.notes.push((chat.clone(), name, who.map_or_else(|| words.clone(), |w| format!("{w}: {words}"))));
-                    let settled = self.avatars.known.contains_key(&chat) || self.avatars.missing.contains(&chat) || self.avatars.failed.contains(&chat);
-                    if settled {
-                        self.announce(&chat);
-                    } else {
-                        // Seldom needed: photos are kept from then on.
-                        if self.avatars.inflight.insert(chat.clone()) { self.tell(Command::ProfilePhoto { chat: chat.clone() }); }
-                        return Task::perform(async { tokio::time::sleep(std::time::Duration::from_secs(3)).await }, move |()| Message::NoteDue(chat.clone()));
+                    // In a group, who said it; their photo is the notification picture.
+                    let group = chat.ends_with("@g.us");
+                    let who = if group && self.side.on("notify_words") { self.store.message_sender(&chat, &id).ok().flatten() } else { None };
+                    let face = if group { self.store.message_author(&chat, &id).ok().flatten().unwrap_or_else(|| chat.clone()) } else { chat.clone() };
+                    let key = format!("{chat}:{id}");
+                    self.notes.push((chat.clone(), name, who.map_or_else(|| words.clone(), |w| format!("{w}: {words}")), face.clone(), key.clone()));
+                    for candidate in [&face, &chat] {
+                        let fresh = self.avatars.checked.get(candidate).is_none_or(|at| at.elapsed().as_secs() < 300);
+                        if fresh && self.avatars.known.contains_key(candidate) { break; }
+                        if fresh && self.avatars.missing.contains(candidate) { continue; }
+                        self.avatars.failed.remove(candidate);
+                        if self.avatars.inflight.insert(candidate.clone()) { self.tell(Command::ProfilePhoto { chat: candidate.clone() }); }
+                    }
+                    self.announce(&face, None);
+                    if self.notes.iter().any(|n| n.4 == key) {
+                        return Task::perform(async { tokio::time::sleep(std::time::Duration::from_secs(4)).await }, move |()| Message::NoteDue(key.clone()));
                     }
                 }
             }
             Update::History(p) => self.history = (p < 100.0).then_some(p),
-            Update::Typing { chat, active } => if let Some(t) = &mut self.thread && t.chat == chat { t.typing = active },
+            Update::Presence { chat, online, typing, last_seen } => {
+                let previous = self.presence.get(&chat).copied().unwrap_or_default();
+                let paused = previous.typing && !typing;
+                if let Some(t) = self.thread.as_mut().filter(|t| t.chat == chat) {
+                    if typing { t.paused = None; }
+                    if paused { t.paused = Some(std::time::Instant::now()); }
+                }
+                // Being online hides last seen; going offline without a fresh
+                // timestamp keeps any last seen we already know.
+                self.activity.remove(&chat);
+                let last_seen = if online { None } else { last_seen.or(previous.last_seen).filter(|v| *v > 0) };
+                let state = Presence { online, typing, last_seen, typing_at: typing.then(std::time::Instant::now) };
+                if state == Presence::default() {
+                    self.presence.remove(&chat);
+                } else {
+                    self.presence.insert(chat, state);
+                }
+                if paused { return hide_dots(); }
+            }
+            Update::TypingEnded { chat } => {
+                let active = self.presence(&chat).typing;
+                self.end_typing(&chat);
+                if active { return hide_dots(); }
+            }
+            Update::Arrival { chat, id, sender, outgoing } => {
+                let typing = self.presence(&chat).typing;
+                if let Some(t) = self.thread.as_mut().filter(|t| t.chat == chat)
+                    && self.focused && !self.side.locked && t.scroll.following && t.ticked.is_none() {
+                    let recent = t.paused.is_some_and(|at| at.elapsed().as_millis() < 650);
+                    let from_dots = !outgoing && (typing || recent) && (!chat.ends_with("@g.us") || t.typist == sender);
+                    if from_dots { t.paused = None; t.typist = None; }
+                    t.motion.arrive(id, outgoing, from_dots);
+                }
+            }
+            Update::Activity { chat, recording, participant } => {
+                if self.presence(&chat).typing {
+                    if let Some(t) = self.thread.as_mut().filter(|t| t.chat == chat) { t.typist = participant.clone(); }
+                    let action = if recording { "recording audio…" } else { "typing…" };
+                    let label = participant.map_or_else(|| action.to_owned(), |id| {
+                        let name = self.chat(&id).map(|c| c.name.clone())
+                            .or_else(|| self.thread.as_ref().filter(|t| t.chat == chat)?.messages.iter().rev()
+                                .find(|m| m.sender.as_ref() == Some(&id)).map(|m| m.sender_name.clone()))
+                            .filter(|name| !name.is_empty()).unwrap_or_else(|| crate::store::number(&id));
+                        format!("{name} is {action}")
+                    });
+                    self.activity.insert(chat, label);
+                }
+            }
             Update::PairCode(c) => self.code = Some(c),
             // Left in the message bar, so that sending it stays a choice.
             Update::CallLink { chat, url } => if self.thread.as_ref().is_some_and(|t| t.chat == chat) {
                 return self.type_in(url);
             },
+            Update::Call(info) => {
+                let task = self.call_update(info);
+                self.sync_platform_call();
+                return task;
+            }
+            Update::CallFrame { id, jpeg, local } => self.call_frame(id, jpeg, local),
+            Update::CallLost => {
+                let task = self.call_lost();
+                self.sync_platform_call();
+                return task;
+            }
             Update::DownloadFailed { id } => { self.fetching.remove(&id); self.unavailable.insert(id); }
+            Update::PhotoChanged { chat, removed } => {
+                self.avatars.inflight.remove(&chat);
+                self.avatars.failed.remove(&chat);
+                self.avatars.missing.remove(&chat);
+                self.avatars.checked.remove(&chat);
+                if let Some(path) = self.avatars.known.remove(&chat) {
+                    self.avatars.handles.remove(&path);
+                    self.avatars.bad.remove(&path);
+                }
+                if removed {
+                    self.avatars.checked.insert(chat.clone(), std::time::Instant::now());
+                    self.avatars.missing.insert(chat.clone());
+                    self.announce(&chat, None);
+                } else if self.notes.iter().any(|n| n.3 == chat || n.0 == chat) && self.avatars.inflight.insert(chat.clone()) {
+                    self.tell(Command::ProfilePhoto { chat });
+                }
+                return self.pump_avatars();
+            }
             Update::ProfilePhoto { chat, path } => {
                 let chat_id = chat.clone();
                 // Only answers we are still waiting for in this session count;
                 // anything from before logout/restart has already left `inflight`.
                 if self.avatars.inflight.remove(&chat) {
+                    self.avatars.checked.insert(chat.clone(), std::time::Instant::now());
                     if let Some(path) = path {
                         self.avatars.missing.remove(&chat);
                         self.avatars.failed.remove(&chat);
-                        self.avatars.known.entry(chat).or_insert(path);
-                    } else if !self.avatars.known.contains_key(&chat) {
+                        self.avatars.known.insert(chat, path);
+                    } else {
+                        self.avatars.known.remove(&chat);
                         self.avatars.missing.insert(chat);
                     }
                 }
-                self.announce(&chat_id);
+                self.announce(&chat_id, None);
                 return self.pump_avatars();
             }
             Update::ProfilePhotoFailed { chat } => {
-                self.announce(&chat);
-                if self.avatars.inflight.remove(&chat)
-                    && !self.avatars.known.contains_key(&chat)
-                    && !self.avatars.missing.contains(&chat)
-                {
+                self.avatars.checked.insert(chat.clone(), std::time::Instant::now());
+                self.avatars.inflight.remove(&chat);
+                self.announce(&chat, None);
+                if !self.avatars.missing.contains(&chat) {
                     // Retryable: cleared on the next Link::Open, but do not
                     // immediately ask again in a loop while the link is open.
                     self.avatars.failed.insert(chat);
@@ -1706,7 +2139,22 @@ impl App {
             Update::Problem(s) => self.problem = Some(s),
             Update::Versions { baileys } => self.baileys = baileys,
             Update::Wiped => {
+                self.composer = Default::default();
+                self.access.scope = None;
+                self.notes.clear();
+                self.viewer = None;
+                self.menu = None;
+                self.closing = None;
+                self.find = Default::default();
+                self.fetching.clear();
+                self.unavailable.clear();
                 self.linked = false;
+                self.online = None;
+                self.presence.clear();
+                self.call = None;
+                self.call_minimized = false;
+                self.join_link.clear();
+                self.sync_platform_call();
                 self.side.forget();
                 self.avatars.clear();
                 self.thread_scroll.reset(); self.thread_glide.stop();
@@ -1842,6 +2290,10 @@ fn qr_image(data: &str) -> Option<(image::Handle, f32)> {
     Some((image::Handle::from_rgba(n, n, px), side as f32 * 4.0))
 }
 
+fn hide_dots() -> Task<Message> {
+    Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(660)).await }, |_| Message::HideDots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1886,7 +2338,7 @@ mod tests {
             edited: false,
             starred: false, pinned: false,
             reactions: String::new(),
-            forwarded: 0, album: None, link: None, mine: String::new(),
+            forwarded: 0, album: None, link: None, mentions: vec![], mine: String::new(),
         }
     }
 
@@ -2295,6 +2747,43 @@ mod tests {
         app.update(Message::Engine(Update::Link { state: Link::Open, qr: None }))
     }
 
+    #[test]
+    fn edit_submits_original_key_and_restores_the_unrelated_draft() {
+        let (_d, mut app, mut rx) = avatar_app_idle(1);
+        app.linked = true;
+        app.link = Link::Open;
+        let mut t = Thread::new("1000@s.whatsapp.net".into());
+        let mut m = row(42, "before");
+        m.from_me = true;
+        m.status = 3;
+        t.messages.push(m);
+        app.thread = Some(t);
+        app.draft = text_editor::Content::with_text("draft");
+        let _ = app.update(Message::Amend("m42".into()));
+        assert_eq!(app.draft.text().trim(), "before");
+        app.draft = text_editor::Content::with_text("after");
+        let _ = app.update(Message::Submit);
+        assert_eq!(app.draft.text().trim(), "draft");
+        assert_eq!(app.message("m42").unwrap().text, "before");
+        assert!(matches!(rx.try_recv(), Ok(Command::EditText {id,text,..}) if id=="m42" && text=="after"));
+    }
+
+    #[test]
+    fn group_completion_selects_by_id_and_plain_paste_does_not_ping() {
+        let (_d, mut app, _) = avatar_app_idle(0);
+        let group = "99@g.us";
+        let id = "111@s.whatsapp.net";
+        app.store.apply(2, &crate::protocol::Event::Members {chat:group.into(), people:vec![id.into(),"112@s.whatsapp.net".into()]}, 0).unwrap();
+        app.thread = Some(Thread::new(group.into()));
+        app.draft = text_editor::Content::with_text("hello @11");
+        app.update_mentions();
+        assert_eq!(app.composer.suggestions.len(), 2);
+        assert!(app.composer.targets("@111").is_empty());
+        let _ = app.choose_mention(id.into());
+        assert_eq!(app.composer.targets(&app.draft.text()), [id]);
+        assert!(app.composer.targets("@1117").is_empty());
+    }
+
     fn photo_asks(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(command) = rx.try_recv() {
@@ -2610,7 +3099,7 @@ mod tests {
         let mut store = Store::open(&dir.path().join("dak.db")).unwrap();
         let chat = "1@s.whatsapp.net".to_owned();
         let messages = |range: std::ops::RangeInclusive<i64>| -> Vec<crate::protocol::Message> {
-            range.map(|n| crate::protocol::Message { forwarded: None, album: None, thumb: None, link: None,
+            range.map(|n| crate::protocol::Message { forwarded: None, album: None, thumb: None, link: None, mentions: None,
                 id: format!("m{n}"), chat: chat.clone(), sender: None, sender_name: None, from_me: false, ts: n, kind: "text".into(), text: format!("t{n}"), status: 3, quote: None, media: None,
             }).collect()
         };

@@ -245,10 +245,12 @@ impl Cache {
     }
 
     fn trim(&mut self) {
-        // A partial repaint leaves most pictures undrawn. Dropping them at once
-        // meant rasterizing the wallpaper again whenever it came back.
+        // A partial repaint leaves most pictures undrawn, so keep the ones seen
+        // recently. The window is short because a live video call draws a new
+        // image handle every frame: 300 frames would hold hundreds of megabytes
+        // of decoded, screen-sized pictures.
         self.frames += 1;
-        if self.frames < 300 {
+        if self.frames < 8 {
             return;
         }
         self.frames = 0;

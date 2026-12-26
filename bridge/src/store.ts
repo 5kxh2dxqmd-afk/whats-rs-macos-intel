@@ -20,6 +20,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS raw (chat TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS raw_id ON raw (id);
       CREATE INDEX IF NOT EXISTS raw_ts ON raw (chat, ts);
+      CREATE TABLE IF NOT EXISTS deadlines (chat TEXT NOT NULL, id TEXT NOT NULL, due INTEGER NOT NULL, PRIMARY KEY(chat,id)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS deadlines_due ON deadlines(due);
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS done (task TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS expiry (chat TEXT PRIMARY KEY, seconds INTEGER NOT NULL) WITHOUT ROWID;
@@ -33,7 +35,9 @@ export class Store {
     this.#pending = p('SELECT seq, body FROM outbox WHERE seq > ? ORDER BY seq LIMIT 50');
     this.#putRaw = p('INSERT INTO raw (chat, id, ts, body) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET body = excluded.body, ts = excluded.ts');
     this.#getRaw = p('SELECT body FROM raw WHERE chat = ? AND id = ?');
-    this.#getRawAny = p('SELECT body FROM raw WHERE id = ? LIMIT 1');
+    // A retry may use a phone JID for an earlier LID. Never cross chat
+    // boundaries simply because another sender supplied the same message ID.
+    this.#getRawAny = p('SELECT r.body FROM raw r JOIN alias a ON a.lid=r.chat WHERE r.id=? AND a.pn=? LIMIT 1');
     this.#putAlias = p('INSERT INTO alias VALUES (?, ?) ON CONFLICT DO UPDATE SET pn = excluded.pn WHERE pn <> excluded.pn');
     this.#getAlias = p('SELECT pn FROM alias WHERE lid = ?');
     this.#last = p('SELECT body FROM raw WHERE chat = ? ORDER BY ts DESC LIMIT 50');
@@ -60,8 +64,23 @@ export class Store {
   }
 
   putRaw(chat: string, id: string, ts: number, body: Uint8Array) { this.#putRaw.run(chat, id, ts, body) }
+  scheduleExpiry(chat: string, id: string, due: number) {
+    this.#db.prepare('INSERT INTO deadlines VALUES (?,?,?) ON CONFLICT DO UPDATE SET due=min(due,excluded.due)').run(chat,id,due);
+  }
+  expire(now: number, resolve: (chat: string) => string) {
+    const due = this.#db.prepare('SELECT chat,id FROM deadlines WHERE due<=? LIMIT 500').all(now) as {chat:string;id:string}[];
+    if (!due.length) return false;
+    this.transaction(() => {
+      for (const {chat,id} of due) {
+        this.#db.prepare('DELETE FROM raw WHERE chat=? AND id=?').run(chat,id);
+        this.#db.prepare('DELETE FROM deadlines WHERE chat=? AND id=?').run(chat,id);
+        this.push({event:'delete', chat:resolve(chat), id});
+      }
+    });
+    return true;
+  }
   getRaw(chat: string, id: string): Uint8Array | undefined {
-    const row = (this.#getRaw.get(chat, id) ?? this.#getRawAny.get(id)) as { body: Uint8Array } | undefined;
+    const row = (this.#getRaw.get(chat, id) ?? this.#getRawAny.get(id, chat)) as { body: Uint8Array } | undefined;
     return row?.body;
   }
   /** The newest messages of a chat, newest first. */
@@ -79,7 +98,10 @@ export class Store {
   rawAfter(chat: string, id: string, limit: number): { chat: string; id: string; ts: number; body: Uint8Array }[] {
     return this.#db.prepare('SELECT chat, id, ts, body FROM raw WHERE (chat, id) > (?, ?) ORDER BY chat, id LIMIT ?').all(chat, id, limit) as { chat: string; id: string; ts: number; body: Uint8Array }[];
   }
-  dropRaw(chat: string) { this.#db.prepare('DELETE FROM raw WHERE chat = ?').run(chat) }
+  dropRaw(chat: string) {
+    this.#db.prepare('DELETE FROM deadlines WHERE chat = ?').run(chat);
+    this.#db.prepare('DELETE FROM raw WHERE chat = ?').run(chat);
+  }
 
   /** How long messages last in a chat. What we send there has to say so too. */
   expiry(chat: string): number { return (this.#db.prepare('SELECT seconds FROM expiry WHERE chat = ?').get(chat) as { seconds: number } | undefined)?.seconds ?? 0 }
@@ -104,6 +126,6 @@ export class Store {
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done;') }
+  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done;') }
   close() { this.#db.close() }
 }

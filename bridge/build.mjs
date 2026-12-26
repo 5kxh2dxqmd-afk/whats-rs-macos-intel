@@ -9,22 +9,59 @@ import { build } from 'esbuild';
 const json = p => JSON.parse(readFileSync(p, 'utf8'));
 const require = createRequire(import.meta.url);
 rmSync('dist', { recursive: true, force: true });
+
+// baileys-voip resolves its WASM file from a URL next to its own module. Bundled
+// into dist/bridge.mjs, point it at the copy we put beside the bundle instead.
+const voipWasm = {
+  name: 'voip-wasm-path',
+  setup(plugin) {
+    plugin.onLoad({ filter: /baileys-voip[\\/]dist[\\/]wasm\.js$/ }, args => {
+      const source = readFileSync(args.path, 'utf8');
+      return {
+        contents: source.replace("new URL('../pkg/baileys_voip_bg.wasm', import.meta.url)", "new URL('./baileys_voip_bg.wasm', import.meta.url)"),
+        loader: 'js',
+      };
+    });
+  },
+};
+
 const result = await build({
   entryPoints: ['src/main.ts'],
   outfile: 'dist/bridge.mjs',
   bundle: true, minify: true, platform: 'node', format: 'esm', target: 'node22', metafile: true, legalComments: 'none',
-  // Optional Baileys peers: image and link-preview helpers the app does not use.
-  external: ['jimp', 'sharp', 'link-preview-js', 'audio-decode', 'better-sqlite3', 'bufferutil', 'utf-8-validate'],
+  plugins: [voipWasm],
+  // Optional Baileys peers, and the native WebRTC relay that cannot live in a JS bundle.
+  external: ['jimp', 'sharp', 'link-preview-js', 'audio-decode', 'better-sqlite3', 'bufferutil', 'utf-8-validate', 'node-datachannel'],
   banner: { js: "import{createRequire as __cr}from'node:module';import{fileURLToPath as __fu}from'node:url';import{dirname as __dn}from'node:path';const require=__cr(import.meta.url),__filename=__fu(import.meta.url),__dirname=__dn(__filename);" },
   define: { BAILEYS_VERSION: JSON.stringify(json('node_modules/baileys/package.json').version), BRIDGE_VERSION: JSON.stringify(json('package.json').version) },
 });
 const [out] = Object.values(result.metafile.outputs);
 console.log(`bridge.mjs ${(out.bytes / 1e6).toFixed(2)} MB`);
 
+// The calling engine's WebAssembly module (loaded next to the bundle).
+cpSync('node_modules/baileys-voip/pkg/baileys_voip_bg.wasm', 'dist/baileys_voip_bg.wasm');
+
 // Some packages load .wasm files from a folder next to their code. Keep those folders next to the bundle.
 const folders = new Set(Object.keys(result.metafile.inputs).map(dirname));
 for (const f of folders) for (const sub of existsSync(f) ? readdirSync(f, { withFileTypes: true }) : []) {
-  if (sub.isDirectory() && readdirSync(join(f, sub.name)).some(x => x.endsWith('.wasm'))) cpSync(join(f, sub.name), join('dist', sub.name), { recursive: true });
+  if (sub.isDirectory() && sub.name !== 'node_modules' && existsSync(join(f, sub.name)) && readdirSync(join(f, sub.name)).some(x => x.endsWith('.wasm'))) {
+    cpSync(join(f, sub.name), join('dist', sub.name), { recursive: true });
+  }
+}
+
+// node-datachannel loads a native binary and optional platform package at runtime.
+// Keep the package and the installed platform binaries beside the bundle so the
+// packaged app can dial WhatsApp's media relay without the source tree.
+const copyPkg = name => {
+  const from = join('node_modules', name);
+  const to = join('dist', 'node_modules', name);
+  if (!existsSync(from)) return;
+  cpSync(from, to, { recursive: true, dereference: true });
+};
+copyPkg('node-datachannel');
+copyPkg('detect-libc');
+for (const entry of existsSync('node_modules/@node-datachannel') ? readdirSync('node_modules/@node-datachannel', { withFileTypes: true }) : []) {
+  if (entry.isDirectory()) copyPkg(join('@node-datachannel', entry.name));
 }
 
 // A bundle can build and still not start. Prove that it does.

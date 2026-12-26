@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title desc">
+  <title id="title">whats-rs</title>
+  <desc id="desc">Two speech bubbles in a deep pine rounded square: an off-white bubble on the upper left and a green bubble on the lower right.</desc>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#103529"/>
+  <path fill="#fafafa" d="M32 60h136a16 16 0 0 1 16 16v24a16 16 0 0 1-16 16H72a16 16 0 0 1-16-16V84z"/>
+  <path fill="#21c063" d="M96 140h128l-24 24v16a16 16 0 0 1-16 16H96a16 16 0 0 1-16-16v-24a16 16 0 0 1 16-16z"/>
+</svg>

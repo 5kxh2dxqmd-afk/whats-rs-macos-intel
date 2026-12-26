@@ -1,36 +1,128 @@
-# Dak
+<div align="center">
+  <img src="crates/dak/assets/icon.svg" width="88" alt="">
+  <h1>whats-rs</h1>
+  <p><strong>WhatsApp for Windows, built in Rust.</strong><br>
+  One executable. Searchable local history. Light and dark themes.</p>
 
-A small, fast desktop client for WhatsApp: a native Rust app with [Baileys](https://github.com/WhiskeySockets/Baileys) behind a narrow, versioned bridge.
+  [![Windows](https://github.com/parthkhxndelwal/whats-rs/actions/workflows/windows.yml/badge.svg)](https://github.com/parthkhxndelwal/whats-rs/actions/workflows/windows.yml)
+  [![Windows x64](https://img.shields.io/badge/Windows-x64-1674d1)](#get-started)
+  [![Release candidate](https://img.shields.io/badge/1.0.0-RC1-ecac31)](docs/DESKTOP-V1.md)
+  [![License: MIT](https://img.shields.io/badge/license-MIT-21c063)](LICENSE)
 
-**Windows alpha.** Account linking, chat history and delivery still need testing with a spare account.
+  **[Windows releases](https://github.com/parthkhxndelwal/whats-rs/releases) · [Get started](#get-started) · [Build from source](#build-from-source) · [Contribute](#contribute)**
+</div>
 
-Extract `Dak-Windows-x64.zip` and run `install.cmd`. The unsigned installer copies Dak and its bundled runtime into `%LOCALAPPDATA%\Programs\Dak`, adds a Start menu shortcut and launches the app. Close Dak before updating. To uninstall, close Dak and remove that folder and the shortcut. Local chats and login files remain in `%LOCALAPPDATA%\Dak`; unlink the device on your phone before deleting those files.
+![Sunday Hikes in dark mode, with a pinned meeting point, quoted reply, profile photos and a heart reaction](docs/screenshots/hikes.png)
 
-Dak is independent. It is not made or endorsed by WhatsApp, and using unofficial clients can get an account restricted.
+Plan a hike in a group chat, send a voice note, or find the address someone shared last month. **whats-rs** runs as a native Windows app. It keeps synced conversations on your PC so you can search them offline.
 
-## How it fits together
+> [!WARNING]
+> **Unofficial, unsigned release candidate.** WhatsApp may restrict accounts using third-party clients. Use a spare account while testing. [See what still needs verification](docs/DESKTOP-V1.md).
 
-- `bridge/` is the only code that knows Baileys. It is bundled into one file and run by Node as a child process.
-- `bridge/src/protocol.ts` is the contract: one JSON object per line over stdio. The app depends on this, never on Baileys.
-- `crates/dak/` stores every message in SQLite and keeps the bridge running. Events are kept until confirmed and applied once, so a crash on either side does not lose or double them.
+## Get started
 
-Once the configuration reaches the default branch, Dependabot checks Baileys daily and proposes manifest and lockfile updates. Windows CI tests the bridge, live handshake and Rust app, then builds a ZIP. Review updates before merging; existing installations need a new build.
+1. **Download** `whats-rs.exe` from a [GitHub release](https://github.com/parthkhxndelwal/whats-rs/releases) for Windows 10 or 11 x64. If the build you want has no published asset yet, [build it locally](#build-from-source).
+2. **Open the executable.** The app unpacks its own runtime on first launch. You can start chatting without installing Node.js.
+3. **Link your phone.** In WhatsApp, open **Linked devices → Link a device** and scan the QR code. You can also choose phone-number pairing in the desktop app.
 
-## Develop
+For voice notes and calls, install [FFmpeg and FFplay](https://ffmpeg.org/download.html) on your `PATH` with Opus audio and H.264 video support. These tools are separate from the download.
 
-Needs Rust 1.96 and Node 26.
+## Everyday conversations
 
-    cd bridge && npm ci && npm run build && npm test && npm run test:live
-    cargo test --locked
-    cargo build --release --locked
-    ./packaging/package.ps1
+| | What you can do |
+| :--- | :--- |
+| **Messages** | Quote a reply, edit your own text, react, forward, or mark a chat unread for later. |
+| **Groups** | Mention someone with `@`, pin the meeting point and see who wrote each message. |
+| **Media** | Share photos, videos and documents. Record a voice note and preview it before sending. |
+| **Presence** | See typing, recording, online and last seen when a contact shares them. |
+| **Notifications** | See the sender’s picture when available. Group alerts fall back to the group picture. App lock hides message previews and faces. |
 
-`test:live` connects to WhatsApp without an account and checks that it offers a pairing code.
+![A light theme conversation about a film camera, with a quoted reply and live typing dots](docs/screenshots/camera.png)
 
-## Left to do
+*Both screenshots use the app’s Rust renderer, fictional chats and [Pexels stock photos](docs/screenshots/README.md). The people pictured are models.*
 
-1. Compare the UI to the approved screenshots.
-2. Test sending, receiving, history, files and memory use with a spare account.
-3. Review redistribution notices, sign builds and validate releases before public distribution.
+### Where your data lives
 
-MIT licensed.
+Messages and session credentials live under `%LOCALAPPDATA%\Dak`. Local history covers what has synced to this device. Use your phone for older messages outside that history, poll voting and view-once content.
+
+**App lock protects the window.** The local SQLite files are unencrypted. Protect your Windows account and disk, and keep the profile folder out of shared backups, bug reports and source control.
+
+<details>
+<summary><strong>Optional: let an MCP client read one chat</strong></summary>
+
+Configure a trusted stdio client to launch `whats-rs.exe` with the argument `--mcp`. Open a chat and choose **Allow MCP to read chat**. The client can call `read_recent` and `search_messages` while the app is unlocked and connected.
+
+Choose **Revoke MCP access** or switch chats to stop sharing. The app records access decisions in `mcp-audit.log` without message content. A connected client may send returned text to its provider. There are no send or edit tools.
+</details>
+
+## Inside whats-rs
+
+The desktop draws its own interface with [iced](https://iced.rs) and a CPU renderer. A bundled Node.js child process handles WhatsApp through [Baileys](https://github.com/WhiskeySockets/Baileys). The two processes exchange newline-delimited JSON over stdio.
+
+```mermaid
+flowchart LR
+    UI["Rust · iced"] <--> Engine["Rust engine"]
+    Engine <--> DB[("SQLite")]
+    Engine <-->|stdio| Bridge["Node · Baileys"]
+    Bridge <--> WA["WhatsApp"]
+```
+
+| Start here | For |
+| --- | --- |
+| [Desktop UI](crates/dak/src/ui) | Chat layout, animation, composer and app lock |
+| [Engine](crates/dak/src/engine.rs) · [Store](crates/dak/src/store.rs) | Send queue, reconnects and local history |
+| [Bridge](bridge/src/wa.ts) · [Protocol](bridge/src/protocol.ts) | WhatsApp events and the TypeScript ↔ Rust contract |
+| [Performance notes](docs/PERFORMANCE.md) | Memory measurements and rendering benchmarks |
+| [Release checklist](docs/DESKTOP-V1.md) · [Baileys notes](docs/BAILEYS.md) | Compatibility, security review and remaining device tests |
+
+## Build from source
+
+On Windows x64, install **Rust 1.96 with MSVC**, **Node.js 26** and **PowerShell 7**. From the repository root:
+
+```powershell
+cd bridge
+npm ci
+npm run check
+npm run build
+npm test
+cd ..
+cargo test --locked
+.\packaging\package.ps1
+.\packaging\smoke.ps1
+```
+
+The standalone build lands at **`dist\whats-rs.exe`**. Packaging embeds the `node.exe` on your `PATH` and the compiled bridge. A plain Cargo release build uses the development runtime instead.
+
+<details>
+<summary><strong>Extra checks and environment variables</strong></summary>
+
+```powershell
+.\packaging\ui-regression.ps1
+.\packaging\smoke.ps1 -Mcp
+cd bridge
+npm run test:live
+npm run check:release
+```
+
+The live check requests a QR code without pairing. The release check compares the manifest and lockfile with npm’s latest Baileys version. Both require internet access.
+
+| Variable | Purpose |
+| --- | --- |
+| `DAK_DATA` | Use a separate local profile for testing |
+| `DAK_BRIDGE` | Point development builds at a different `bridge.mjs` |
+| `FFMPEG_PATH` / `FFPLAY_PATH` | Override call media executables |
+
+The [Windows workflow](.github/workflows/windows.yml) builds and tests each release. Pushing a `v*` tag triggers publication after those checks pass.
+</details>
+
+## Contribute
+
+[Report a bug](https://github.com/parthkhxndelwal/whats-rs/issues) with your Windows version, steps to reproduce and a fictional example. Keep personal logs, phone numbers, QR codes and session files private.
+
+For a pull request, run the checks above. Mirror bridge contract changes in [Rust](crates/dak/src/protocol.rs) and add a regression test. For visual changes, include [demo screenshots](docs/screenshots/README.md).
+
+## License and credits
+
+[MIT](LICENSE) © 2026 Parth Khandelwal · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Roboto](crates/dak/assets/fonts/OFL.txt)
+
+whats-rs is an independent project. WhatsApp and Meta have no affiliation with it and do not endorse it. WhatsApp is a trademark of Meta Platforms, Inc.

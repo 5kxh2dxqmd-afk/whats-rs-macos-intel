@@ -1,7 +1,7 @@
 /** Pure conversions from Baileys shapes to the contract in protocol.ts. */
 import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType } from 'baileys';
 import type { WAMessage, WAMessageContent } from 'baileys';
-import type { Kind, Link, Media, Message, Quote, Status } from './protocol.ts';
+import type { Kind, Link, Media, Mention, Message, Quote, Status } from './protocol.ts';
 
 type Num = number | { toNumber(): number } | null | undefined;
 export const num = (v: Num): number => (v == null ? 0 : typeof v === 'number' ? v : v.toNumber());
@@ -254,8 +254,13 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
   if (m.albumMessage) return { kind: 'album', text: '' };
   if (m.lottieStickerMessage) return { kind: 'text', text: 'Animated sticker · Open WhatsApp on your phone to view' };
 
+  if (m.pinInChatMessage) {
+    const unpin = m.pinInChatMessage.type === proto.Message.PinInChatMessage.Type.UNPIN_FOR_ALL;
+    return { kind: 'system', text: unpin ? 'unpinned a message.' : 'pinned a message.' };
+  }
+
   if (m.protocolMessage || m.reactionMessage || m.encReactionMessage || m.pollUpdateMessage
-    || m.keepInChatMessage || m.pinInChatMessage || m.encCommentMessage || m.pollAddOptionMessage
+    || m.keepInChatMessage || m.encCommentMessage || m.pollAddOptionMessage
     || m.secretEncryptedMessage) return undefined;
   const type = getContentType(m);
   if (!type || type === 'senderKeyDistributionMessage' || type === 'messageContextInfo') return undefined;
@@ -303,6 +308,26 @@ export function preview(content: WAMessageContent | null | undefined): { thumb?:
 /** How often a message was passed on. The flag can come without a count. */
 export const forwarded = (c: Context): number => Math.max(c?.forwardingScore ?? 0, c?.isForwarded ? 1 : 0);
 
+/**
+ * People mentioned in a message, keeping WhatsApp's raw @user placeholder
+ * alongside the canonical person id so clients can replace @3393… with a name.
+ */
+export function mentions(context: Context, id: (jid: string) => string): Mention[] | undefined {
+  const jids = context?.mentionedJid;
+  if (!jids?.length) return undefined;
+  const out: Mention[] = [];
+  const seen = new Set<string>();
+  for (const raw of jids) {
+    if (!raw) continue;
+    const jid = jidNormalizedUser(raw);
+    const user = jid.split('@')[0];
+    if (!user || seen.has(user)) continue;
+    seen.add(user);
+    out.push({ id: id(jid), user });
+  }
+  return out.length ? out : undefined;
+}
+
 export function message(m: WAMessage, chat: string, id: (jid: string) => string, me: string | undefined): Message | undefined {
   if (!m.key.id) return undefined;
   let b = body(m.message);
@@ -320,6 +345,8 @@ export function message(m: WAMessage, chat: string, id: (jid: string) => string,
   if (m.pushName && !fromMe) out.senderName = m.pushName;
   if (b.media) out.media = b.media;
   const c = b.context;
+  const people = mentions(c, id);
+  if (people) out.mentions = people;
   const count = forwarded(c);
   if (count) out.forwarded = count;
   const parent = b.kind === 'image' || b.kind === 'video' ? album(m.message) : undefined;

@@ -22,11 +22,11 @@ impl Bench {
         for c in 0..chats {
             let id = format!("9198{c:08}@s.whatsapp.net");
             let n = if c < 3 { per } else { 1 };
-            let ms: Vec<String> = (0..n).map(|i| format!(r#"{{"id":"m{c}-{i}","chat":"{id}","sender":"{id}","fromMe":{},"ts":{},"kind":"text","text":"{}","status":3}}"#, i % 3 == 0, 1_760_000_000 + i * 400 - c * 5000, "Some ordinary chat words that wrap around हिंदी 😀 ".repeat(1 + i % 5))).collect();
+            let ms: Vec<String> = (0..n).map(|i| format!(r#"{{"id":"m{c}-{i}","chat":"{id}","sender":"{id}","fromMe":{},"ts":{},"kind":"text","text":"{}","status":3}}"#, i % 3 == 0, 1_760_000_000 + i * 400 - c * 5000, "Some ordinary chat words that wrap around ÃƒÂ Ã‚Â¤Ã‚Â¹ÃƒÂ Ã‚Â¤Ã‚Â¿ÃƒÂ Ã‚Â¤Ã¢â‚¬Å¡ÃƒÂ Ã‚Â¤Ã‚Â¦ÃƒÂ Ã‚Â¥Ã¢â€šÂ¬ ÃƒÂ°Ã…Â¸Ã‹Å“Ã¢â€šÂ¬ ".repeat(1 + i % 5))).collect();
             ev(format!(r#"{{"event":"chats","chats":[{{"id":"{id}","ts":{},"unread":{},"name":"Person number {c}"}}]}}"#, 1_760_000_000 - c * 5000, c % 4));
             ev(format!(r#"{{"event":"messages","origin":"history","messages":[{}]}}"#, ms.join(",")));
         }
-        for i in 0..per { if i % 6 == 0 { ev(format!(r#"{{"event":"reaction","chat":"919800000000@s.whatsapp.net","id":"m0-{i}","sender":"x","emoji":"👍"}}"#)); } }
+        for i in 0..per { if i % 6 == 0 { ev(format!(r#"{{"event":"reaction","chat":"919800000000@s.whatsapp.net","id":"m0-{i}","sender":"x","emoji":"ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â"}}"#)); } }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(store, tx);
         app.link = Link::Open;
@@ -107,6 +107,102 @@ fn chat() -> Bench {
     drop(b.app.open(first));
     b
 }
+#[test]
+fn composer_morph_and_typing_frames() {
+    let mut b = Bench::new(4, 4);
+    let chat = b.app.chats[0].id.clone();
+    drop(b.app.open(chat.clone()));
+    b.frame(&[]);
+    let t = b.app.thread.as_mut().unwrap();
+    t.motion.capture();
+    t.motion.arrive(t.messages.last().unwrap().id.clone(), true, false);
+    bubble::STILL.set(Some(0.0));
+    b.frame(&[]);
+    let start = b.px.data().to_vec();
+    b.png("composer-start");
+    bubble::STILL.set(Some(0.37));
+    b.frame(&[]);
+    b.png("composer-mid");
+    assert_ne!(start.as_slice() == b.px.data(), true);
+    bubble::STILL.set(Some(1.0));
+    b.frame(&[]);
+    b.png("composer-end");
+    drop(b.app.update(Message::Engine(Update::Presence { chat, online: true, typing: true, last_seen: None })));
+    b.frame(&[]);
+    b.png("peer-typing");
+    bubble::STILL.set(None);
+}
+
+#[test]
+#[ignore = "README screenshots with local Pexels fixtures"]
+fn readme_demo() {
+    let Ok(dir) = std::env::var("DEMO_IMAGES") else { return };
+    let mut b = Bench::new(0,0);
+    let me = "919800000000@s.whatsapp.net";
+    let group = "120363000000000001@g.us";
+    let peers = [
+        ("Sunday Hikes",1366919,""),
+        ("Maya Chen",774909,""),
+        ("Daniel Brooks",220453,"I left the keys with Sam"),
+        ("Sofia Torres",415829,"Just sent you the film scans!"),
+        ("Karim Shah",2379004,"Court 3 at seven?"),
+        ("Nora Ellis",1239291,"We got the apartment!"),
+        ("James Lewis",1681010,"The train is running ten minutes late"),
+        ("Imani Reed",1181686,"Save me a window seat"),
+        ("Alex Morris",91227,"That second take was perfect"),
+        ("Ben Park",614810,"Coffee downstairs?"),
+        ("Eva Martin",733872,"See you at rehearsal"),
+    ];
+    let id = |i:usize| if i==0 {group.to_string()} else {format!("9198111100{i:02}@s.whatsapp.net")};
+    let mut seq = 10;
+    let now = engine::now();
+    let mut emit = |v:serde_json::Value| {
+        seq+=1;
+        b.app.store.apply(seq,&serde_json::from_value(v).unwrap(),now).unwrap();
+    };
+    for (i,(name,_,text)) in peers.iter().enumerate() {
+        let ts = now-60*(i as i64).pow(2)*3;
+        emit(serde_json::json!({"event":"contacts","contacts":[{"id":id(i),"name":name}]}));
+        emit(serde_json::json!({"event":"chats","chats":[{"id":id(i),"name":name,"ts":ts,"unread":if i==3 {2} else if i==5 {1} else {0},"pinned":i==0}]}));
+        if i>1 { emit(serde_json::json!({"event":"messages","origin":"history","messages":[{"id":format!("p{i}"),"chat":id(i),"sender":id(i),"fromMe":false,"kind":"text","text":text,"ts":ts,"status":4}]})); }
+    }
+    for (chat,lines) in [(0,vec![
+        (1,"Forecast just changed. Clear skies tomorrow!"),(2,"So we’re still doing the ridge trail?"),
+        (0,"Yes! Let’s meet by the old station at 7:30."),(0,"The west entrance, by the bakery."),
+        (3,"I can drive. Room for three more."),(2,"Can I grab a seat?"),(3,"Of course. I’ll pick you up on the way."),
+        (1,"I’m bringing coffee. Who wants some?"),(0,"Me please, black."),(2,"Same here!"),
+        (0,"I’ll get pastries from the station."),(1,"Two almond croissants if they have them?"),
+        (0,"Deal. See you all in the morning!")]),(1,vec![
+        (1,"Do you still have that little film camera?"),(0,"The Olympus? Yes!"),(1,"Bring it on the hike tomorrow?"),
+        (1,"The light on the ridge should be lovely."),(0,"Good idea. I’ve got a roll of Portra left."),
+        (1,"Remember that foggy morning last spring?"),(0,"When we walked right past the lookout twice?"),
+        (1,"That’s the one. Still my favorite photo of us."),(0,"I found the prints when I moved!"),
+        (0,"I’ll bring you a copy tomorrow."),(1,"You kept them?"),(0,"Every single one.")])] {
+        for (n,(who,text)) in lines.iter().enumerate() {
+            let mut m=serde_json::json!({"id":format!("d{chat}-{n}"),"chat":id(chat),"sender":if *who==0 {me.to_string()} else {id(*who)},"fromMe":*who==0,"kind":"text","text":text,"status":4,"ts":now-180*chat as i64-60*(lines.len()-1-n) as i64});
+            if n==8 {m["quote"]=serde_json::json!({"id":format!("d{chat}-7"),"sender":id(1),"text":lines[7].1});}
+            emit(serde_json::json!({"event":"messages","origin":"history","messages":[m]}));
+        }
+    }
+    emit(serde_json::json!({"event":"mark","chat":group,"id":"d0-2","pinned":true}));
+    emit(serde_json::json!({"event":"reaction","chat":group,"id":"d0-10","sender":id(1),"emoji":"❤️"}));
+    b.app.load_chats();
+    for (i,(_,pic,_)) in peers.iter().enumerate() {
+        let path = format!("{dir}/{pic}.jpg");
+        let handle=decode_avatar(Path::new(&path)).expect(&path);
+        b.app.avatars.known.insert(id(i),path.clone());
+        b.app.avatars.handles.insert(path,CachedAvatar{handle,used:0});
+    }
+    for (i,look,name) in [(0,Look::Dark,"hikes"),(1,Look::Light,"camera")] {
+        drop(b.app.update(Message::Look(look)));
+        drop(b.app.open(id(i)));
+        drop(b.app.update(Message::Engine(Update::Presence{chat:id(1),online:true,typing:i==1,last_seen:None})));
+        b.frame(&[]);
+        b.frame(&[]);
+        b.png(name);
+    }
+}
+
 /// One notch glides over several frames and ends exactly 60 px away.
 #[test]
 fn a_wheel_notch_glides_to_its_full_distance() {
@@ -127,6 +223,102 @@ fn a_wheel_notch_glides_to_its_full_distance() {
     b.frame(&[wheel(3.0)]);
     drop(b.app.update(Message::Close));
     assert_eq!(b.app.thread_glide.clone().remaining(), 0.0);
+}
+
+/// The separator between list and chat is always drawn, its title bar matches
+/// the conversation header, and hovering makes the whole line below the title
+/// bar ease into a green glow instead of jumping or lighting the bar.
+#[test]
+#[cfg(windows)]
+fn divider_separator_and_hover_glow() {
+    let mut b = Bench::new(12, 6);
+    let first = b.app.chats[0].id.clone();
+    drop(b.app.open(first));
+    b.frame(&[mv(900.0, 400.0)]);
+    b.frame(&[]);
+    let pixel = |b: &Bench, x: f32, y: f32| -> [u8; 4] {
+        let x = ((x * S).floor() as u32).min(W - 1);
+        let y = ((y * S).floor() as u32).min(H - 1);
+        let i = (y * W + x) as usize * 4;
+        b.px.data()[i..i + 4].try_into().unwrap()
+    };
+    let line_x = view::RAIL_W + b.app.list_width();
+
+    // Above the contact bar and inside the bar share one colour; only the
+    // conversation itself is #161717 in the dark palette.
+    let title = pixel(&b, 900.0, 16.0);
+    let header = pixel(&b, 900.0, 50.0);
+    assert_eq!(title, header, "the title bar above a contact continues its background");
+    assert_eq!(title, [0x17, 0x17, 0x16, 255]);
+
+    // A thin separator is visible already, starting at the top of the chat.
+    let rest = pixel(&b, line_x, 400.0);
+    let rest_header = pixel(&b, line_x, 50.0);
+    assert!(rest[1] < 80 && rest_header[1] > header[1] + 8, "separator at rest: {rest:?} vs header {header:?} / {rest_header:?}");
+    assert_eq!(pixel(&b, line_x, 16.0), title, "the separator stays out of the title bar");
+
+    // Hovering starts the glow on the next frame, part-way rather than at once.
+    b.frame(&[mv(line_x + 1.0, 400.0)]);
+    let first = pixel(&b, line_x, 400.0);
+    assert!(first[1] > rest[1] && first[1] < 120, "first hover frame: {first:?} after {rest:?}");
+    let mut last = first;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(20));
+        b.frame(&[]);
+        let now = pixel(&b, line_x, 400.0);
+        assert!(now[1] >= last[1], "the glow eases in monotonically: {last:?} -> {now:?}");
+        last = now;
+        if now[1] > 165 && now[1] > now[2] + 90 { break; }
+    }
+    assert!(last[1] > 165 && last[1] > last[2] + 90, "fully glowing separator: {last:?}");
+
+    // The whole line under the title bar glows, but the bar above it does not.
+    assert!(pixel(&b, line_x, 50.0)[1] > 165, "the glow reaches the top of the chat");
+    assert!(pixel(&b, line_x, 760.0)[1] > 165, "the glow reaches the bottom");
+    assert_eq!(pixel(&b, line_x, 16.0), title, "the title bar is not part of the line");
+
+    // Leaving fades the glow out over frames back to the plain separator.
+    b.frame(&[mv(900.0, 400.0)]);
+    let fade = pixel(&b, line_x, 400.0);
+    assert!(fade[1] < last[1] && fade[1] > rest[1], "first fade frame: {fade:?} from {last:?}");
+    let mut end = fade;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(20));
+        b.frame(&[]);
+        end = pixel(&b, line_x, 400.0);
+        if end[1] <= rest[1] + 2 { break; }
+    }
+    assert!(end[1] <= rest[1] + 2, "separator returns to rest: {end:?} vs {rest:?}");
+}
+
+/// Mentions render in the link colour with their names, and a pinned message
+/// appears both as a system notice and in the bar under the header.
+#[test]
+fn mentions_and_pinned_messages_render_with_names_and_a_bar() {
+    let mut b = Bench::new(12, 6);
+    let chat = b.app.chats[0].id.clone();
+    let peer = b.app.chats[1].id.clone();
+    let mut seq = 20_000;
+    let mut apply = |b: &mut Bench, raw: String| {
+        seq += 1;
+        b.app.store.apply(seq, &serde_json::from_str(&raw).unwrap(), 1_760_000_000).unwrap();
+    };
+    apply(&mut b, format!(
+        r#"{{"event":"messages","origin":"live","messages":[{{"id":"mention-1","chat":"{chat}","sender":"{peer}","fromMe":false,"ts":1760100100,"kind":"text","text":"@12345 @67890 PR reviewed","status":3,"mentions":[{{"id":"{peer}","user":"12345"}},{{"id":"{chat}","user":"67890"}}]}}]}}"#
+    ));
+    apply(&mut b, format!(
+        r#"{{"event":"messages","origin":"live","messages":[{{"id":"pin-sys","chat":"{chat}","sender":"{peer}","fromMe":false,"ts":1760100101,"kind":"system","text":"pinned a message.","status":3}}]}}"#
+    ));
+    apply(&mut b, format!(r#"{{"event":"mark","chat":"{chat}","id":"mention-1","pinned":true}}"#));
+    b.app.chats = b.app.store.chats(1_760_000_000).unwrap();
+    drop(b.app.open(chat.clone()));
+    b.frame(&[mv(900.0, 400.0)]);
+    b.frame(&[]);
+    b.png("mentions-pin");
+    let t = b.app.thread.as_ref().unwrap();
+    assert_eq!(t.pins.len(), 1);
+    assert_eq!((t.pins[0].sender.as_str(), t.pins[0].mentions[0].name.as_str()), ("Person number 1", "Person number 1"));
+    assert!(t.messages.iter().any(|m| m.kind == "system" && m.text == "pinned a message."));
 }
 
 /// A touchpad moves the chat at once and leaves nothing to glide afterwards.
@@ -265,13 +457,13 @@ fn shots() {
             (ann, false, "Great initiative", ""),
             (me, true, "Oh achha", ""),
             (me, true, "Chalo thik hai", r#","forwarded":6"#),
-            (me, true, "नमस्ते दुनिया 🎄", ""),
+            (me, true, "ÃƒÂ Ã‚Â¤Ã‚Â¨ÃƒÂ Ã‚Â¤Ã‚Â®ÃƒÂ Ã‚Â¤Ã‚Â¸ÃƒÂ Ã‚Â¥Ã‚ÂÃƒÂ Ã‚Â¤Ã‚Â¤ÃƒÂ Ã‚Â¥Ã¢â‚¬Â¡ ÃƒÂ Ã‚Â¤Ã‚Â¦ÃƒÂ Ã‚Â¥Ã‚ÂÃƒÂ Ã‚Â¤Ã‚Â¨ÃƒÂ Ã‚Â¤Ã‚Â¿ÃƒÂ Ã‚Â¤Ã‚Â¯ÃƒÂ Ã‚Â¤Ã‚Â¾ ÃƒÂ°Ã…Â¸Ã…Â½Ã¢â‚¬Å¾", ""),
         ] {
             let extra = if extra.contains("kind") { extra.to_owned() } else { format!(r#"{extra},"kind":"text""#) };
             ev(format!(r#"{{"event":"messages","origin":"history","messages":[{{"id":"s{n}","chat":"{g}","sender":"{who}","fromMe":{own},"ts":{},"text":"{text}","status":4{extra}}}]}}"#, 1_760_099_000 + n * 60));
             n += 1;
         }
-        for (id, e) in [("s5", "👍"), ("s0", "😂")] { ev(format!(r#"{{"event":"reaction","chat":"{g}","id":"{id}","sender":"{ravi}","emoji":"{e}"}}"#)); }
+        for (id, e) in [("s5", "ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â"), ("s0", "ÃƒÂ°Ã…Â¸Ã‹Å“Ã¢â‚¬Å¡")] { ev(format!(r#"{{"event":"reaction","chat":"{g}","id":"{id}","sender":"{ravi}","emoji":"{e}"}}"#)); }
         ev(format!(r#"{{"event":"mark","chat":"{g}","id":"s2","starred":true}}"#));
         ev(format!(r#"{{"event":"mark","chat":"{g}","id":"s2","pinned":true}}"#));
         b.app.store.set_meta("look", look).unwrap();
@@ -378,7 +570,7 @@ fn shots() {
             let event = format!(r#"{{"event":"messages","origin":"history","messages":[{}]}}"#, list.join(","));
             b.app.store.apply(20_000 + n, &serde_json::from_str(&event).unwrap(), 0).unwrap();
         }
-        b.app.store.apply(21_000, &serde_json::from_str(&format!(r#"{{"event":"reaction","chat":"{g}","id":"p2","sender":"{ravi}","emoji":"❤️"}}"#)).unwrap(), 0).unwrap();
+        b.app.store.apply(21_000, &serde_json::from_str(&format!(r#"{{"event":"reaction","chat":"{g}","id":"p2","sender":"{ravi}","emoji":"ÃƒÂ¢Ã‚ÂÃ‚Â¤ÃƒÂ¯Ã‚Â¸Ã‚Â"}}"#)).unwrap(), 0).unwrap();
         drop(b.app.open(g.into()));
         for (i, id) in ["p2-0", "p2-1", "p6-0", "p6-1", "p6-3"].into_iter().enumerate() {
             let px = (0..300 * 500).flat_map(|k: usize| [(k / 300 / 2) as u8, (i * 50) as u8, (k % 300 / 2) as u8, 255]).collect::<Vec<u8>>();
@@ -398,7 +590,7 @@ fn shots() {
             (true, link),
         ].iter().enumerate().map(|(i, (own, rest))| format!(r#"{{"id":"q{i}","chat":"{g}","sender":"{ann}","fromMe":{own},"ts":{},"status":4,{rest}}}"#, 1_760_103_000 + i)).collect();
         b.app.store.apply(22_000, &serde_json::from_str(&format!(r#"{{"event":"messages","origin":"history","messages":[{}]}}"#, list.join(","))).unwrap(), 0).unwrap();
-        for (n, (id, e)) in [("q0", "❤️"), ("q2", "😂"), ("q3", "👍")].into_iter().enumerate() {
+        for (n, (id, e)) in [("q0", "ÃƒÂ¢Ã‚ÂÃ‚Â¤ÃƒÂ¯Ã‚Â¸Ã‚Â"), ("q2", "ÃƒÂ°Ã…Â¸Ã‹Å“Ã¢â‚¬Å¡"), ("q3", "ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â")].into_iter().enumerate() {
             b.app.store.apply(22_001 + n as i64, &serde_json::from_str(&format!(r#"{{"event":"reaction","chat":"{g}","id":"{id}","sender":"{ravi}","emoji":"{e}"}}"#)).unwrap(), 0).unwrap();
         }
         drop(b.app.open(g.into()));

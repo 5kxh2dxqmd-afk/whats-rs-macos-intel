@@ -48,10 +48,123 @@ const HANG: f32 = 4.0;
 /// How long a message is in view before its picture is fetched.
 const DWELL: std::time::Duration = std::time::Duration::from_millis(150);
 
+const FLIGHT: f32 = 0.32;
+type Geometry = std::sync::Arc<std::sync::Mutex<Frames>>;
+
+#[derive(Default)]
+struct Frames {
+    bar: Option<Rectangle>,
+    source: Option<Rectangle>,
+    destination: Option<(Rectangle, f32)>,
+}
+
+#[derive(Default)]
+pub struct Motion {
+    frames: Geometry,
+    active: std::collections::HashMap<String, (std::time::Instant, bool, bool)>,
+}
+
+impl Motion {
+    pub fn capture(&self) {
+        let mut f = self.frames.lock().unwrap();
+        f.source = f.bar;
+    }
+    pub fn arrive(&mut self, id: String, outgoing: bool, dots: bool) {
+        self.active.retain(|_, (at, sent, _)| at.elapsed().as_secs_f32() < FLIGHT && !(*sent && outgoing));
+        if self.active.len() >= 24 { self.active.clear(); }
+        self.active.insert(id, (std::time::Instant::now(), outgoing, dots));
+    }
+    pub fn measure<'a>(&self) -> Element<'a> {
+        Element::new(MotionLayer::Bar(self.frames.clone()))
+    }
+    pub fn overlay<'a>(&self, green: Color, fill: Color) -> Element<'a> {
+        Element::new(MotionLayer::Flight(self.frames.clone(), green, fill))
+    }
+}
+
+enum MotionLayer {
+    Bar(Geometry),
+    Flight(Geometry, Color, Color),
+    Dots(Color, Color),
+}
+
+pub fn dots<'a>(fill: Color, ink: Color) -> Element<'a> {
+    Element::new(MotionLayer::Dots(fill, ink))
+}
+
+fn interpolate(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn morph(a: Rectangle, b: Rectangle, t: f32) -> Rectangle {
+    Rectangle {
+        x: interpolate(a.x,b.x,t), y: interpolate(a.y,b.y,t),
+        width: interpolate(a.width,b.width,t), height: interpolate(a.height,b.height,t),
+    }
+}
+
+fn pill(renderer: &mut Renderer, bounds: Rectangle, radius: f32, color: Color) {
+    renderer.fill_quad(renderer::Quad { bounds, border: Border { radius: radius.into(), ..Border::default() }, ..renderer::Quad::default() }, color);
+}
+
+fn pulse(renderer: &mut Renderer, rect: Rectangle, color: Color) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let time = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    for i in 0..3 {
+        let phase = ((time - i as f32 * 0.13).rem_euclid(1.2) / 0.5).min(1.0);
+        let lift = (phase * std::f32::consts::PI).sin();
+        let r = 3.0 + lift * 0.55;
+        let x = rect.center_x() + (i as f32 - 1.0) * 11.0 - r;
+        let y = rect.center_y() + 1.0 - lift * 4.0 - r;
+        pill(renderer, Rectangle {x,y,width:r*2.0,height:r*2.0}, r, color.scale_alpha(0.55 + 0.45 * lift));
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for MotionLayer {
+    fn size(&self) -> Size<Length> {
+        if matches!(self, Self::Dots(..)) { Size::new(58.0.into(), 34.0.into()) }
+        else { Size::new(Length::Fill, Length::Fill) }
+    }
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.resolve(self.size().width, self.size().height, Size::ZERO))
+    }
+    fn update(&mut self, _: &mut Tree, event: &Event, layout: Layout<'_>, _: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_,Message>, viewport: &Rectangle) {
+        if let (Self::Dots(..), Event::Window(iced::window::Event::RedrawRequested(now))) = (self,event)
+            && layout.bounds().intersects(viewport) {
+            shell.request_redraw_at(*now + std::time::Duration::from_millis(33));
+        }
+    }
+    fn draw(&self, _: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, viewport: &Rectangle) {
+        let bounds = layout.bounds();
+        match self {
+            Self::Bar(frames) => frames.lock().unwrap().bar = Some(bounds),
+            Self::Dots(fill, ink) => {
+                pill(renderer, bounds, 17.0, *fill);
+                pulse(renderer, bounds, *ink);
+            }
+            Self::Flight(frames, green, fill) => {
+                let mut f = frames.lock().unwrap();
+                let (Some(bar), Some((mut dest, progress))) = (f.bar, f.destination.take()) else { return };
+                // The scrollable reports content coordinates. Anchor the bubble
+                // to the measured composer, even after a multi-line draft shrinks.
+                dest.y += bar.y - 4.0;
+                dest.x += bounds.x;
+                let source = f.source.unwrap_or(bar);
+                let k = bezier(0.22, 0.65, 0.28, 1.0, progress);
+                let shape = morph(source, dest, k);
+                let fade = ((1.0 - progress) / 0.28).min(1.0);
+                let color = Color::from_rgba(interpolate(green.r,fill.r,k),interpolate(green.g,fill.g,k),interpolate(green.b,fill.b,k),fade);
+                if let Some(clip) = bounds.intersection(viewport) {
+                    renderer.with_layer(clip, |r| pill(r, shape, interpolate(24.0, 9.0, k), color));
+                }
+            }
+        }
+    }
+}
+
 /// One message: a bubble that always contains its pieces and its time, the
 /// reaction button beside it (shown over the whole row) and the menu button in
 /// its corner (shown over the bubble).
 pub struct Bubble<'a> {
+    arrival: Option<(std::time::Instant, bool, Option<Geometry>, Color)>,
     kinds: Vec<Piece>,
     /// The pieces, the time, the two buttons, then what `forward` and `hang` add.
     children: Vec<Element<'a>>,
@@ -95,7 +208,14 @@ impl<'a> Bubble<'a> {
     pub fn new(pieces: Vec<(Piece, Element<'a>)>, foot: Element<'a>, react: Element<'a>, more: Element<'a>, out: bool, max: f32, fill: Color, radius: border::Radius, menu: Option<Message>, reply: Option<Message>, held: bool) -> Self {
         let (kinds, mut children): (Vec<_>, Vec<_>) = pieces.into_iter().unzip();
         children.extend([foot, react, more]);
-        Self { kinds, children, out, max, fill, radius, menu, reply, held, tail: false, id: String::new(), lit: None, forward: false, hang: false, want: None }
+        Self { arrival: None, kinds, children, out, max, fill, radius, menu, reply, held, tail: false, id: String::new(), lit: None, forward: false, hang: false, want: None }
+    }
+
+    pub fn animate(mut self, motion: &Motion, ink: Color) -> Self {
+        if let Some(&(at, sent, dots)) = motion.active.get(&self.id) && at.elapsed().as_secs_f32() < FLIGHT {
+            self.arrival = Some((at, dots, sent.then(|| motion.frames.clone()), ink));
+        }
+        self
     }
 
     pub fn tail(mut self, on: bool) -> Self {
@@ -238,6 +358,8 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
             shell.request_redraw();
         }
         if let Event::Window(iced::window::Event::RedrawRequested(at)) = event {
+            if self.arrival.as_ref().is_some_and(|(start,..)| at.saturating_duration_since(*start).as_secs_f32() < FLIGHT)
+                && layout.bounds().intersects(viewport) { shell.request_redraw(); }
             let state = tree.state.downcast_mut::<State>();
             match &self.want {
                 Some(want) if layout.bounds().intersects(viewport) => {
@@ -302,6 +424,36 @@ impl Widget<Message, Theme, Renderer> for Bubble<'_> {
             return;
         }
         let body = self.body(layout);
+        if let Some((at, dots, frames, ink)) = &self.arrival {
+            let t = if cfg!(test) { STILL.get() } else { None }.unwrap_or(at.elapsed().as_secs_f32() / FLIGHT).min(1.0);
+            if t < 1.0 {
+                if let Some(frames) = frames {
+                    let dest = Rectangle { x: body.x - viewport.x, y: body.y - viewport.y - viewport.height, ..body };
+                    frames.lock().unwrap().destination = Some((dest,t));
+                    if t < 0.72 { return; }
+                } else {
+                    let k = bezier(0.18,0.75,0.25,1.0,t);
+                    let start = Rectangle {x:body.x,y:viewport.y+viewport.height-46.0,width:58.0,height:34.0};
+                    let shape = if *dots { morph(start,body,k) } else {
+                        Rectangle {y:interpolate(viewport.y+viewport.height+4.0,body.y,k), ..body}
+                    };
+                    let reveal = if *dots { ((t-0.27)/0.48).clamp(0.0,1.0) } else { (t/0.42).min(1.0) };
+                    if let Some(clip) = shape.intersection(viewport) {
+                        renderer.with_layer(clip, |r| {
+                            pill(r,shape,interpolate(if *dots {17.0} else {10.0},9.0,k),self.fill);
+                            if *dots && t < 0.4 { pulse(r,shape,ink.scale_alpha(1.0-t/0.4)); }
+                            let by = iced::Vector::new(0.0,(shape.y-body.y).round());
+                            r.with_translation(by, |r| iced_tiny_skia::fade::with(reveal, || {
+                                for ((child, child_tree), place) in self.children.iter().zip(&tree.children).zip(layout.children()).take(self.kinds.len()+1) {
+                                    child.as_widget().draw(child_tree,r,theme,style,place,mouse::Cursor::Unavailable,viewport);
+                                }
+                            }));
+                        });
+                    }
+                    return;
+                }
+            }
+        }
         if let Some(lit) = self.lit {
             renderer.fill_quad(renderer::Quad { bounds: layout.bounds().expand(Padding::from([2.0, 14.0])), ..renderer::Quad::default() }, lit);
         }
@@ -695,6 +847,15 @@ pub struct Worded {
 /// `parts` are pieces of text, the colour of those that stand out, and where they lead.
 pub fn words<'a>(parts: Vec<(&'a str, Option<Color>, Option<String>)>, size: f32, height: f32, color: Color) -> Element<'a> {
     let (spans, links) = parts.into_iter().map(|(s, tint, link)| (text::Span::new(s).color_maybe(tint).underline(link.is_some()), link)).unzip();
+    Element::new(Words { spans, links, size, height, color })
+}
+
+/// Like `words`, with owned text (for resolved mentions) and an optional font per span.
+pub fn rich_words<'a>(parts: Vec<(Cow<'a, str>, Option<Color>, Option<String>, Option<Font>)>, size: f32, height: f32, color: Color) -> Element<'a> {
+    let (spans, links) = parts
+        .into_iter()
+        .map(|(s, tint, link, font)| (text::Span::new(s).color_maybe(tint).underline(link.is_some()).font_maybe(font), link))
+        .unzip();
     Element::new(Words { spans, links, size, height, color })
 }
 

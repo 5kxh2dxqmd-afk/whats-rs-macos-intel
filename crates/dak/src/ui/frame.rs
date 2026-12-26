@@ -1,12 +1,11 @@
-//! Dak's own title bar, and the edges that resize a window without the
+//! whats-rs's own title bar, and the edges that resize a window without the
 //! system's frame. Elsewhere than on Windows the system draws both.
-use super::widgets::{Icon, draw, icon};
+use super::widgets::{Icon, brand, draw, icon};
 use super::{Chrome, Element, Message, theme::Palette};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
-use iced::widget::{button, column, container, image, row, space};
-use iced::{Border, Center, Color, Event, Fill, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window::Direction};
-use std::sync::LazyLock;
+use iced::widget::{button, column, container, row, space};
+use iced::{Border, Center, Color, Event, Fill, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window::{self, Direction}};
 
 pub const BAR_H: f32 = if cfg!(windows) { 32.0 } else { 0.0 };
 const EDGE: f32 = 5.0;
@@ -17,9 +16,8 @@ pub fn framed<'a>(p: &'static Palette, maximized: bool, under: Vec<(Length, Colo
     if !cfg!(windows) {
         return content;
     }
-    static LOGO: LazyLock<image::Handle> = LazyLock::new(|| image::Handle::from_bytes(include_bytes!("../../assets/icon-64.png").as_slice()));
     let bar = row![
-        container(image(LOGO.clone()).width(16).height(16)).center_y(Fill).padding([0, 12]),
+        container(brand(16.0)).center_y(Fill).padding([0, 12]),
         space::horizontal(),
         control(p, &icon::minimize, Chrome::Minimize),
         control(p, if maximized { &icon::restore } else { &icon::maximize }, Chrome::Maximize),
@@ -48,25 +46,36 @@ fn control<'a>(p: &'static Palette, i: &'static Icon, act: Chrome) -> Element<'a
         .into()
 }
 
+/// How long the divider's green glow takes to fade in or out.
+const GLOW_TIME: f32 = 0.16;
+/// Distance from the divider that counts as hovering it.
+const GRIP: f32 = 6.0;
+
 /// The edge between the chat list and the chat, `at` pixels from the left.
 /// Lies over both; dragging it asks for another width, and a double-click for
-/// the usual one.
+/// the usual one. A thin separator is always drawn; hovering makes the whole
+/// line below the title bar glow green smoothly.
 pub struct Divider {
     pub at: f32,
     pub color: Color,
+    pub line: Color,
 }
 
 #[derive(Default)]
 struct Grip {
     /// Where on the edge it was taken hold of.
     held: Option<f32>,
+    hovered: bool,
     lit: bool,
+    /// Eased glow from 0 (separator only) to 1 (full green glow).
+    glow: f32,
+    last: Option<std::time::Instant>,
     click: Option<mouse::Click>,
 }
 
 impl Divider {
     fn over(&self, layout: Layout<'_>, cursor: mouse::Cursor) -> Option<Point> {
-        cursor.position_in(layout.bounds()).filter(|p| (p.x - self.at).abs() <= 4.0)
+        cursor.position_in(layout.bounds()).filter(|p| (p.x - self.at).abs() <= GRIP)
     }
 }
 
@@ -79,9 +88,15 @@ impl Widget<Message, Theme, Renderer> for Divider {
 
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _: &Rectangle) {
         let grip = tree.state.downcast_mut::<Grip>();
-        let over = self.over(layout, cursor);
+        let redo = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
+        // Redraw ticks carry no useful hover state; keep what pointer events set.
+        if !redo {
+            let p = layout.bounds();
+            grip.hovered = cursor.position_in(p).is_some_and(|at| (at.x - self.at).abs() <= GRIP);
+        }
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if let Some(at) = over => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if self.over(layout, cursor).is_some() => {
+                let at = self.over(layout, cursor).unwrap();
                 let click = mouse::Click::new(at, mouse::Button::Left, grip.click);
                 grip.click = Some(click);
                 if click.kind() == mouse::click::Kind::Double {
@@ -102,10 +117,23 @@ impl Widget<Message, Theme, Renderer> for Divider {
             }
             _ => {}
         }
-        let lit = grip.held.is_some() || over.is_some();
-        if grip.lit != lit {
-            grip.lit = lit;
+        let want = grip.held.is_some() || grip.hovered;
+        if grip.lit != want {
+            grip.lit = want;
+            grip.last = None;
             shell.request_redraw();
+        }
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let target = if grip.lit { 1.0 } else { 0.0 };
+            let dt = grip.last.map_or(1.0 / 60.0, |t| now.saturating_duration_since(t).as_secs_f32().clamp(0.0, 0.05));
+            grip.last = Some(*now);
+            if (grip.glow - target).abs() > 0.0005 {
+                let step = dt / GLOW_TIME;
+                grip.glow = if grip.glow < target { (grip.glow + step).min(target) } else { (grip.glow - step).max(target) };
+                if (grip.glow - target).abs() > 0.0005 {
+                    shell.request_redraw();
+                }
+            }
         }
     }
 
@@ -115,9 +143,20 @@ impl Widget<Message, Theme, Renderer> for Divider {
 
     fn draw(&self, tree: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {
         use iced::advanced::Renderer as _;
-        if tree.state.downcast_ref::<Grip>().lit {
-            let all = layout.bounds();
-            renderer.fill_quad(renderer::Quad { bounds: Rectangle { x: all.x + self.at - 1.0, width: 2.0, ..all }, ..renderer::Quad::default() }, self.color);
+        let all = layout.bounds();
+        let grip = tree.state.downcast_ref::<Grip>();
+        // The always-visible hairline between the list and the conversation.
+        renderer.fill_quad(renderer::Quad { bounds: Rectangle { x: all.x + self.at - 0.5, y: all.y, width: 1.0, height: all.height }, ..renderer::Quad::default() }, self.line);
+        // Ease the intensity so the glow eases in and out instead of popping.
+        let t = grip.glow.clamp(0.0, 1.0);
+        let g = t * t * (3.0 - 2.0 * t);
+        if g > 0.001 {
+            // A soft halo, a tighter mid glow and a bright core, spanning the
+            // entire line below the title bar.
+            let alpha = |a: f32| Color { a: a * g, ..self.color };
+            renderer.fill_quad(renderer::Quad { bounds: Rectangle { x: all.x + self.at - 6.0, y: all.y, width: 12.0, height: all.height }, ..renderer::Quad::default() }, alpha(0.07));
+            renderer.fill_quad(renderer::Quad { bounds: Rectangle { x: all.x + self.at - 2.5, y: all.y, width: 5.0, height: all.height }, ..renderer::Quad::default() }, alpha(0.16));
+            renderer.fill_quad(renderer::Quad { bounds: Rectangle { x: all.x + self.at - 1.0, y: all.y, width: 2.0, height: all.height }, ..renderer::Quad::default() }, alpha(0.95));
         }
     }
 }

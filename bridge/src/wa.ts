@@ -12,10 +12,11 @@ import makeWASocket, {
   CALL_AUDIO_PREFIX, CALL_VIDEO_PREFIX,
   Browsers, DisconnectReason, areJidsSameUser, defaultReconnectPolicy, downloadMediaMessage, isJidBroadcast, isJidGroup, isJidNewsletter,
   isLidUser, isPnUser, jidNormalizedUser, normalizeMessageContent, proto, S_WHATSAPP_NET, useSqliteAuthState,
-  getBinaryNodeChild, USyncQuery, USyncUser, type BinaryNode,
+  getBinaryNodeChild, makeCacheableSignalKeyStore, USyncQuery, USyncUser, type BinaryNode,
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket } from 'baileys';
-import { album, body, forwarded, message, muteSeconds, num, preview, status } from './convert.ts';
+import { CallCenter, voipManager } from './calls.ts';
+import { album, body, forwarded, mentions, message, muteSeconds, num, preview, status } from './convert.ts';
 import { log, waLogger } from './log.ts';
 import type { Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods } from './protocol.ts';
 import { reactionAuthor, reactionPairs, reactionText } from './reactions.ts';
@@ -81,14 +82,35 @@ export class WhatsApp {
   #photoActive = 0;
   #photoWaiters: (() => void)[] = [];
   #business = new Map<string, string>();
+  /** When each chat's presence was last requested, so periodic refreshes re-subscribe. */
+  #watchedAt = new Map<string, number>();
+  /**
+   * Raw presence per chat, keeping real presence (<presence type=available/unavailable>)
+   * apart from chatstate (<composing/paused/recording>). Baileys' presence.update
+   * collapses paused into "available", which made a delayed pause flip an offline
+   * contact back to online.
+   */
+  #presence = new Map<string, { people: Map<string, { online: boolean; lastSeen?: number; at: number }>; typing: Map<string, { recording: boolean; at: number }> }>();
+  #activityTimer = setInterval(() => this.#agePresence(), 1000).unref();
+  #presenceSent = new Map<string, string>();
+  #calls?: CallCenter;
   #photoAborts = new Set<AbortController>();
   #photoLock: Promise<void> = Promise.resolve();
 
+  #expiryTimer: NodeJS.Timeout;
   constructor(dir: string, store: Store, emit: (e: LiveEvent) => void, flush: () => void) {
     this.#dir = dir;
     this.#store = store;
     this.#emit = emit;
     this.#flush = flush;
+    this.#expire();
+    this.#expiryTimer = setInterval(() => this.#expire(), 5000).unref();
+  }
+
+  #expire() {
+    try {
+      if (this.#store.expire(Math.floor(Date.now()/1000), this.id)) this.#flush();
+    } catch (e) { log('warn', 'expiring messages', e); }
   }
 
   // --- identity -------------------------------------------------------------
@@ -223,6 +245,11 @@ export class WhatsApp {
         this.#store.push({ event: 'chats', chats: [{ id: chat, name: business }] });
       }
       if (!chat || !dto) continue;
+      const ttl = body(m.message)?.context?.expiration;
+      if (ttl && ttl > 0 && dto.ts > 0) {
+        this.#store.scheduleExpiry(chat, dto.id, dto.ts + ttl);
+        if (dto.ts + ttl <= Date.now()/1000) continue;
+      }
       if (m.message) this.#store.putRaw(chat, dto.id, dto.ts, proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(m)).finish());
       out.push(dto);
     }
@@ -248,7 +275,8 @@ export class WhatsApp {
       const ts = num(c.conversationTimestamp as never);
       if (ts) chat.ts = ts;
       // Later updates carry increments, which the app counts itself. Only "read" and full lists are absolute.
-      if (full && c.unreadCount != null) chat.unread = Math.max(0, c.unreadCount);
+      if (c.unreadCount === -1) chat.unread = -1;
+      else if (full && c.unreadCount != null) chat.unread = Math.max(0, c.unreadCount);
       else if (c.unreadCount === 0) chat.unread = 0;
       if (c.pinned !== undefined) chat.pinned = !!c.pinned;
       if (c.muteEndTime !== undefined) chat.mutedUntil = muteSeconds(c.muteEndTime as never);
@@ -330,7 +358,7 @@ export class WhatsApp {
     this.#auth ??= await useSqliteAuthState({ dbPath: join(this.#dir, 'session.db'), driver: 'node:sqlite' });
     const auth = this.#auth;
     const sock = makeWASocket({
-      auth: auth.state,
+      auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, waLogger) },
       autoConnect: false,
       reconnect: reconnectDelay,
       logger: waLogger,
@@ -346,8 +374,20 @@ export class WhatsApp {
 
   /** Separate from `#open` so tests can drive a socket that never connects. */
   attach(sock: WASocket, saveCreds: () => Promise<void>) {
+    const oldCalls = this.#calls;
+    this.#calls = undefined;
+    if (oldCalls) void oldCalls.destroy().catch(e => log('warn', 'closing old calls', e));
     this.#sock = sock;
     if (sock.user?.id) this.#me = sock.user.id;
+    // A real Baileys socket can carry calls. Minimal stand-ins in tests may not.
+    const capable = sock as unknown as { setCallStanzaHandler?: unknown; signalRepository?: { lidMapping?: unknown }; ws?: unknown };
+    if (typeof capable.setCallStanzaHandler === 'function' && capable.signalRepository?.lidMapping && capable.ws) {
+      try {
+        this.#calls = new CallCenter(voipManager(sock), { emit: this.#emit, id: jid => this.id(jid) });
+      } catch (e) {
+        log('warn', 'preparing calls', e);
+      }
+    }
     const on: WASocket['ev']['on'] = (name, handler) =>
       sock.ev.on(name, arg => {
         if (this.#sock !== sock) return;
@@ -364,12 +404,19 @@ export class WhatsApp {
           this.#learn(sock.user.lid, sock.user.id);
           this.#me = sock.user.id;
         }
+        // Presence subscriptions do not survive a reconnect; the app asks again on open.
+        this.#watchedAt.clear();
+        this.#presence.clear();
+        this.#presenceSent.clear();
         this.#announce(sock);
         this.#refreshNames(sock).catch(e => log('warn', 'refreshing names', e));
         this.#loadGroups(sock).catch(e => log('warn', 'loading groups', e));
         sock.fetchBlocklist().catch(e => log('warn', 'loading blocked contacts', e));
         this.#backfill().catch(e => log('warn', 'reading stored messages', e));
       } else if (u.connection === 'close') {
+        this.#presence.clear();
+        this.#presenceSent.clear();
+        this.#watchedAt.clear();
         const err = u.lastDisconnect?.error as (Error & { output?: { statusCode?: number } }) | undefined;
         const code = err?.output?.statusCode;
         if (code === DisconnectReason.restartRequired) return;
@@ -399,13 +446,23 @@ export class WhatsApp {
     on('blocklist.set', b => this.#commit(() => this.#store.push({ event: 'blocklist', chats: b.blocklist.map(this.id) })));
     on('blocklist.update', b => this.#commit(() => this.#store.push({ event: 'chats', chats: b.blocklist.map(c => ({ id: this.id(c), blocked: b.type === 'add' })) })));
     on('contacts.upsert', c => this.#commit(() => this.#contacts(c)));
-    on('contacts.update', c => this.#commit(() => this.#contacts(c)));
+    on('contacts.update', contacts => {
+      this.#commit(() => this.#contacts(contacts));
+      for (const c of contacts) {
+        if (c.id && c.imgUrl !== undefined) this.#pictureChanged(this.id(c.id), c.imgUrl === 'removed' || c.imgUrl === null);
+      }
+    });
     on('groups.upsert', g => this.#commit(() => { g.forEach(x => this.#groups.set(x.id, x)); this.#groupNames(g) }));
     on('groups.update', g => this.#commit(() => { g.forEach(x => x.id && this.#groups.delete(x.id)); this.#groupNames(g) }));
     on('group-participants.update', g => { this.#groups.delete(g.id) });
 
     on('messages.upsert', u => this.#commit(() => {
       const messages = this.#take(u.messages);
+      for (const m of messages) {
+        if (!m.fromMe && this.#presence.get(m.chat)?.typing.delete(m.sender || m.chat)) {
+          this.#publishPresence(m.chat, true);
+        }
+      }
       if (messages.length) this.#store.push({ event: 'messages', messages, origin: u.type === 'notify' ? 'live' : 'offline' });
       this.#embeddedReactions(u.messages, sock, true);
     }));
@@ -418,7 +475,10 @@ export class WhatsApp {
         if (update.status != null) updates.push({ chat, id: key.id, status: status(update.status) });
         if (update.starred != null) this.#store.push({ event: 'mark', chat, id: key.id, starred: update.starred });
         const edited = normalizeMessageContent(update.message)?.editedMessage?.message ?? update.message?.editedMessage?.message;
-        if (edited) this.#store.push({ event: 'edit', chat, id: key.id, text: body(edited)?.text ?? '' });
+        if (edited) {
+          const b = body(edited);
+          this.#store.push({ event: 'edit', chat, id: key.id, text: b?.text ?? '', mentions: mentions(b?.context, this.id) ?? [] });
+        }
         else if (update.message) {
           // A message that could not be read at first and has now arrived.
           const old = this.#raw(chat, key.id);
@@ -451,10 +511,96 @@ export class WhatsApp {
       for (const { key, reaction } of list) this.#recordReaction(key, reaction.key, reaction.text, sock);
     }));
 
-    on('presence.update', p => {
-      const active = Object.values(p.presences).some(x => x.lastKnownPresence === 'composing' || x.lastKnownPresence === 'recording');
-      this.#emit({ event: 'typing', chat: this.id(p.id), active });
-    });
+    // Presence and chatstate stanzas separately, like WhatsApp Web: a paused
+    // chatstate only ends typing and never changes online/last-seen by itself.
+    const rawWs = (sock as unknown as { ws?: { on?: (event: string, fn: (node: BinaryNode) => void) => void } }).ws;
+    if (rawWs && typeof rawWs.on === 'function') {
+      for (const [event, chatstate] of [['CB:presence', false], ['CB:chatstate', true]] as const) {
+        rawWs.on(event, node => {
+          if (this.#sock !== sock) return;
+          try {
+            this.#presenceNode(chatstate, node, sock);
+          } catch (e) {
+            log('error', `handling ${event}`, e);
+          }
+        });
+      }
+    }
+  }
+
+  #presenceNode(chatstate: boolean, node: BinaryNode, sock: WASocket) {
+    const jid = node.attrs?.from;
+    if (!jid || isJidBroadcast(jid) || isJidNewsletter(jid)) return;
+    const participant = node.attrs?.participant || jid;
+    // Our own presence is never a status of the other person (notably in groups).
+    if (this.#isMe(participant, sock)) return;
+    const chat = this.id(jid);
+    // In a direct chat there is one person, so key them by the chat id: before
+    // a LID/phone alias is known, the participant form could otherwise leave a
+    // second, stale entry under the other id next to the real one.
+    const who = isJidGroup(jid) ? this.id(participant) : chat;
+    let state = this.#presence.get(chat);
+    if (!state) {
+      state = { people: new Map(), typing: new Map() };
+      this.#presence.set(chat, state);
+    }
+    if (chatstate) {
+      const child = Array.isArray(node.content) ? node.content[0] : undefined;
+      const type = child?.tag;
+      if (type === 'composing' || type === 'recording') {
+        state.typing.delete(who);
+        state.typing.set(who, { recording: type === 'recording' || child?.attrs?.media === 'audio', at: Date.now() });
+      }
+      else if (type === 'paused') state.typing.delete(who);
+      else return;
+    } else {
+      const type = node.attrs?.type ?? 'available';
+      if (type !== 'available' && type !== 'unavailable') return;
+      const online = type === 'available';
+      const last = Number(node.attrs?.last);
+      const lastSeen = !online && Number.isSafeInteger(last) && last > 0 && last <= Date.now()/1000 + 300 ? last : undefined;
+      state.people.set(who, { online, lastSeen, at: Date.now() });
+      // Going offline ends that participant's typing state too.
+      if (!online) state.typing.delete(who);
+    }
+    this.#publishPresence(chat, chatstate && state.typing.has(who), node.attrs?.last === 'deny');
+  }
+
+  #agePresence() {
+    const now = Date.now();
+    for (const [chat, state] of this.#presence) {
+      let changed = false;
+      for (const [who, value] of state.typing) if (now - value.at >= 12000) {
+        state.typing.delete(who);
+        changed = true;
+      }
+      for (const [who, value] of state.people) if (now - value.at >= (value.online ? 90000 : 300000)) {
+        state.people.delete(who);
+        changed = true;
+      }
+      if (changed) this.#publishPresence(chat, true, !state.people.size);
+      if (!state.people.size && !state.typing.size) {
+        this.#presence.delete(chat);
+        this.#presenceSent.delete(chat);
+      }
+    }
+    for (const [chat, at] of this.#watchedAt) if (now - at > 300000) this.#watchedAt.delete(chat);
+  }
+
+  #publishPresence(chat: string, force = false, hidden = false) {
+    const state = this.#presence.get(chat)!;
+    const people = [...state.people.values()];
+    const online = people.some(p => p.online);
+    const typing = state.typing.size > 0;
+    const lastSeen = online ? 0 : Math.max(0, ...people.map(p => p.lastSeen ?? 0));
+    const active = [...state.typing.entries()].at(-1);
+    const participant = isJidGroup(chat) ? active?.[0] : undefined;
+    const recording = active?.[1].recording;
+    const signature = `${online}:${typing}:${lastSeen}:${participant}:${recording}`;
+    if (!force && !hidden && this.#presenceSent.get(chat) === signature) return;
+    this.#presenceSent.set(chat, signature);
+    this.#emit({ event: 'presence', chat, online, typing, ...(lastSeen || hidden ? { lastSeen } : {}),
+      ...(recording ? { recording: true } : {}), ...(participant ? { participant } : {}) });
   }
 
   #announce(sock: WASocket) {
@@ -490,7 +636,7 @@ export class WhatsApp {
 
   /** Once per account: what older versions left out of messages they stored. */
   async #backfill() {
-    if (this.#store.isDone('context3')) return;
+    if (this.#store.isDone('context5')) return;
     const newest = new Map<string, { ts: number; seconds: number }>();
     for (let at = { chat: '', id: '' }; ;) {
       const page = this.#store.rawAfter(at.chat, at.id, 300);
@@ -500,10 +646,13 @@ export class WhatsApp {
       const hidden: { chat: string; id: string }[] = [];
       const albums: { chat: string; id: string; album?: string }[] = [];
       const previews: { chat: string; id: string; thumb?: string; link?: Link }[] = [];
+      const mentioned: { chat: string; id: string; mentions: NonNullable<Message['mentions']> }[] = [];
       for (const { chat, id, ts, body: bytes } of page) {
         const content = proto.WebMessageInfo.decode(bytes).message;
         const b = body(content);
         if (!b) continue;
+        const ttl = b.context?.expiration;
+        if (ttl && ttl > 0 && ts > 0) this.#store.scheduleExpiry(chat, id, ts + ttl);
         if (b.kind === 'viewOnce') hidden.push({ chat, id });
         const seen = preview(content);
         if (seen.thumb || seen.link) previews.push({ chat, id, ...seen });
@@ -512,9 +661,13 @@ export class WhatsApp {
         else if (b.kind === 'album') albums.push({ chat, id });
         const count = forwarded(b.context);
         if (count) messages.push({ chat, id, count });
+        const people = mentions(b.context, this.id);
+        if (people) mentioned.push({ chat, id, mentions: people });
         if (ts >= (newest.get(chat)?.ts ?? 0)) newest.set(chat, { ts, seconds: b.context?.expiration ?? 0 });
       }
-      if (messages.length || hidden.length || albums.length || previews.length) this.#commit(() => this.#store.push({ event: 'forwarded', messages, viewOnce: hidden, albums, previews }));
+      if (messages.length || hidden.length || albums.length || previews.length || mentioned.length) {
+        this.#commit(() => this.#store.push({ event: 'forwarded', messages, viewOnce: hidden, albums, previews, mentions: mentioned }));
+      }
       at = page[page.length - 1]!;
       await new Promise(r => setImmediate(r));
     }
@@ -522,7 +675,7 @@ export class WhatsApp {
       // Groups say so themselves, see #groupNames.
       const chats = [...newest].filter(([id, { seconds }]) => !isJidGroup(id) && this.#store.setExpiry(id, seconds)).map(([id, { seconds }]) => ({ id, disappearing: seconds }));
       if (chats.length) this.#store.push({ event: 'chats', chats });
-      this.#store.setDone('context3');
+      this.#store.setDone('context5');
     });
   }
 
@@ -540,14 +693,19 @@ export class WhatsApp {
   /** The phone unlinked this device (or the user logged out): the session is useless, so start clean and offer a new code. */
   #forget(): Promise<void> {
     if (this.#forgetting) return this.#forgetting;
-    const [sock, auth] = [this.#sock, this.#auth];
+    const [sock, auth, calls] = [this.#sock, this.#auth, this.#calls];
     this.#sock = undefined;
+    this.#presence.clear();
+    this.#presenceSent.clear();
+    this.#watchedAt.clear();
     this.#auth = undefined;
+    this.#calls = undefined;
     this.#me = undefined;
     this.#groups.clear();
     this.#reactions.clear();
     const photos = this.#resetProfilePhotos();
     const done = (async () => {
+      await calls?.destroy().catch(e => log('warn', 'closing calls', e));
       await sock?.destroy().catch(e => log('warn', 'destroying session socket', e));
       try { auth?.close(); } catch (e) { log('warn', 'closing session store', e); }
       try { this.#store.wipe(); } catch (e) { log('error', 'wiping store', e); }
@@ -588,19 +746,55 @@ export class WhatsApp {
   }
 
   async #deliver(chat: string, id: string, content: AnyMessageContent, options: object = {}, fresh = false) {
-    const sent = await this.#live().sendMessage(chat, content, { messageId: id, ...this.#lasting(chat, fresh), ...options });
+    const lasting = this.#lasting(chat, fresh);
+    const sent = await this.#live().sendMessage(chat, content, { messageId: id, ...lasting, ...options });
     if (!sent) throw new Error('not sent');
+    if (lasting.ephemeralExpiration) {
+      this.#store.scheduleExpiry(chat, id, (num(sent.messageTimestamp as never) || Math.floor(Date.now()/1000)) + lasting.ephemeralExpiration);
+    }
+    if (sent.message && sent.key?.id === id) {
+      this.#store.putRaw(chat, id, num(sent.messageTimestamp as never), proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(sent)).finish());
+    }
     return { ts: num(sent.messageTimestamp as never) };
   }
 
-  send({ chat, id, text, quote, at, fresh }: P<'send'>): R<'send'> {
-    const quoted = quote ? this.#raw(chat, quote) : undefined;
-    return this.#deliver(chat, id, { text }, { ...(quoted ? { quoted } : {}), ...(at ? { scheduledTimestamp: at } : {}) }, fresh);
+  async #targets(chat: string, text: string, ids?: string[]) {
+    if (!ids?.length) return {};
+    if (!isJidGroup(chat)) throw new Error('mentions require a group');
+    const group = this.#groups.get(chat) ?? await this.#live().groupMetadata(chat);
+    this.#members(group);
+    const members = new Set(group.participants.flatMap(p => [this.id(p.id), this.id(p.phoneNumber || p.id)]));
+    const selected = [...new Set(ids)];
+    for (const id of selected) {
+      const user = id.split('@')[0];
+      if (!members.has(id) || !/^\d+$/.test(user) || !new RegExp(`@${user}(?!\\d)`).test(text)) {
+        throw new Error('invalid group mention');
+      }
+    }
+    return { mentions: selected };
   }
 
-  sendFile({ chat, id, path, caption, fresh }: P<'sendFile'>): R<'sendFile'> {
+  async edit({ chat, id, text, mentions: ids }: P<'edit'>): R<'edit'> {
+    const original = this.#known(chat, id);
+    if (!original.key.fromMe || body(original.message)?.kind !== 'text' || !text.trim()) throw new Error('cannot edit this message');
+    const targets = await this.#targets(chat, text, ids);
+    const sent = await this.#live().sendMessage(chat, { text, edit: original.key, ...targets });
+    if (!sent) throw new Error('edit rejected');
+    this.#commit(() => this.#store.push({ event: 'edit', chat, id, text,
+      mentions: (targets.mentions ?? []).map(id => ({ id, user: id.split('@')[0]! })) }));
+    return null;
+  }
+
+  async send({ chat, id, text, quote, at, fresh, mentions: ids }: P<'send'>): R<'send'> {
+    const quoted = quote ? this.#raw(chat, quote) : undefined;
+    const targets = ids?.length ? await this.#targets(chat, text, ids) : {};
+    return this.#deliver(chat, id, { text, ...targets }, { ...(quoted ? { quoted } : {}), ...(at ? { scheduledTimestamp: at } : {}) }, fresh);
+  }
+
+  sendFile({ chat, id, path, caption, fresh, voice }: P<'sendFile'>): R<'sendFile'> {
     const mimetype = MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
     const file = { url: path };
+    if (voice) return this.#deliver(chat, id, { audio: file, mimetype: 'audio/ogg; codecs=opus', ptt: true }, {}, fresh);
     const extra = caption ? { caption } : {};
     const content: AnyMessageContent = /^image\/(jpeg|png)$/.test(mimetype) ? { image: file, mimetype, ...extra }
       : mimetype === 'video/mp4' ? { video: file, mimetype, ...extra }
@@ -676,8 +870,46 @@ export class WhatsApp {
     return null;
   }
 
-  async modify({ chat, pinned, archived, mutedUntil }: P<'modify'>): R<'modify'> {
+  async presence({ online }: P<'presence'>): R<'presence'> {
+    await this.#live().sendPresenceUpdate(online ? 'available' : 'unavailable');
+    return null;
+  }
+
+  async watch({ chats }: P<'watch'>): R<'watch'> {
     const s = this.#live();
+    const now = Date.now();
+    const fresh: string[] = [];
+    for (const chat of chats) {
+      if (!chat || typeof chat !== 'string' || this.#isMe(chat, s) || fresh.includes(chat)) continue;
+      // Explicit requests are refreshes, not only first subscriptions: a phone
+      // that goes offline without a usable update is corrected by re-subscribing.
+      // A short guard drops the duplicate ask when opening a chat right after connecting.
+      if (now - (this.#watchedAt.get(chat) ?? 0) < 1_500) continue;
+      this.#watchedAt.set(chat, now);
+      // Let the fresh snapshot through even when the state is unchanged, so a
+      // re-subscribe after reconnect or chat open restores the header.
+      this.#presenceSent.delete(chat);
+      fresh.push(chat);
+      if (fresh.length >= 80) break;
+    }
+    await Promise.all(fresh.map(async chat => {
+      try {
+        await s.presenceSubscribe(chat);
+      } catch (e) {
+        this.#watchedAt.delete(chat);
+        log('warn', 'presence subscribe failed', e);
+      }
+    }));
+    return null;
+  }
+
+  async modify({ chat, pinned, archived, mutedUntil, markRead }: P<'modify'>): R<'modify'> {
+    const s = this.#live();
+    if (markRead !== undefined) {
+      const lastMessages = this.#newest(chat);
+      if (!lastMessages.length) throw new Error('no messages to mark');
+      await s.chatModify({ markRead, lastMessages }, chat);
+    }
     if (pinned !== undefined) await s.chatModify({ pin: pinned }, chat);
     if (mutedUntil !== undefined) await s.chatModify({ mute: !mutedUntil ? null : mutedUntil >= Number.MAX_SAFE_INTEGER ? -1 : mutedUntil * 1000 }, chat);
     if (archived !== undefined) {
@@ -692,6 +924,7 @@ export class WhatsApp {
   #newest(chat: string): Pick<WAMessage, 'key' | 'messageTimestamp'>[] {
     for (const bytes of this.#store.lastRaw(chat)) {
       const { key, messageTimestamp, participant } = proto.WebMessageInfo.decode(bytes) as WAMessage;
+      if (!key?.id || !messageTimestamp || Number(messageTimestamp) <= 0) continue;
       // Synced history names a group message's sender beside the key, where WhatsApp does not look.
       if (isJidGroup(chat) && !key.fromMe && !key.participant) {
         if (!participant) continue;
@@ -742,6 +975,41 @@ export class WhatsApp {
     const token = await this.#live().createCallLink(video ? 'video' : 'audio');
     if (!token) throw new Error('WhatsApp did not return a link');
     return { url: `${video ? CALL_VIDEO_PREFIX : CALL_AUDIO_PREFIX}${token}` };
+  }
+
+  #calling(): CallCenter {
+    this.#live();
+    const calls = this.#calls;
+    if (!calls) throw new Error('Calls are not available on this connection.');
+    return calls;
+  }
+
+  async call({ chat, video }: P<'call'>): R<'call'> {
+    return this.#calling().place({ chat, video });
+  }
+
+  async joinCall({ link, video }: P<'joinCall'>): R<'joinCall'> {
+    return this.#calling().joinLink({ link, video });
+  }
+
+  async answer({ id, video }: P<'answer'>): R<'answer'> {
+    return this.#calling().answer({ id, video });
+  }
+
+  async decline({ id }: P<'decline'>): R<'decline'> {
+    return this.#calling().decline({ id });
+  }
+
+  async hangup({ id }: P<'hangup'>): R<'hangup'> {
+    return this.#calling().hangup({ id });
+  }
+
+  async callMute({ id, muted }: P<'callMute'>): R<'callMute'> {
+    return this.#calling().mute({ id, muted });
+  }
+
+  async callVideo({ id, on }: P<'callVideo'>): R<'callVideo'> {
+    return this.#calling().video({ id, on });
   }
 
   /**
@@ -866,10 +1134,40 @@ export class WhatsApp {
     return { path };
   }
 
+  // Serialize invalidation with disk writes. A lookup started before the
+  // notification may finish, but cannot overwrite the subsequent refresh.
+  #invalidating = new Map<string, Promise<void>>();
+  #pictureChanged(chat: string, removed: boolean) {
+    if (!PHOTO_JID.test(chat)) return;
+    const key = photoKey(chat);
+    const gen = this.#photoGen;
+    const previous = this.#invalidating.get(key) ?? this.#photoInflight.get(key);
+    const task = (async () => {
+      await previous?.catch(() => {});
+      if (gen !== this.#photoGen) return;
+      if (removed) return this.#rememberMissingPhoto(key, gen);
+      await this.#photoLocked(async () => {
+        const current = await this.#ensurePhotoCacheLocked();
+        if (gen !== this.#photoGen) return;
+        const old = current.entries[key];
+        if (!old) return;
+        const entries = { ...current.entries };
+        delete entries[key];
+        this.#photoCache = { entries };
+        await this.#persistPhotoEntriesLocked(entries, gen);
+        if (old.file) await this.#removePhotoFiles([old.file], gen);
+      });
+    })().catch(e => log('warn', 'invalidating contact picture', e));
+    this.#invalidating.set(key, task);
+    this.#emit({ event: 'photoChanged', chat, removed });
+    void task.finally(() => { if (this.#invalidating.get(key) === task) this.#invalidating.delete(key); });
+  }
+
   async profilePhoto({ chat }: P<'profilePhoto'>): R<'profilePhoto'> {
     if (typeof chat !== 'string' || !PHOTO_JID.test(chat)) throw new Error('invalid chat');
     const jid = jidNormalizedUser(chat);
     const key = photoKey(this.id(jid));
+    while (this.#invalidating.has(key)) await this.#invalidating.get(key);
     for (let attempt = 0; attempt < 2; attempt++) {
       const gen = this.#photoGen;
       const entries = await this.#photoEntries();
@@ -896,6 +1194,7 @@ export class WhatsApp {
         throw new Error('offline');
       }
       const pending = this.#photoInflight.get(key);
+      if (this.#invalidating.has(key)) return this.profilePhoto({chat});
       if (pending) return pending;
       const task = this.#refreshProfilePhoto(key, chat, sock, gen, stale);
       this.#photoInflight.set(key, task);
@@ -1170,15 +1469,20 @@ export class WhatsApp {
   async close() {
     if (this.#closeTask) return this.#closeTask;
     this.#closing = true;
+    clearInterval(this.#activityTimer);
+    clearInterval(this.#expiryTimer);
     this.#closeTask = (async () => {
       await this.#opening?.catch(e => log('warn', 'opening session', e));
       await this.#forgetting?.catch(e => log('warn', 'forgetting session', e));
-      const [sock, auth] = [this.#sock, this.#auth];
+      const [sock, auth, calls] = [this.#sock, this.#auth, this.#calls];
       this.#sock = undefined;
       this.#auth = undefined;
+      this.#calls = undefined;
       this.#me = undefined;
       this.#groups.clear();
+      await calls?.destroy().catch(e => log('warn', 'closing calls', e));
       await sock?.destroy().catch(e => log('warn', 'destroying socket', e));
+      await auth?.saveCreds().catch(e => log('error', 'saving session at shutdown', e));
       try { auth?.close(); } catch (e) { log('warn', 'closing session store', e); }
     })();
     return this.#closeTask;
@@ -1188,7 +1492,7 @@ export class WhatsApp {
 type PhotoCacheEntry = { missing: boolean; file?: string; expires: number };
 
 const PHOTO_DIR = 'profile-photos';
-const PHOTO_TTL_MS = 12 * 60 * 60 * 1000;
+const PHOTO_TTL_MS = 5 * 60 * 1000;
 const PHOTO_MISSING_TTL_MS = 5 * 60 * 1000;
 const PHOTO_TOTAL_MS = 8_000;
 const PHOTO_QUERY_MS = 5_000;

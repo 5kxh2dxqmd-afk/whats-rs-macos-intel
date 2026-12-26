@@ -102,6 +102,20 @@ const loggedOut = () => ({
   },
 });
 
+test('picture notifications evict positive and negative cache entries including groups', async () => {
+  sock.result = PHOTO_URL;
+  stubFetch(() => imageResponse());
+  const first = await wa.profilePhoto({chat: PEER});
+  sock.emit('contacts.update', [{id:PEER, imgUrl:'removed'}]);
+  assert.deepEqual(live.at(-1), {event:'photoChanged',chat:PEER,removed:true});
+  assert.equal((await wa.profilePhoto({chat:PEER})).path, null);
+  sock.emit('contacts.update', [{id:PEER, imgUrl:'changed'}]);
+  const next = await wa.profilePhoto({chat:PEER});
+  assert.ok(next.path && next.path !== first.path);
+  sock.emit('contacts.update', [{id:GROUP, imgUrl:'removed'}]);
+  assert.equal((await wa.profilePhoto({chat:GROUP})).path, null);
+});
+
 test('fetches a preview photo into a generated safe path and reuses the cache', async () => {
   sock.result = PHOTO_URL;
   stubFetch(() => imageResponse());
