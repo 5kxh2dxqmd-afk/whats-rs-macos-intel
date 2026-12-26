@@ -375,3 +375,53 @@ test('forged cache entries with unsafe paths are ignored', async () => {
   assert.deepEqual(Object.keys(index.entries), [key]);
   assert.equal(index.entries[key].missing, true);
 });
+
+test('concurrent fullPhoto calls serialize cleanup and leave one full image', async () => {
+  sock.result = PHOTO_URL;
+  let fetches = 0;
+  let releaseAll!: () => void;
+  const gate = new Promise<void>(resolve => { releaseAll = resolve; });
+  stubFetch(async () => {
+    fetches++;
+    if (fetches === 2) releaseAll();
+    await gate;
+    return imageResponse();
+  });
+  const [first, second] = await Promise.all([
+    wa.fullPhoto({ chat: PEER }),
+    wa.fullPhoto({ chat: PEER2 }),
+  ]);
+  assert.ok(first.path && second.path);
+  assert.notEqual(first.path, second.path);
+  const existing = [first.path, second.path].filter(path => existsSync(path));
+  assert.equal(existing.length, 1, 'serialized writes leave only the last full photo on disk');
+  assert.equal(photoFiles().filter(name => name.startsWith('full-')).length, 1);
+});
+
+test('401 reset drains queued profile photo waiters promptly', async () => {
+  sock.result = PHOTO_URL;
+  const resolvers: ((res: Response) => void)[] = [];
+  stubFetch(() => new Promise<Response>(resolve => { resolvers.push(resolve); }));
+  const chats = Array.from({ length: 4 }, (_, i) => `9198000020${String(i).padStart(2, '0')}@s.whatsapp.net`);
+  const active = chats.map(chat => wa.profilePhoto({ chat }));
+  await until(() => resolvers.length === 4);
+  const waiting = wa.profilePhoto({ chat: '919800002099@s.whatsapp.net' });
+  await tick();
+  assert.equal(resolvers.length, 4, 'fifth lookup is queued for a concurrency slot');
+
+  const started = performance.now();
+  sock.emit('connection.update', loggedOut());
+  await until(() => live.some(e => e.state === 'unlinked'));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('queued waiter did not settle')), 1_000);
+  });
+  try {
+    assert.deepEqual(await Promise.race([waiting, timeout]), { path: null });
+  } finally {
+    clearTimeout(timer);
+  }
+  assert.ok(performance.now() - started < 1_500, 'waiter settled without waiting for a slot timeout');
+  for (const resolve of resolvers) resolve(imageResponse());
+  assert.deepEqual(await Promise.all(active), [{ path: null }, { path: null }, { path: null }, { path: null }]);
+});
