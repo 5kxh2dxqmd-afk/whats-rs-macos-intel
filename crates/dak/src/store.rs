@@ -391,6 +391,13 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens the same store read-only for background reads without migrations.
+    pub fn read_only(path: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        Ok(Self { db })
+    }
+
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         self.db.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0)).optional()
     }
