@@ -180,6 +180,7 @@ pub enum Message {
     Unlight(String),
     Export,
     Exported(String, Option<PathBuf>),
+    ExportSaved(Result<(), String>),
     Disappearing(i64),
     CallLink(bool),
     /// Places a voice or video call in a chat.
@@ -348,6 +349,13 @@ fn transcript(messages: &[MessageRow]) -> String {
         let _ = writeln!(out, "{at} - {}: {text}", m.sender_name);
     }
     out
+}
+
+/// Reads exported messages on a private read-only connection and writes the transcript.
+fn export_chat(db: &Path, chat: &str, path: &Path) -> Result<(), String> {
+    let store = Store::read_only(db).map_err(|e| e.to_string())?;
+    let messages = store.messages(chat, i64::MAX as usize).map_err(|e| e.to_string())?;
+    std::fs::write(path, transcript(&messages)).map_err(|e| e.to_string())
 }
 
 fn latest() -> Task<Message> { offset_from_bottom(0.0) }
@@ -1570,7 +1578,10 @@ impl App {
                     return Task::perform(async move {
                         let name = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("media");
                         let Some(target) = rfd::AsyncFileDialog::new().set_file_name(name).save_file().await else { return Ok(()) };
-                        std::fs::copy(path, target.path()).map(|_| ()).map_err(|e| format!("Could not save media: {e}"))
+                        let target = target.path().to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            std::fs::copy(&path, &target).map(|_| ()).map_err(|e| format!("Could not save media: {e}"))
+                        }).await.unwrap_or_else(|e| Err(format!("Could not save media: {e}")))
                     }, Message::MediaSaved);
                 }
             }
@@ -1837,10 +1848,24 @@ impl App {
                 );
             }
             Message::Exported(chat, Some(path)) => {
-                let written = self.store.messages(&chat, i64::MAX as usize).map_err(|e| e.to_string()).and_then(|m| std::fs::write(&path, transcript(&m)).map_err(|e| e.to_string()));
-                if let Err(e) = written { self.problem = Some(format!("Could not export the chat: {e}")); }
+                let Some(db) = self.store.path() else {
+                    self.problem = Some("Could not export the chat: the profile is not on disk.".into());
+                    return Task::none();
+                };
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || export_chat(&db, &chat, &path))
+                            .await
+                            .map_err(|e| format!("background task failed: {e}"))
+                            .and_then(|result| result)
+                    },
+                    Message::ExportSaved,
+                );
             }
             Message::Exported(_, None) => {}
+            Message::ExportSaved(result) => {
+                if let Err(e) = result { self.problem = Some(format!("Could not export the chat: {e}")); }
+            }
             Message::Disappearing(seconds) => {
                 self.menu = None;
                 if let Some(t) = &self.thread { self.tell(Command::Disappearing { chat: t.chat.clone(), seconds }); }
@@ -3467,5 +3492,30 @@ mod tests {
         let junk = dir.path().join("junk.png");
         std::fs::write(&junk, b"not an image").unwrap();
         assert!(decode_avatar(&junk).is_none());
+    }
+
+    #[test]
+    fn export_reads_the_store_and_writes_a_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("dak.db");
+        let mut store = Store::open(&db).unwrap();
+        let chat = "919800000001@s.whatsapp.net";
+        let peer = "919800000002@s.whatsapp.net";
+        store.apply(1, &crate::protocol::Event::Contacts {
+            contacts: vec![crate::protocol::Contact { id: peer.into(), name: Some("Synthetic Peer".into()), notify: None }],
+        }, 0).unwrap();
+        store.apply(2, &crate::protocol::Event::Messages {
+            origin: crate::protocol::Origin::Live,
+            messages: vec![crate::protocol::Message {
+                id: "m1".into(), chat: chat.into(), sender: Some(peer.into()), sender_name: None,
+                from_me: false, ts: 1000, kind: "text".into(), text: "hello export".into(), status: 3,
+                quote: None, media: None, forwarded: None, album: None, thumb: None, link: None, mentions: None,
+            }],
+        }, 0).unwrap();
+        drop(store);
+        let out = dir.path().join("chat.txt");
+        export_chat(&db, chat, &out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("Synthetic Peer: hello export"), "{text}");
     }
 }
