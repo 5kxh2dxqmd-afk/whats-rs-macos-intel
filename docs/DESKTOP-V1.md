@@ -10,7 +10,7 @@ Target: one linked account on Windows x64. A user should be able to leave the ph
 
 Bridge type check, 113 bridge tests, QR handshake and the UI interaction suite passed. Paired-device checks, clean-machine upgrade, real toast appearance, microphone/call interoperability and the two-hour soak remain open.
 
-Candidate: `1.0.0-rc.1`, `ui` working tree, Baileys 7.3.1. See [the compatibility notes](BAILEYS.md). Edits, mentions, voice notes, animated messages, live contact updates and sender photos are implemented. Open device checks below still require paired accounts.
+Candidate: `1.0.0-rc.2`, Baileys 7.3.1. See [the compatibility notes](BAILEYS.md). Edits, mentions, voice notes, animated messages, live contact updates and sender photos are implemented. Open device checks below still require paired accounts.
 
 Already wired: QR and phone-code linking, history, search, text, quotes, forwarding, reactions, star/pin, deletion, images, MP4 and documents, receipts, presence, mute/archive/pin chat, profiles, blocking, privacy, disappearing-message controls, native notifications, app lock and calls. Verify these on devices before promising reliability.
 
@@ -24,7 +24,7 @@ Already wired: QR and phone-code linking, history, search, text, quotes, forward
 | [Interactive messages](https://baileys.wiki/messaging/interactive-messages) | `convert.ts` keeps poll title and skips vote updates. No poll creation, voting or tally UI. | Next release |
 | [History](https://baileys.wiki/advanced/history-sync) | Local history and initial sync exist. No explicit older-history request found in `wa.ts`. | V1: explain local boundary; later: backfill |
 | View once | `convert.ts` deliberately returns a hidden marker. README rich messaging wording can imply full viewing/sending. | Preserve protection, correct wording |
-| [Calls](https://baileys.wiki/calls/overview) | Existing call manager needs external FFmpeg/FFplay. No echo cancellation or remote group video rendering documented. | V1: test and disclose limits |
+| [Calls](https://baileys.wiki/calls/overview) | Existing call manager uses the bundled FFmpeg/FFplay. No echo cancellation or remote group video rendering documented. | V1: test and disclose limits |
 | [Stories](https://baileys.wiki/features/broadcasts-stories), [channels](https://baileys.wiki/features/newsletters) | `wa.ts` filters broadcasts and newsletters. No dedicated community management, business catalog, labels or shared theme controls found. | Defer |
 
 Rust paths below are relative to `crates/dak/src`; TypeScript paths to `bridge/src`. For each new action update both protocol definitions, `main.ts`, `wa.ts`, `engine.rs`, storage as needed, and UI. Add bridge contract and Rust interaction tests alongside each change.

@@ -15,7 +15,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (writer, reader) = (Store::open(&db)?, Store::open(&db)?);
     let (ui_tx, ui_rx) = unbounded_channel();
     let (command_tx, command_rx) = unbounded_channel();
-    let config = engine::Config::locate(data);
+    let config = engine::Config::locate(data.clone());
+    std::thread::spawn(move || dak::bundle::tidy(&data));
     let engine = std::thread::Builder::new().name("engine".into()).spawn(move || engine::run(config, writer, ui_tx, command_rx))?;
     let result = ui::run(reader, command_tx.clone(), ui_rx);
     let _ = command_tx.send(engine::Command::Shutdown);

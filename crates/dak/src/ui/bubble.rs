@@ -899,9 +899,33 @@ pub struct Words<'a> {
     spans: Vec<text::Span<'a, (), Font>>,
     /// The address behind each span.
     links: Vec<Option<String>>,
+    marks: Vec<Mark>,
     size: f32,
     height: f32,
     color: Color,
+}
+
+/// What is drawn over or under a part.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Mark {
+    pub strike: bool,
+    /// The box behind code.
+    pub code: Option<Color>,
+}
+
+pub struct Part<'a> {
+    pub text: Cow<'a, str>,
+    pub tint: Option<Color>,
+    pub link: Option<String>,
+    pub font: Option<Font>,
+    pub mark: Mark,
+}
+
+/// Like `rich_words`, with parts that can be struck out or code.
+pub fn styled<'a>(parts: Vec<Part<'a>>, size: f32, height: f32, color: Color) -> Element<'a> {
+    let marks = parts.iter().map(|p| p.mark).collect();
+    let (spans, links) = parts.into_iter().map(|p| (text::Span::new(p.text).color_maybe(p.tint).underline(p.link.is_some()).font_maybe(p.font), p.link)).unzip();
+    Element::new(Words { spans, links, marks, size, height, color })
 }
 
 #[derive(Default)]
@@ -914,7 +938,7 @@ pub struct Worded {
 /// `parts` are pieces of text, the colour of those that stand out, and where they lead.
 pub fn words<'a>(parts: Vec<(&'a str, Option<Color>, Option<String>)>, size: f32, height: f32, color: Color) -> Element<'a> {
     let (spans, links) = parts.into_iter().map(|(s, tint, link)| (text::Span::new(s).color_maybe(tint).underline(link.is_some()), link)).unzip();
-    Element::new(Words { spans, links, size, height, color })
+    Element::new(Words { spans, links, marks: vec![], size, height, color })
 }
 
 /// Like `words`, with owned text (for resolved mentions) and an optional font per span.
@@ -923,7 +947,7 @@ pub fn rich_words<'a>(parts: Vec<(Cow<'a, str>, Option<Color>, Option<String>, O
         .into_iter()
         .map(|(s, tint, link, font)| (text::Span::new(s).color_maybe(tint).underline(link.is_some()).font_maybe(font), link))
         .unzip();
-    Element::new(Words { spans, links, size, height, color })
+    Element::new(Words { spans, links, marks: vec![], size, height, color })
 }
 
 impl Words<'_> {
@@ -942,7 +966,8 @@ impl Widget<Message, Theme, Renderer> for Words<'_> {
         let width = limits.max().width;
         let s = tree.state.downcast_mut::<Worded>();
         let whole: String = self.spans.iter().map(|s| &*s.text).collect();
-        let cuts: Vec<usize> = self.spans.iter().map(|s| s.text.len()).collect();
+        // Where the parts end and how heavy or slanted they are.
+        let cuts: Vec<usize> = self.spans.iter().map(|s| s.text.len() << 2 | s.font.map_or(0, |f| usize::from(f.weight == iced::font::Weight::Bold) | usize::from(f.style == iced::font::Style::Italic) << 1)).collect();
         if !s.shaped.as_ref().is_some_and(|(t, c, w)| *t == whole && *c == cuts && *w == width) {
             s.paragraph = Paragraph::with_spans(text::Text {
                 content: &self.spans[..],
@@ -996,7 +1021,70 @@ impl Widget<Message, Theme, Renderer> for Words<'_> {
                 renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, span.color.unwrap_or(self.color));
             }
         }
+        for (i, mark) in self.marks.iter().enumerate() {
+            let Some(ground) = mark.code else { continue };
+            for line in paragraph.span_bounds(i) {
+                let bounds = Rectangle { x: line.x - 2.0, width: line.width + 4.0, ..line } + origin;
+                renderer.fill_quad(renderer::Quad { bounds, border: iced::border::rounded(4.0), ..renderer::Quad::default() }, ground);
+            }
+        }
         renderer.fill_paragraph(paragraph, layout.position(), self.color, *viewport);
+        for (i, _) in self.marks.iter().enumerate().filter(|(_, m)| m.strike) {
+            for line in paragraph.span_bounds(i) {
+                let bounds = Rectangle { y: line.y + (self.height + self.size * 0.12) / 2.0, height: 1.2, ..line } + origin;
+                renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, self.spans[i].color.unwrap_or(self.color));
+            }
+        }
+    }
+}
+
+/// The loudness of a voice message, which can be pressed to play from there.
+pub struct Wave<'a> { steps: &'a [u8], at: f32, inks: [Color; 3], seek: Box<dyn Fn(f32) -> Message + 'a> }
+
+/// `at` is how much was played, 0 to 1. `inks` are for the played part, the rest and the dot.
+pub fn wave<'a>(steps: &'a [u8], at: f32, inks: [Color; 3], seek: impl Fn(f32) -> Message + 'a) -> Element<'a> {
+    Element::new(Wave { steps, at: at.clamp(0.0, 1.0), inks, seek: Box::new(seek) })
+}
+
+impl Widget<Message, Theme, Renderer> for Wave<'_> {
+    fn size(&self) -> Size<Length> { Size::new(Length::Fill, Length::Fixed(26.0)) }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<bool>() }
+    fn state(&self) -> tree::State { tree::State::new(false) }
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node { layout::atomic(limits, Length::Fill, 26.0) }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _: &Rectangle) {
+        let held = tree.state.downcast_mut::<bool>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if cursor.is_over(layout.bounds()) => {
+                *held = true;
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if std::mem::take(held) => {
+                if let Some(to) = cursor.position() {
+                    let b = layout.bounds();
+                    shell.publish((self.seek)(((to.x - b.x) / b.width).clamp(0.0, 1.0)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(&self, _: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _: &Rectangle, _: &Renderer) -> mouse::Interaction {
+        if cursor.is_over(layout.bounds()) { mouse::Interaction::Pointer } else { mouse::Interaction::None }
+    }
+
+    fn draw(&self, _: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, viewport: &Rectangle) {
+        let b = layout.bounds();
+        if !b.intersects(viewport) { return; }
+        let count = ((b.width + 2.0) / 5.0).floor().max(1.0) as usize;
+        let mut bar = |bounds: Rectangle, radius: f32, ink: Color| renderer.fill_quad(renderer::Quad { bounds, border: iced::border::rounded(radius), ..renderer::Quad::default() }, ink);
+        for i in 0..count {
+            let x = i as f32 * 5.0;
+            let loud = self.steps.get(i * self.steps.len() / count).map_or(0.0, |s| f32::from((*s).min(100)) / 100.0);
+            let h = (loud * 24.0).max(3.0);
+            bar(Rectangle { x: b.x + x, y: b.center_y() - h / 2.0, width: 3.0, height: h }, 1.5, self.inks[usize::from(x >= self.at * b.width)]);
+        }
+        bar(Rectangle { x: b.x + self.at * (b.width - 12.0), y: b.center_y() - 6.0, width: 12.0, height: 12.0 }, 6.0, self.inks[2]);
     }
 }
 

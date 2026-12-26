@@ -55,6 +55,18 @@ try {
     if (!$app.MainWindowHandle -or !$app.Responding -or !$node -or !$bridge -or !(Test-Path (Join-Path $profile 'dak.db'))) {
         throw 'Window, embedded bridge or local store missing'
     }
+    # Voice messages, videos and calls must work on a PC without FFmpeg.
+    $media = Join-Path (Split-Path (Split-Path $bridge.FullName)) 'media'
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = "$env:SystemRoot\System32"
+        foreach ($tool in 'ffmpeg', 'ffplay') {
+            & (Join-Path $media "$tool.exe") -hide_banner -version | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "The bundled $tool does not run" }
+        }
+        $encoders = & (Join-Path $media 'ffmpeg.exe') -hide_banner -encoders | Out-String
+        if ($encoders -notmatch 'libopus' -or $encoders -notmatch 'libopenh264') { throw 'The bundled FFmpeg lacks an encoder' }
+    } finally { $env:PATH = $oldPath }
     'Working set (MiB): whats-rs {0:N1}, bridge {1:N1}' -f ($app.WorkingSet64 / 1MB), ($node.WorkingSet64 / 1MB)
 
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(10000) -or $app.ExitCode -ne 0) { throw 'Failed clean shutdown' }

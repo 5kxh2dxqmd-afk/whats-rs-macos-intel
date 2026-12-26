@@ -34,6 +34,46 @@ const SECTIONS: [Section; 8] = [
 /// Newer ones show as an empty box in Windows' font.
 fn known(e: &&'static emojis::Emoji) -> bool { e.unicode_version() <= emojis::UnicodeVersion::new(15, 1) }
 
+/// Every emoji with the words that describe it, from emojibase.
+static WORDS: std::sync::LazyLock<Vec<(&'static str, Vec<&'static str>)>> = std::sync::LazyLock::new(|| {
+    include_str!("../../assets/emoji-words.txt").lines().filter_map(|l| {
+        let (e, words) = l.split_once('\t')?;
+        Some((emojis::get(e).filter(known)?.as_str(), words.split(' ').collect()))
+    }).collect()
+});
+
+/// The most used ones, which come first among equals.
+const POPULAR: &str = "😂 ❤️ 🤣 👍 😭 🙏 😘 🥰 😍 😊 🎉 😁 💕 🥺 😅 🔥 🤦 🤷 🙄 😆 🤗 😉 🎂 🤔 👏 🙂 😳 🥳 😎 👌 💜 😔 💪 ✨ 💖 👀 😋 😏 😢 👉 💗 😩 💯 🌹 💞 🎈 💙 😃 😡 💐 😜 🙈 🤞 😄 🤤 🙌 🤪 😀 💋 💀 👇 💔 😌 💓 🤩 🙃 😬 😱 😴 🤭 😐 🌞 😒 😇 🌸 😈 🎶 ✌️ 🎊 🥵 😞 💚 ☀️ 🖤 💰 😚 👑 🎁 💥 🙋 😑 🥴 👈 💩 ✅ 👋 🤮 😤 🤢 🌟 ❗ 😥 🌈 💛 😝 😫 😲 🔴 🌻 🤯 💃 👊 🤬 🏃 😕 ⚡ ☕ 🍀 💦 ⭐ 🦋 😹";
+
+/// Emoji for a word or a :name:, the best first.
+pub fn search(query: &str, recent: &[&'static str]) -> Vec<&'static str> {
+    let query = query.trim().to_lowercase();
+    let terms: Vec<&str> = query.split([' ', '_']).filter(|t| !t.is_empty()).collect();
+    if terms.is_empty() { return vec![]; }
+    let named = emojis::get_by_shortcode(&query).map(|e| e.as_str());
+    let mut found: Vec<_> = WORDS.iter().enumerate().filter_map(|(order, (e, words))| {
+        // Every term has to fit. A whole word is better than the start of one.
+        let mut far = 0;
+        for t in &terms {
+            far += words.iter().filter(|w| w.starts_with(t)).map(|w| usize::from(w.len() > t.len())).min()?;
+        }
+        let used = recent.iter().position(|r| r == e).unwrap_or(usize::MAX);
+        let liked = POPULAR.split(' ').position(|r| r == *e).unwrap_or(usize::MAX);
+        Some(((Some(*e) != named, far, used, liked, order), *e))
+    }).collect();
+    if let Some(e) = named && !found.iter().any(|f| f.1 == e) { found.push(((false, 0, 0, 0, 0), e)); }
+    found.sort_unstable_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
+}
+
+/// The ":name" being typed at the end of `before`: where it starts, and its letters.
+pub fn typed(before: &str) -> Option<(usize, &str)> {
+    let from = before.rfind(':')?;
+    let name = &before[from + 1..];
+    let fits = name.len() >= 2 && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '+') && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'));
+    (fits && (from == 0 || before[..from].ends_with(char::is_whitespace))).then_some((from, name))
+}
+
 #[derive(Default)]
 pub struct Picker {
     pub query: String,
@@ -75,8 +115,7 @@ impl Picker {
             lines.extend(all.chunks(ACROSS).map(|c| Line::Cells(c.to_vec())));
         };
         if !query.is_empty() {
-            let fits = |e: &&'static emojis::Emoji| e.name().contains(&query) || e.shortcodes().any(|c| c.contains(&query));
-            add(None, emojis::iter().filter(known).filter(fits).map(|e| e.as_str()).collect());
+            add(None, search(&query, &[]));
             return lines;
         }
         add(Some("Recent reactions"), self.recent.clone());
@@ -149,6 +188,18 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_a_name_suggests_emoji() {
+        assert_eq!(search("laugh", &[])[..3], ["😂", "🤣", "😆"]);
+        assert_eq!(search("laugh", &["😹"])[0], "😹");
+        assert_eq!(search("joy", &[])[0], "😂");
+        assert_eq!(search("+1", &[])[0], "👍");
+        assert!(search("birthday", &[]).contains(&"🎂") && search("qqqq", &[]).is_empty());
+        assert_eq!(typed("so :lau"), Some((3, "lau")));
+        assert_eq!(typed(":+1"), Some((0, "+1")));
+        for no in ["10:30", ":l", "a:laugh", ": laugh", ":30", "http://x", ":-)"] { assert_eq!(typed(no), None, "{no}"); }
+    }
 
     #[test]
     fn emoji_are_found_by_name_and_section() {

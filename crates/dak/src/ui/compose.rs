@@ -9,7 +9,10 @@ pub(super) struct State {
     pub selected: Vec<String>,
     pub suggestions: Vec<(String, String)>,
     pub voice: Option<Voice>,
-    pub playback: Option<(String, Playback)>,
+    pub playback: Option<Playback>,
+    /// Emoji for the ":name" being typed, and which one is chosen.
+    pub emoji: Vec<&'static str>,
+    pub at: usize,
 }
 
 impl State {
@@ -77,31 +80,234 @@ impl App {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum Action { Record, Stop, Preview, Cancel, Send, Tick }
+/// What the bar over selected text does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Style { Bold, Italic, Strike, Code, Numbers, Bullets, Quote }
 
-pub(super) struct Playback(Child);
+/// The words with or without their marks. Marks go around each line, without the space at its ends.
+fn wrap(text: &str, mark: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let on = |l: &str| l.trim().len() > mark.len() * 2 && l.trim().starts_with(mark) && l.trim().ends_with(mark);
+    let all = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| on(l));
+    lines.iter().map(|l| {
+        let core = l.trim();
+        if core.is_empty() { return (*l).to_owned(); }
+        let from = l.len() - l.trim_start().len();
+        let new = if all { core[mark.len()..core.len() - mark.len()].to_owned() } else if on(l) { core.to_owned() } else { format!("{mark}{core}{mark}") };
+        format!("{}{new}{}", &l[..from], &l[from + core.len()..])
+    }).collect::<Vec<_>>().join("\n")
+}
 
-impl Drop for Playback {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+/// The lines as a list or a quote, or plain again.
+fn list(lines: &[String], style: Style) -> String {
+    let bare = |l: &str| -> (Option<Style>, String) {
+        if let Some(s) = l.strip_prefix("> ") { return (Some(Style::Quote), s.into()); }
+        if let Some(s) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) { return (Some(Style::Bullets), s.into()); }
+        let digits = l.bytes().take_while(u8::is_ascii_digit).count();
+        match l[digits..].strip_prefix(". ") { Some(s) if digits > 0 => (Some(Style::Numbers), s.into()), _ => (None, l.into()) }
+    };
+    let all = lines.iter().all(|l| bare(l).0 == Some(style));
+    lines.iter().enumerate().map(|(i, l)| {
+        let (_, s) = bare(l);
+        match style { _ if all => s, Style::Quote => format!("> {s}"), Style::Numbers => format!("{}. {s}", i + 1), _ => format!("- {s}") }
+    }).collect::<Vec<_>>().join("\n")
 }
 
 impl App {
-    pub(super) fn play_note(&mut self, id: String, path: String) {
-        if self.composer.playback.take().is_some_and(|(old,_)| old == id) { return; }
-        if self.side.locked || self.call.is_some() || self.composer.voice.is_some() { return; }
-        match tool("ffplay").args(["-nodisp","-autoexit","-protocol_whitelist","file","-f","ogg","-i"]).arg(path).spawn() {
-            Ok(child) => self.composer.playback = Some((id, Playback(child))),
-            Err(_) => self.problem = Some("Install FFplay to play voice notes.".into()),
+    /// Whether words are selected in the message bar, which shows the format bar.
+    pub(super) fn selecting(&self) -> bool { self.draft.selection().is_some_and(|s| !s.trim().is_empty()) }
+
+    fn paste(&mut self, text: String) -> Task<Message> {
+        self.update(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text)))))
+    }
+
+    pub(super) fn format(&mut self, style: Style) -> Task<Message> {
+        let Some(chosen) = self.draft.selection().filter(|s| !s.trim().is_empty()) else { return operation::focus(COMPOSER) };
+        let mark = match style { Style::Bold => "*", Style::Italic => "_", Style::Strike => "~", Style::Code => "`", _ => "" };
+        let new = if style == Style::Code && chosen.trim().contains('\n') {
+            let core = chosen.trim();
+            core.strip_prefix("```").and_then(|s| s.strip_suffix("```")).map_or_else(|| format!("```{core}```"), |s| s.trim_matches('\n').to_owned())
+        } else if !mark.is_empty() {
+            wrap(&chosen, mark)
+        } else {
+            // Lists take whole lines.
+            let c = self.draft.cursor();
+            let other = c.selection.map_or(c.position.line, |s| s.line);
+            let (first, last) = (c.position.line.min(other), c.position.line.max(other));
+            let lines: Vec<String> = (first..=last).filter_map(|i| self.draft.line(i)).map(|l| l.text.into_owned()).collect();
+            let end = lines.last().map_or(0, String::len);
+            self.draft.move_to(text_editor::Cursor { position: text_editor::Position { line: last, column: end }, selection: Some(text_editor::Position { line: first, column: 0 }) });
+            list(&lines, style)
+        };
+        let task = self.paste(new.clone());
+        // Keep the new words selected, so that another style can be added.
+        let end = self.draft.cursor().position;
+        let line = end.line.saturating_sub(new.matches('\n').count());
+        let first = new.split('\n').next().unwrap_or_default().len();
+        let whole = if line == end.line { end.column } else { self.draft.line(line).map_or(0, |l| l.text.len()) };
+        let start = text_editor::Position { line, column: whole.saturating_sub(first) };
+        self.draft.move_to(text_editor::Cursor { position: end, selection: Some(start) });
+        Task::batch([task, operation::focus(COMPOSER)])
+    }
+
+    /// Looks for a ":name" before the cursor. `closed` is whether a colon was just typed.
+    pub(super) fn suggest_emoji(&mut self, closed: bool) {
+        self.composer.emoji.clear();
+        self.composer.at = 0;
+        let c = self.draft.cursor();
+        if c.selection.is_some_and(|s| s != c.position) { return; }
+        let Some(before) = self.draft.line(c.position.line).and_then(|l| l.text.get(..c.position.column).map(str::to_owned)) else { return };
+        if closed {
+            let named = before.strip_suffix(':').and_then(emoji::typed).and_then(|(from, name)| Some((from, emojis::get_by_shortcode(name)?)));
+            if let Some((from, e)) = named { self.swap(from, e.as_str()); }
+            return;
         }
+        if let Some((_, name)) = emoji::typed(&before) {
+            self.composer.emoji = emoji::search(name, &self.picker.recent);
+            self.composer.emoji.truncate(8);
+        }
+    }
+
+    /// Puts an emoji in the place of what was typed from `from` on.
+    fn swap(&mut self, from: usize, e: &'static str) {
+        let position = self.draft.cursor().position;
+        self.draft.move_to(text_editor::Cursor { position, selection: Some(text_editor::Position { line: position.line, column: from }) });
+        self.draft.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(e.to_owned()))));
+        self.used(e);
+    }
+
+    pub(super) fn take_emoji(&mut self, i: Option<usize>) -> Task<Message> {
+        let chosen = self.composer.emoji.get(i.unwrap_or(self.composer.at)).copied();
+        let c = self.draft.cursor().position;
+        let from = self.draft.line(c.line).and_then(|l| emoji::typed(l.text.get(..c.column)?).map(|t| t.0));
+        if let (Some(e), Some(from)) = (chosen, from) { self.swap(from, e); }
+        self.composer.emoji.clear();
+        operation::focus(COMPOSER)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Action { Record, Stop, Preview, Cancel, Send, Tick }
+
+/// A voice message or song that is playing or paused.
+pub(super) struct Playback {
+    pub id: String,
+    path: String,
+    format: &'static str,
+    child: Option<Child>,
+    /// Where the player says it is, as the bits of an f32; not a number before it starts.
+    clock: Arc<AtomicU32>,
+    /// Where this stretch started, in seconds.
+    from: f32,
+    pub speed: f32,
+    length: f32,
+}
+
+impl Playback {
+    pub fn playing(&self) -> bool { self.child.is_some() }
+
+    /// How far it is, in seconds.
+    pub fn position(&self) -> f32 {
+        let clock = f32::from_bits(self.clock.load(Ordering::Relaxed));
+        let at = if self.playing() && clock.is_finite() { self.from + (clock - self.from).max(0.0) * self.speed } else { self.from };
+        if self.length > 0.0 { at.min(self.length) } else { at }
+    }
+
+    pub fn part(&self) -> f32 { if self.length > 0.0 { self.position() / self.length } else { 0.0 } }
+
+    fn start(&mut self) -> std::io::Result<()> {
+        self.stop();
+        self.clock = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+        let mut cmd = tool("ffplay");
+        cmd.args(["-nodisp", "-autoexit", "-vn", "-sn", "-v", "error", "-stats", "-protocol_whitelist", "file", "-ss", &format!("{:.2}", self.from)]);
+        if self.speed != 1.0 { cmd.args(["-af", &format!("atempo={}", self.speed)]); }
+        let mut child = cmd.args(["-f", self.format, "-i"]).arg(&self.path).stderr(Stdio::piped()).spawn()?;
+        if let Some(mut out) = child.stderr.take() {
+            let clock = self.clock.clone();
+            std::thread::spawn(move || {
+                let (mut line, mut buf) = (vec![], [0; 512]);
+                while let Ok(n @ 1..) = out.read(&mut buf) {
+                    for b in &buf[..n] {
+                        if !matches!(b, b'\r' | b'\n') { if line.len() < 400 { line.push(*b); } continue; }
+                        let at = std::str::from_utf8(&line).ok().and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<f32>().ok());
+                        if let Some(at) = at.filter(|s| s.is_finite()) { clock.store(at.to_bits(), Ordering::Relaxed); }
+                        line.clear();
+                    }
+                }
+            });
+        }
+        self.child = Some(child);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.from = self.position();
+        terminate(&mut self.child);
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) { terminate(&mut self.child); }
+}
+
+/// How FFplay reads a sound file, named so that it never has to guess. None for others.
+pub(super) fn sound(kind: &str, mime: Option<&str>) -> Option<&'static str> {
+    if kind == "voice" { return Some("ogg"); }
+    if kind != "audio" { return None; }
+    Some(match mime.unwrap_or_default().split(';').next().unwrap_or_default().trim() {
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "mov",
+        "audio/aac" => "aac",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/flac" => "flac",
+        "audio/amr" => "amr",
+        _ => return None,
+    })
+}
+
+impl App {
+    /// Plays, pauses or goes on with a sound.
+    pub(super) fn play_note(&mut self, id: String, path: String) {
+        if let Some(now) = self.composer.playback.as_mut().filter(|p| p.id == id) {
+            if now.playing() { now.stop(); return; }
+        } else {
+            let Some((format, length)) = self.message(&id).and_then(|m| Some((sound(&m.kind, m.mime.as_deref())?, m.seconds.unwrap_or(0) as f32))) else { return };
+            let speed = self.composer.playback.as_ref().map_or(1.0, |p| p.speed);
+            self.composer.playback = Some(Playback { id, path, format, child: None, clock: Arc::default(), from: 0.0, speed, length });
+        }
+        self.resume();
+    }
+
+    fn resume(&mut self) {
+        if self.side.locked || self.call.is_some() || self.composer.voice.is_some() { self.composer.playback = None; return; }
+        if let Some(now) = &mut self.composer.playback && let Err(e) = now.start() {
+            self.composer.playback = None;
+            self.problem = Some(format!("Could not start the player. Reinstall whats-rs. ({e})"));
+        }
+    }
+
+    pub(super) fn seek_note(&mut self, id: &str, part: f32) {
+        let Some(path) = self.message(id).and_then(|m| m.path.clone()).filter(|p| Path::new(p).is_file()) else { return };
+        if self.composer.playback.as_ref().is_none_or(|p| p.id != id) { self.play_note(id.to_owned(), path); }
+        let Some(now) = &mut self.composer.playback else { return };
+        let playing = now.playing();
+        now.stop();
+        now.from = part * now.length;
+        if playing { self.resume(); }
+    }
+
+    pub(super) fn next_speed(&mut self) {
+        let Some(now) = &mut self.composer.playback else { return };
+        let playing = now.playing();
+        now.stop();
+        now.speed = if now.speed < 1.25 { 1.5 } else if now.speed < 1.75 { 2.0 } else { 1.0 };
+        if playing { self.resume(); }
     }
 }
 
 fn tool(name: &str) -> Process {
-    let mut cmd = Process::new(std::env::var_os(format!("{}_PATH", name.to_uppercase())).unwrap_or_else(|| name.into()));
+    let mut cmd = Process::new(crate::bundle::tool(name));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -139,7 +345,7 @@ impl Voice {
 
     fn start(dir: &Path) -> Result<Self, &'static str> {
         let devices = tool("ffmpeg").args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
-            .stderr(Stdio::piped()).output().map_err(|_| "Install FFmpeg to record voice notes.")?;
+            .stderr(Stdio::piped()).output().map_err(|_| "Could not start the recorder. Reinstall whats-rs.")?;
         let list = String::from_utf8_lossy(&devices.stderr);
         let mic = list.lines().find(|s| s.trim().ends_with("(audio)")).and_then(|s| s.split('"').nth(1))
             .ok_or("No microphone found. Check Windows microphone permissions.")?;
@@ -156,7 +362,7 @@ impl Voice {
             && let Some(status) = child.try_wait().map_err(|_| "Recording failed.")? {
             self.capture = None;
             if !status.success() || self.path.metadata().map_or(true, |m| m.len() < 200) {
-                return Err("No audio recorded. Check microphone permissions and FFmpeg Opus support.");
+                return Err("No audio recorded. Check Windows microphone permissions.");
             }
         }
         if let Some(child) = self.player.as_mut() && child.try_wait().ok().flatten().is_some() { self.player = None; }
@@ -179,8 +385,12 @@ impl App {
             }
             return;
         }
-        if let Some((_, player)) = &mut self.composer.playback && matches!(action, Action::Tick)
-            && !matches!(player.0.try_wait(), Ok(None)) { self.composer.playback = None; }
+        if let Some(now) = &mut self.composer.playback && matches!(action, Action::Tick)
+            && let Some(child) = &mut now.child && !matches!(child.try_wait(), Ok(None)) {
+            let failed = !f32::from_bits(now.clock.load(Ordering::Relaxed)).is_finite() && now.length > now.from + 1.0;
+            self.composer.playback = None;
+            if failed { self.problem = Some("Could not play this sound.".into()); }
+        }
         let Some(v) = self.composer.voice.as_mut() else { return };
         match action {
             Action::Tick => if let Err(e) = v.tick() {
@@ -196,7 +406,7 @@ impl App {
                 terminate(&mut v.player);
                 match tool("ffplay").args(["-nodisp", "-autoexit", "-i"]).arg(&v.path).spawn() {
                     Ok(child) => v.player = Some(child),
-                    Err(_) => self.problem = Some("Install FFplay to preview voice notes.".into()),
+                    Err(_) => self.problem = Some("Could not start the player. Reinstall whats-rs.".into()),
                 }
             }
             Action::Send if !v.recording() => {
@@ -211,5 +421,57 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn styles_go_on_and_off() {
+        assert_eq!(wrap(" hi there ", "*"), " *hi there* ");
+        assert_eq!(wrap("*hi*", "*"), "hi");
+        assert_eq!(wrap("a\n\nb", "_"), "_a_\n\n_b_");
+        let l = |s: &str| s.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(list(&l("a\nb"), Style::Numbers), "1. a\n2. b");
+        assert_eq!(list(&l("1. a\n2. b"), Style::Bullets), "- a\n- b");
+        assert_eq!(list(&l("- a\n- b"), Style::Bullets), "a\nb");
+        assert_eq!(list(&l("a"), Style::Quote), "> a");
+    }
+
+    /// Needs FFMPEG_PATH and FFPLAY_PATH, and a sound device.
+    #[test]
+    #[ignore]
+    fn the_real_player_reports_its_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        assert!(tool("ffmpeg").args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "6", "-c:a", "libopus"]).arg(&path).status().unwrap().success());
+        let mut p = Playback { id: "a".into(), path: path.to_string_lossy().into_owned(), format: "ogg", child: None, clock: Arc::default(), from: 1.0, speed: 2.0, length: 6.0 };
+        p.start().unwrap();
+        let begun = Instant::now();
+        while p.position() < 3.0 { assert!(begun.elapsed().as_secs() < 8, "stuck at {}", p.position()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        p.stop();
+        let at = p.position();
+        assert!((3.0..4.0).contains(&at), "{at}");
+        p.speed = 1.0;
+        p.start().unwrap();
+        assert!(p.child.as_mut().unwrap().wait().unwrap().success());
+        assert!(p.position() > 5.5, "{}", p.position());
+    }
+
+    #[test]
+    fn a_sound_knows_where_it_is() {
+        let clock = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+        let mut p = Playback { id: "a".into(), path: String::new(), format: "ogg", child: None, clock: clock.clone(), from: 4.0, speed: 2.0, length: 10.0 };
+        assert_eq!(p.position(), 4.0);
+        p.child = Some(Process::new(if cfg!(windows) { "cmd" } else { "true" }).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
+        assert_eq!(p.position(), 4.0, "not started yet");
+        clock.store(5.0f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(p.position(), 6.0);
+        p.stop();
+        assert_eq!((p.position(), p.playing()), (6.0, false));
+        assert_eq!(sound("audio", Some("audio/mpeg")), Some("mp3"));
+        assert_eq!(sound("audio", Some("application/x-msdownload")), None);
     }
 }

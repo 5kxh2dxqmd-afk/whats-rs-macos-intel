@@ -8,6 +8,9 @@ use std::sync::LazyLock;
 pub const REGULAR: Font = Font::with_name("Roboto");
 pub const MEDIUM: Font = Font { weight: font::Weight::Medium, ..Font::with_name("Roboto") };
 
+pub const BOLD: Font = Font { weight: font::Weight::Bold, ..Font::with_name("Roboto") };
+pub const BOLD_ITALIC: Font = Font { style: font::Style::Italic, ..BOLD };
+pub const MONO: Font = Font::with_name("Consolas");
 pub const ITALIC: Font = Font { style: font::Style::Italic, ..Font::with_name("Roboto") };
 
 macro_rules! icons {
@@ -19,7 +22,7 @@ macro_rules! icons {
 #[allow(non_upper_case_globals)]
 pub mod icon {
     use super::*;
-    icons!(eye folder add back edit shield key keyboard help at phone person next bellring alert archive arrow belloff bell block call_end check checkbox clear link timer uncheck recent face animal food sport travel object symbol flag video video_off chat clip clock closec copy delivered down download file forward group info lock logout maximize media mic mic_off minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
+    icons!(bold italic strike code numbers bullets quote pause eye folder add back edit shield key keyboard help at phone person next bellring alert archive arrow belloff bell block call_end check checkbox clear link timer uncheck recent face animal food sport travel object symbol flag video video_off chat clip clock closec copy delivered down download file forward group info lock logout maximize media mic mic_off minimize newchat once pin play plus reply restore search send sent smile star tail_in tail_out trash x);
 }
 pub type Icon = LazyLock<svg::Handle>;
 

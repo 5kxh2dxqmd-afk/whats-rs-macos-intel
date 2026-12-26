@@ -240,9 +240,9 @@ fn content(a: &App) -> Element<'_> {
         let chats = round(&icon::chat, M::Go(Screen::Chats), matches!(a.screen, Screen::Chats).then_some(p.surface_raised), p.surface_raised, p.ink);
         let rail = boxed(column![chats, iced::widget::Space::new().height(Fill), panels::rail_face(a)].padding(10), p.surface_rail, 0.);
         let content: Element = if a.size.0 >= 800. {
-            stack![row![panels::side(a), thread(a)], frame::Divider { at: a.list_width(), color: p.accent, line: p.line }].into()
+            stack![row![panels::side(a), beside(a)], frame::Divider { at: a.list_width(), color: p.accent, line: p.line }].into()
         } else if a.thread.is_some() && a.screen == Screen::Chats {
-            thread(a)
+            beside(a)
         } else {
             panels::side(a)
         };
@@ -373,7 +373,9 @@ fn content(a: &App) -> Element<'_> {
                 let top = clamp_top(at.y - tray_h - 14.0, tray_h, a.size);
                 return stack![base, dismiss, anchored(top, across(at.x - tray_w / 2.0, tray_w), show.on(react, bubble::POP))].into();
             }
-            let mut body = MenuBody::sized(176.0, 8.0, 0.0).item(p, &icon::reply, "Reply", M::Reply(id.clone()));
+            let mut body = MenuBody::sized(176.0, 8.0, 0.0);
+            if m.from_me && m.status >= 2 { body = body.item(p, &icon::info, "Message info", M::Info(Some(newest(a, &whole, id)))); }
+            body = body.item(p, &icon::reply, "Reply", M::Reply(id.clone()));
             if m.from_me && m.kind == "text" && m.status >= 2 && a.composer.voice.is_none() {
                 body = body.item(p, &icon::edit, "Edit", M::Amend(id.clone()));
             }
@@ -1157,7 +1159,7 @@ fn emoji_tray<'a>(p: &'static Palette, mine: &str, pick: impl Fn(&'static str) -
 
 /// How a piece of a message's text should be drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seg {
+pub(super) enum Seg {
     Plain,
     Link,
     Mention,
@@ -1218,7 +1220,7 @@ fn plain_segments<'a>(text: &'a str, replacements: &[(String, String)], out: &mu
 }
 
 /// Splits text into plain, link and mention pieces, resolving mention names.
-fn text_segments<'a>(text: &'a str, mentions: &[Mention]) -> Vec<(Cow<'a, str>, Seg)> {
+pub(super) fn text_segments<'a>(text: &'a str, mentions: &[Mention]) -> Vec<(Cow<'a, str>, Seg)> {
     let replacements = mention_replacements(mentions);
     let mut out = Vec::new();
     for (chunk, link) in web_links(text) {
@@ -1238,7 +1240,7 @@ fn text_segments<'a>(text: &'a str, mentions: &[Mention]) -> Vec<(Cow<'a, str>, 
 
 /// Mention placeholders replaced with names, without link or colour styling.
 fn shown_text(text: &str, mentions: &[Mention]) -> String {
-    text_segments(text, mentions).into_iter().map(|(s, _)| s.into_owned()).collect()
+    text_segments(&super::format::plain(text), mentions).into_iter().map(|(s, _)| s.into_owned()).collect()
 }
 
 /// Splits text into what is and is not a web address.
@@ -1374,9 +1376,13 @@ pub(super) fn list(a: &App) -> Element<'_> {
             if l.from_me {
                 lead = lead.push(ticks(p, l.status, p.ink_muted));
             }
-            let line = l.text.trim().lines().next().unwrap_or_default();
+            use std::borrow::Cow;
+            let line: Cow<'a, str> = match super::format::plain(l.text.trim()) {
+                Cow::Borrowed(s) => s.lines().next().unwrap_or_default().into(),
+                Cow::Owned(s) => s.lines().next().unwrap_or_default().to_owned().into(),
+            };
             let body = if line.is_empty() {
-                crate::store::label(&l.kind)
+                crate::store::label(&l.kind).into()
             } else {
                 line
             };
@@ -1392,7 +1398,7 @@ pub(super) fn list(a: &App) -> Element<'_> {
             if let Some(sender) = prefix {
                 lead = lead.push(quiet(format!("{sender}: {body}").into(), p.ink_muted));
             } else {
-                lead = lead.push(quiet(body.into(), p.ink_muted));
+                lead = lead.push(quiet(body, p.ink_muted));
             }
         }
 
@@ -1900,6 +1906,8 @@ fn thread(a: &App) -> Element<'_> {
             b.push((Piece::Media, album_grid(a, t, album, open, (bubble_max - 18.0).clamp(140.0, 330.0), inset)));
         } else if m.pictured() || m.kind == "sticker" {
             b.push((if over { Piece::Over } else { Piece::Media }, picture(a, t, m, bubble_max - 18.0, over, inset)));
+        } else if super::compose::sound(&m.kind, m.mime.as_deref()).is_some() {
+            b.push((Piece::Flow, voice_note(a, m, (bubble_max - 90.0).min(300.0))));
         } else if matches!(
             m.kind.as_str(),
             "audio" | "voice" | "document" | "file"
@@ -1908,9 +1916,6 @@ fn thread(a: &App) -> Element<'_> {
                 "Downloading…"
             } else if a.failed_to_load(&m.id) {
                 "Retry download"
-            } else if m.kind == "voice" {
-                if a.composer.playback.as_ref().is_some_and(|(id, _)| id == &m.id) { "Stop voice note" }
-                else if m.path.is_some() { "Play voice note" } else { "Download voice note" }
             } else {
                 m.file_name
                     .as_deref()
@@ -1932,7 +1937,9 @@ fn thread(a: &App) -> Element<'_> {
         } else if !captioned {
             b.push((Piece::Text, body(crate::store::label(&m.kind), p.ink_muted).into()));
         }
-        if captioned && segments.iter().any(|(_, kind)| *kind != Seg::Plain) {
+        if captioned && super::format::marked(caption) {
+            b.extend(super::format::pieces(p, caption, &caption_msg.mentions));
+        } else if captioned && segments.iter().any(|(_, kind)| *kind != Seg::Plain) {
             let parts = segments
                 .into_iter()
                 .map(|(s, kind)| match kind {
@@ -2122,6 +2129,12 @@ fn thread(a: &App) -> Element<'_> {
                 .padding(pad(0.0, 18.0, 16.0, 0.0)),
         );
     }
+    let writing = t.ticked.is_none() && a.composer.voice.is_none();
+    if writing && !a.composer.emoji.is_empty() {
+        area = area.push(floating(emoji_row(a)));
+    } else if writing && a.selecting() {
+        area = area.push(floating(format_bar(p)));
+    }
     area = area.width(Fill).height(Fill).clip(true);
 
     let editor = text_editor(&a.draft)
@@ -2135,7 +2148,30 @@ fn thread(a: &App) -> Element<'_> {
         .on_action(M::Edit)
         .key_binding(|k| {
             let send = if a.side.on("enter_sends") { !k.modifiers.shift() } else { k.modifiers.command() };
-            if k.key == keyboard::Key::Named(keyboard::key::Named::Enter) && send {
+            use keyboard::key::Named;
+            use text_editor::Binding::Custom;
+            if let keyboard::Key::Named(key) = &k.key && !a.composer.emoji.is_empty() {
+                match key {
+                    Named::Enter | Named::Tab => return Some(Custom(M::TakeEmoji(None))),
+                    Named::ArrowLeft => return Some(Custom(M::EmojiStep(-1))),
+                    Named::ArrowRight => return Some(Custom(M::EmojiStep(1))),
+                    // Closing the row is done by the shortcut, without leaving the message.
+                    Named::Escape => return Some(text_editor::Binding::Sequence(vec![])),
+                    _ => {}
+                }
+            }
+            if k.modifiers.command() && !k.modifiers.alt() && let keyboard::Key::Character(c) = &k.key {
+                use super::compose::Style as S;
+                let style = match (c.to_lowercase().as_str(), k.modifiers.shift()) {
+                    ("b", false) => Some(S::Bold),
+                    ("i", false) => Some(S::Italic),
+                    ("x", true) => Some(S::Strike),
+                    ("m", true) => Some(S::Code),
+                    _ => None,
+                };
+                if let Some(style) = style { return Some(Custom(M::Format(style))); }
+            }
+            if k.key == keyboard::Key::Named(Named::Enter) && send {
                 Some(text_editor::Binding::Custom(M::Submit))
             } else {
                 text_editor::Binding::from_key_press(k)
@@ -2240,7 +2276,7 @@ fn thread(a: &App) -> Element<'_> {
 /// A quoted message: a coloured bar, who wrote it, and the start of it.
 fn quoted<'a>(tint: iced::Color, who: &'a str, text: &'a str, ink: iced::Color, ground: iced::Color, width: iced::Length) -> Element<'a> {
     const MOST: usize = 140;
-    let mut short: std::borrow::Cow<str> = text.trim().into();
+    let mut short = super::format::plain(text.trim());
     if let Some((end, _)) = short.char_indices().nth(MOST) {
         short = format!("{}…", short[..end].trim_end()).into();
     }
@@ -2261,7 +2297,152 @@ const FACE: f32 = 28.0;
 
 fn thread_width(a: &App) -> f32 {
     let chrome = if a.size.0 < 800.0 { RAIL_W } else { RAIL_W + a.list_width() };
-    (a.size.0 - chrome).max(260.0)
+    let info = if a.info_here().is_some() { info_width(a).unwrap_or(0.0) } else { 0.0 };
+    (a.size.0 - chrome - info).max(260.0)
+}
+
+/// How wide message info is beside the chat. None when it takes the chat's place.
+fn info_width(a: &App) -> Option<f32> {
+    let room = a.size.0 - RAIL_W - a.list_width();
+    (a.size.0 >= 800.0 && room >= 700.0).then(|| (a.size.0 * 0.3).clamp(320.0, 460.0))
+}
+
+/// The chat, and the info of one of its messages next to it.
+fn beside(a: &App) -> Element<'_> {
+    match (a.info_here(), info_width(a)) {
+        (None, _) => row![thread(a)].into(),
+        (Some((info, m)), None) => message_info(a, info, m, Fill),
+        (Some((info, m)), Some(w)) => row![thread(a), boxed(gap(1.0, 1.0), a.p.line, 0.0).height(Fill), message_info(a, info, m, iced::Length::Fixed(w))].into(),
+    }
+}
+
+/// The last sent message of an album, which the bubble's ticks are about.
+fn newest(a: &App, whole: &[String], id: &str) -> String {
+    whole.iter().filter_map(|id| a.message(id)).max_by_key(|m| m.ts).map_or_else(|| id.to_owned(), |m| m.id.clone())
+}
+
+/// "Today at 7:22 pm".
+fn moment(ts: i64) -> String {
+    let seen = last_seen(ts);
+    let when = seen.strip_prefix("last seen ").unwrap_or(&seen);
+    when.char_indices().nth(1).map_or_else(String::new, |(i, _)| when[..i].to_uppercase() + &when[i..])
+}
+
+fn message_info<'a>(a: &'a App, info: &'a super::Info, m: &'a crate::store::MessageRow, width: iced::Length) -> Element<'a> {
+    let p = a.p;
+    let group = info.chat.ends_with("@g.us");
+    let head = container(row![tool(p, &icon::x, M::Info(None)), body("Message info", p.ink).size(16.0)].spacing(10).align_y(Center)).height(64.0).align_y(Center).padding(pad(0.0, 16.0, 0.0, 14.0));
+
+    // The message as it looks in the chat.
+    let mut inside = column![].spacing(4);
+    if m.pictured() || m.kind == "sticker" {
+        if let Some(t) = &a.thread { inside = inside.push(picture(a, t, m, 240.0, false, p.bubble_inset)); }
+    } else if super::compose::sound(&m.kind, m.mime.as_deref()).is_some() {
+        inside = inside.push(voice_note(a, m, 230.0));
+    } else if m.text.trim().is_empty() {
+        inside = inside.push(body(m.file_name.as_deref().unwrap_or_else(|| crate::store::label(&m.kind)), p.ink_muted));
+    }
+    if !m.text.trim().is_empty() {
+        for (_, piece) in super::format::pieces(p, &m.text, &m.mentions) { inside = inside.push(piece); }
+    }
+    inside = inside.push(row![meta(clock_time(m.ts), p.ink_muted), ticks(p, m.status, p.ink_muted)].spacing(4).align_y(Center));
+    let bubble = boxed(inside.align_x(Right), p.bubble_out, 12.0).padding(pad(6.0, 9.0, 6.0, 9.0)).max_width(300.0);
+    let shown = container(scrollable(container(bubble).width(Fill).align_x(Right).padding(16)).direction(thin()).style(scroll(p))).max_height(272.0).width(Fill).clip(true);
+    let mut shown = stack![shown];
+    if a.pattern { shown = shown.push_under(iced::Element::new(Wallpaper(p))); }
+    let shown = container(boxed(shown, p.ground, 8.0)).padding(pad(4.0, 20.0, 16.0, 20.0));
+
+    let voice = m.kind == "voice";
+    let mut list = column![].width(Fill);
+    if group {
+        let section = |list: iced::widget::Column<'a, M>, label: &'a str, ink: iced::Color, people: Vec<(&'a crate::store::Seen, Option<i64>)>| {
+            if people.is_empty() { return list; }
+            let title = row![draw(&icon::delivered, 18.0, ink), preview(label, p.ink_muted)].spacing(10).align_y(Center);
+            let list = list.push(container(title).padding(pad(14.0, 20.0, 6.0, 24.0)));
+            people.into_iter().fold(list, |list, (s, at)| {
+                let mut top = row![container(line(s.name.as_str(), 16.0, 22.0, REGULAR, p.ink)).width(Fill)].spacing(8).align_y(Center);
+                if s.name.starts_with('~') && s.id.ends_with("@s.whatsapp.net") { top = top.push(meta(crate::store::number(&s.id), p.ink_muted)); }
+                let words = column![top, preview(at.map_or_else(|| "Time not known".into(), moment), p.ink_muted)].spacing(1);
+                list.push(container(row![avatar(p, &s.id, s.name.trim_start_matches('~'), 48.0, a.avatar(&s.id)), words].spacing(14).align_y(Center)).height(72.0).align_y(Center).padding(pad(0.0, 20.0, 0.0, 20.0)))
+            })
+        };
+        // A person is listed once, by the furthest they got.
+        let rank = |s: &crate::store::Seen| if voice && s.played.is_some() { 2 } else if s.read.or(s.played).is_some() { 1 } else { 0 };
+        let of = |n: i32| info.seen.iter().filter(|s| rank(s) == n).map(|s| (s, match n { 2 => s.played, 1 => s.read.or(s.played), _ => s.delivered })).collect::<Vec<_>>();
+        list = section(list, "Played by", p.read, of(2));
+        list = section(list, "Read by", p.read, of(1));
+        list = section(list, "Delivered to", p.ink_muted, of(0));
+        let rest = info.total.saturating_sub(info.seen.len());
+        let note = if info.seen.is_empty() {
+            Some("Nobody is known to have received this yet. WhatsApp tells this when it happens, so it can be missing for messages from before whats-rs was linked.".to_owned())
+        } else { (rest > 0).then(|| format!("{rest} remaining")) };
+        if let Some(note) = note { list = list.push(container(preview(note, p.ink_muted)).padding(pad(14.0, 20.0, 20.0, 24.0))); }
+    } else {
+        let one = info.seen.first();
+        let entry = |label: &'a str, ink: iced::Color, at: Option<i64>, sure: bool| -> Element<'a> {
+            let when = at.map_or_else(|| if sure { "Time not known".into() } else { "—".into() }, moment);
+            container(column![row![draw(&icon::delivered, 18.0, ink), body(label, p.ink).size(16.0)].spacing(10).align_y(Center), preview(when, p.ink_muted)].spacing(4)).height(72.0).align_y(Center).padding(pad(0.0, 20.0, 0.0, 40.0)).into()
+        };
+        if voice { list = list.push(entry("Played", p.read, one.and_then(|s| s.played), false)); }
+        list = list.push(entry("Read", p.read, one.and_then(|s| s.read.or(s.played)), m.status >= 4))
+            .push(entry("Delivered", p.ink_muted, one.and_then(|s| s.delivered), m.status >= 3));
+    }
+    let all = column![head, shown, scrollable(list).width(Fill).height(Fill).direction(thin()).style(scroll(p))];
+    boxed(all, p.surface, 0.0).width(width).height(Fill).into()
+}
+
+/// A voice message or song: who sent it, a button, its loudness and how long it is.
+fn voice_note<'a>(a: &'a App, m: &'a crate::store::MessageRow, width: f32) -> Element<'a> {
+    let p = a.p;
+    let now = a.composer.playback.as_ref().filter(|b| b.id == m.id);
+    let here = m.path.is_some();
+    let mark = if a.fetching.contains(&m.id) { &icon::clock } else if !here { &icon::download } else if now.is_some_and(|b| b.playing()) { &icon::pause } else { &icon::play };
+    let play = button(container(draw(mark, 26.0, p.ink_muted)).center(36)).padding(0).on_press(M::File(m.id.clone())).style(flat(None, p.surface_raised, p.ink, 18.0));
+    // Its speed takes the place of the photo while it is open.
+    let side: Element = if let Some(b) = now {
+        let speed = if b.speed == 1.5 { "1.5×" } else if b.speed == 2.0 { "2×" } else { "1×" };
+        container(button(container(strong(speed, p.ink)).center_x(44).center_y(24)).padding(0).on_press(M::Speed).style(flat(Some(p.ink.scale_alpha(0.14)), p.ink.scale_alpha(0.22), p.ink, 12.0))).center(44).into()
+    } else {
+        let photo = if m.from_me { panels::face(a, 44.0) } else {
+            let id = m.sender.as_deref().unwrap_or_default();
+            avatar(p, id, m.sender_name.trim_start_matches('~'), 44.0, a.avatar(id))
+        };
+        let badge = container(draw(if m.kind == "voice" { &icon::mic } else { &icon::file }, 16.0, if m.from_me { p.ink_muted } else { p.accent })).width(44).height(44).align_x(if m.from_me { Right } else { iced::alignment::Horizontal::Left }).align_y(iced::alignment::Vertical::Bottom);
+        stack![photo, badge].into()
+    };
+    let length = m.seconds.unwrap_or(0);
+    let secs = now.map_or(length, |b| b.position() as i64);
+    let wave = bubble::wave(&m.waveform, now.map_or(0.0, |b| b.part()), [p.ink, p.ink_muted.scale_alpha(0.55), p.read], move |at| M::Seek(m.id.clone(), at));
+    let label = if a.failed_to_load(&m.id) { "Retry download".into() } else { format!("{}:{:02}", secs / 60, secs % 60) };
+    let mut middle = column![wave, meta(label, p.ink_muted)].spacing(1).width(Fill);
+    if let Some(name) = m.file_name.as_deref().filter(|_| m.kind == "audio") { middle = middle.push(line(name, 12.0, 16.0, REGULAR, p.ink_muted)); }
+    let all = if m.from_me { row![side, play, middle] } else { row![play, middle, side] };
+    container(all.spacing(8).align_y(Center)).width(width).padding(pad(4.0, 0.0, 0.0, 0.0)).into()
+}
+
+/// Puts something just above the message bar, over the chat.
+fn floating<'a>(inside: Element<'a>) -> Element<'a> {
+    container(inside).width(Fill).height(Fill).align_x(iced::alignment::Horizontal::Left).align_y(iced::alignment::Vertical::Bottom).padding(pad(0.0, 12.0, 4.0, 12.0)).into()
+}
+
+/// Emoji that fit the ":name" being typed.
+fn emoji_row(a: &App) -> Element<'_> {
+    let p = a.p;
+    let cells = a.composer.emoji.iter().enumerate().map(|(i, e)| {
+        let on = i == a.composer.at;
+        button(container(iced::widget::text(*e).size(26.0).line_height(iced::Pixels(32.0))).center(46)).padding(0).on_press(M::TakeEmoji(Some(i)))
+            .style(move |t, st| button::Style { border: iced::Border { color: if on { p.line_strong } else { iced::Color::TRANSPARENT }, width: 1.5, radius: 12.0.into() }, ..flat(on.then_some(p.surface_raised), p.surface_raised, p.ink, 12.0)(t, st) })
+            .into()
+    });
+    container(iced::widget::Row::with_children(cells).spacing(2)).padding(6).style(menu_box(p)).into()
+}
+
+/// What can be done to the selected words.
+fn format_bar<'a>(p: &'static Palette) -> Element<'a> {
+    use super::compose::Style as S;
+    let marks: [(&'static Icon, S); 7] = [(&icon::bold, S::Bold), (&icon::italic, S::Italic), (&icon::strike, S::Strike), (&icon::code, S::Code), (&icon::numbers, S::Numbers), (&icon::bullets, S::Bullets), (&icon::quote, S::Quote)];
+    let all = marks.into_iter().map(|(i, s)| button(container(draw(i, 20.0, p.ink)).center(36)).padding(0).on_press(M::Format(s)).style(flat(None, p.surface_raised, p.ink, 18.0)).into());
+    container(iced::widget::Row::with_children(all).spacing(2)).padding(4).style(move |t| { let mut s = menu_box(p)(t); s.border.radius = 22.0.into(); s }).into()
 }
 
 /// Photos and videos sent together: two side by side, three with a tall one, or

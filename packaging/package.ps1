@@ -13,6 +13,8 @@ if (!(Test-Path $cargo)) {
     $cargo = $cmd.Source
 }
 
+& "$PSScriptRoot\fetch-ffmpeg.ps1"
+
 # Stage exactly what a standalone install needs and compress it. build.rs embeds
 # the archive into dak.exe, so the resulting binary runs without Node or an installer.
 $stage = 'target\bundle-stage'
@@ -22,6 +24,9 @@ if (Test-Path $zip) { Remove-Item -Force $zip }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item (Get-Command node.exe).Source "$stage\node.exe"
 Copy-Item -Recurse 'bridge\dist' "$stage\bridge"
+Copy-Item -Recurse 'target\ffmpeg' "$stage\media"
+Copy-Item -Recurse 'licenses' "$stage\licenses"
+Copy-Item 'LICENSE', 'THIRD_PARTY_NOTICES.md' $stage
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory(
     (Resolve-Path $stage).Path, $zip,

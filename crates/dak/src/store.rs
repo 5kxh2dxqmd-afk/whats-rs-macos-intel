@@ -19,7 +19,8 @@ CREATE TABLE messages (
   kind TEXT NOT NULL, text TEXT NOT NULL, status INTEGER NOT NULL, quote_id TEXT, quote_sender TEXT, quote_text TEXT,
   mime TEXT, file_name TEXT, size INTEGER, width INTEGER, height INTEGER, seconds INTEGER,
   path TEXT, edited INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
-  forwarded INTEGER NOT NULL DEFAULT 0, album TEXT, link_url TEXT, link_title TEXT, link_text TEXT, UNIQUE (chat, id)
+  forwarded INTEGER NOT NULL DEFAULT 0, album TEXT, link_url TEXT, link_title TEXT, link_text TEXT,
+  waveform BLOB, people INTEGER NOT NULL DEFAULT 0, UNIQUE (chat, id)
 );
 CREATE INDEX messages_time ON messages (chat, ts, n);
 CREATE INDEX messages_waiting ON messages (status) WHERE status = 1;
@@ -28,7 +29,7 @@ CREATE TABLE receipts (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat, 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 ";
 
-/// Added in version 5, and message mentions in version 6.
+/// Added in version 5, message mentions in version 6, and who saw our messages in version 7.
 const EXTRAS: &str = "
 CREATE TABLE IF NOT EXISTS thumbs (chat TEXT NOT NULL, id TEXT NOT NULL, jpeg BLOB NOT NULL, PRIMARY KEY (chat, id));
 CREATE TABLE IF NOT EXISTS members (chat TEXT NOT NULL, person TEXT NOT NULL, PRIMARY KEY (chat, person)) WITHOUT ROWID;
@@ -37,10 +38,14 @@ CREATE TABLE IF NOT EXISTS message_mentions (
   chat TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL, user TEXT NOT NULL, n INTEGER NOT NULL,
   PRIMARY KEY (chat, id, user)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS seen_by (
+  chat TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL, delivered INTEGER, read INTEGER, played INTEGER,
+  PRIMARY KEY (chat, id, person)
+) WITHOUT ROWID;
 ";
 
 /// Tables with rows for single messages.
-const PER_MESSAGE: [&str; 5] = ["messages", "reactions", "receipts", "thumbs", "message_mentions"];
+const PER_MESSAGE: [&str; 6] = ["messages", "reactions", "receipts", "thumbs", "message_mentions", "seen_by"];
 
 pub struct Store {
     db: Connection,
@@ -129,6 +134,18 @@ pub struct MessageRow {
     pub mentions: Vec<Mention>,
     /// The emoji we reacted with, empty for none.
     pub mine: String,
+    /// The loudness of a voice message over time, 0 to 100. Empty when not known.
+    pub waveform: Vec<u8>,
+}
+
+/// Someone who got one of our messages, and when they did what.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub id: String,
+    pub name: String,
+    pub delivered: Option<i64>,
+    pub read: Option<i64>,
+    pub played: Option<i64>,
 }
 
 impl MessageRow {
@@ -165,6 +182,19 @@ pub struct Hits {
     /// (group, name of the member that matches).
     pub groups: Vec<(String, String)>,
     pub messages: Vec<Hit>,
+}
+
+/// How many people one of our group messages went to: as many as were in the
+/// group when it was sent, or else as many as are in it now.
+const AUDIENCE: &str = "SELECT iif(people > 0, people, (SELECT count(*) FROM members WHERE chat = ?1 AND person <> coalesce((SELECT value FROM meta WHERE key = 'me'), '')))
+     FROM messages WHERE chat = ?1 AND id = ?2";
+
+/// Remembers how many people are in the group a message of ours goes to.
+fn count_audience(tx: &Transaction, chat: &str, id: &str) -> Result<()> {
+    if chat.ends_with("@g.us") {
+        tx.prepare_cached("UPDATE messages SET people = (SELECT count(*) FROM members WHERE chat = ?1 AND person <> coalesce((SELECT value FROM meta WHERE key = 'me'), '')) WHERE chat = ?1 AND id = ?2 AND from_me AND people = 0")?.execute([chat, id])?;
+    }
+    Ok(())
 }
 
 const HIT: &str = "SELECT m.chat, m.id, m.ts, m.text, m.kind, m.from_me, m.status, coalesce(m.sender, ''), k.name, c.name, k.notify, (SELECT value FROM meta WHERE key = 'me')
@@ -314,7 +344,7 @@ impl Store {
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(EXTRAS)?;
-            tx.execute_batch("PRAGMA user_version = 6")?;
+            tx.execute_batch("PRAGMA user_version = 7")?;
         }
         if version == 1 {
             // Also drops masked numbers (+91∙∙∙∙∙∙∙∙18) that were saved as names;
@@ -351,6 +381,10 @@ impl Store {
         if (1..=5).contains(&version) {
             tx.execute_batch(EXTRAS)?;
             tx.execute_batch("PRAGMA user_version = 6;")?;
+        }
+        if (1..=6).contains(&version) {
+            tx.execute_batch(EXTRAS)?;
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN waveform BLOB; ALTER TABLE messages ADD COLUMN people INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 7;")?;
         }
         tx.commit()?;
         Ok(store)
@@ -455,7 +489,8 @@ impl Store {
                     (SELECT group_concat(emoji || CASE WHEN n > 1 THEN ' ' || n ELSE '' END, ' ' ORDER BY n DESC, emoji)
                      FROM (SELECT emoji, count(*) AS n FROM reactions r WHERE r.chat = m.chat AND r.id = m.id GROUP BY emoji ORDER BY n DESC, emoji LIMIT 4)),
                     (SELECT value FROM meta WHERE key = 'me'), m.starred, m.pinned, m.forwarded, m.album, m.link_url, m.link_title, m.link_text,
-                    (SELECT emoji FROM reactions r WHERE r.chat = m.chat AND r.id = m.id AND r.sender = (SELECT value FROM meta WHERE key = 'me'))
+                    (SELECT emoji FROM reactions r WHERE r.chat = m.chat AND r.id = m.id AND r.sender = (SELECT value FROM meta WHERE key = 'me')),
+                    m.waveform
              FROM messages m
              LEFT JOIN contacts k ON k.id = m.sender
              LEFT JOIN chats sc ON sc.id = m.sender
@@ -636,6 +671,27 @@ impl Store {
             .collect()
     }
 
+    /// Who got, read or played one of our messages, saved names first, and how
+    /// many people it was sent to.
+    pub fn seen_by(&self, chat: &str, id: &str) -> Result<(Vec<Seen>, usize)> {
+        let mut all: Vec<Seen> = self
+            .db
+            .prepare_cached(
+                "SELECT s.person, k.name, c.name, k.notify, s.delivered, s.read, s.played
+                 FROM seen_by s LEFT JOIN contacts k ON k.id = s.person LEFT JOIN chats c ON c.id = s.person WHERE s.chat = ? AND s.id = ?",
+            )?
+            .query_map([chat, id], |r| {
+                let who: String = r.get(0)?;
+                let (saved, chat, notify): (Option<String>, Option<String>, Option<String>) = (r.get(1)?, r.get(2)?, r.get(3)?);
+                let name = person(&who, saved.as_deref(), chat.as_deref(), notify.as_deref(), None);
+                Ok(Seen { id: who, name, delivered: r.get(4)?, read: r.get(5)?, played: r.get(6)? })
+            })?
+            .collect::<Result<_>>()?;
+        all.sort_by_cached_key(|s| (!s.name.starts_with(char::is_alphabetic), s.name.starts_with('+'), s.name.to_lowercase()));
+        let total: i64 = self.db.query_row(AUDIENCE, [chat, id], |r| r.get(0)).optional()?.unwrap_or(0);
+        Ok((all, total as usize))
+    }
+
     /// How many messages must be loaded to reach this one, 0 when it is not stored.
     pub fn depth(&self, chat: &str, id: &str) -> Result<usize> {
         self.db.query_row(
@@ -709,6 +765,7 @@ impl Store {
             }).collect::<Vec<_>>();
             set_mentions(&tx, &w.chat, &w.id, &refs)?;
         }
+        count_audience(&tx, &w.chat, &w.id)?;
         tx.execute("INSERT INTO chats (id, ts) VALUES (?, ?) ON CONFLICT DO UPDATE SET ts = excluded.ts, draft = '', archived = 0", params![w.chat, ts])?;
         tx.commit()
     }
@@ -798,7 +855,7 @@ impl Store {
 
     /// After unlinking: the account's data goes, preferences stay.
     pub fn wipe(&self) -> Result<()> {
-        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM message_mentions; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM thumbs; DELETE FROM members; DELETE FROM meta WHERE key IN ('me', 'me_name', 'me_username', 'emoji_recent', 'lock'); COMMIT; VACUUM;")
+        self.db.execute_batch("BEGIN; DELETE FROM chats; DELETE FROM contacts; DELETE FROM messages; DELETE FROM message_mentions; DELETE FROM seen_by; DELETE FROM reactions; DELETE FROM receipts; DELETE FROM thumbs; DELETE FROM members; DELETE FROM meta WHERE key IN ('me', 'me_name', 'me_username', 'emoji_recent', 'lock'); COMMIT; VACUUM;")
     }
 }
 
@@ -866,6 +923,7 @@ fn message_row(r: &Row) -> Result<MessageRow> {
         link: match (r.get(31)?, r.get(32)?) { (Some(url), Some(title)) => Some(LinkCard { url, title, text: r.get(33)? }), _ => None },
         mentions: vec![],
         mine: r.get::<_, Option<String>>(34)?.unwrap_or_default(),
+        waveform: r.get::<_, Option<Vec<u8>>>(35)?.unwrap_or_default(),
     })
 }
 
@@ -890,6 +948,11 @@ pub fn label(kind: &str) -> &'static str {
 fn jpeg(base64: &Option<String>) -> Option<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(base64.as_ref()?).ok()
+}
+
+/// The loudness of a voice message, when it is one.
+fn wave(base64: &str) -> Option<Vec<u8>> {
+    jpeg(&Some(base64.to_owned())).filter(|w| (1..=256).contains(&w.len()) && w.iter().any(|v| *v > 0))
 }
 
 fn set_mentions(tx: &Transaction, chat: &str, id: &str, list: &[MentionRef]) -> Result<()> {
@@ -969,6 +1032,10 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
                 if !new {
                     refresh.execute(params![m.chat, m.id, m.status, f.mime, f.width, f.height, f.size, m.kind, m.text, m.forwarded.unwrap_or(0), m.album])?;
                 }
+                if let Some(wave) = f.waveform.as_deref().and_then(wave) {
+                    tx.prepare_cached("UPDATE messages SET waveform = ?3, seconds = coalesce(seconds, ?4) WHERE chat = ?1 AND id = ?2")?.execute(params![m.chat, m.id, wave, f.seconds])?;
+                }
+                if new && m.from_me && *origin != Origin::History { count_audience(tx, &m.chat, &m.id)?; }
                 if let Some(jpeg) = jpeg(&m.thumb) { thumb.execute(params![m.chat, m.id, jpeg])?; }
                 if let Some(l) = &m.link { card.execute(params![m.chat, m.id, l.url, l.title, l.text])?; }
                 if let Some(list) = &m.mentions && !list.is_empty() { set_mentions(tx, &m.chat, &m.id, list)?; }
@@ -1003,6 +1070,29 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             for u in updates {
                 if q.execute(params![u.chat, u.id, u.status])? > 0 {
                     out.touch(&u.chat);
+                }
+            }
+        }
+        Event::Receipts { updates } => {
+            let mut add = tx.prepare_cached(
+                "INSERT INTO seen_by VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO UPDATE SET
+                   delivered = coalesce(min(delivered, excluded.delivered), delivered, excluded.delivered),
+                   read = coalesce(min(read, excluded.read), read, excluded.read),
+                   played = coalesce(min(played, excluded.played), played, excluded.played)",
+            )?;
+            let mut groups = HashSet::new();
+            for u in updates {
+                add.execute(params![u.chat, u.id, u.person, u.delivered, u.read, u.played])?;
+                if u.chat.ends_with("@g.us") { groups.insert((&u.chat, &u.id)); }
+                if !out.in_chats.contains(&u.chat) { out.in_chats.push(u.chat.clone()); }
+            }
+            // In a group the ticks double when everyone has it, and turn blue when everyone read it.
+            for (chat, id) in groups {
+                let total: i64 = tx.prepare_cached(AUDIENCE)?.query_row([chat, id], |r| r.get(0)).optional()?.unwrap_or(0);
+                let (got, read): (i64, i64) = tx.prepare_cached("SELECT count(*), count(coalesce(read, played)) FROM seen_by WHERE chat = ? AND id = ?")?.query_row([chat, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let status = if total == 0 { continue } else if read >= total { 4 } else if got >= total { 3 } else { continue };
+                if tx.prepare_cached("UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2 AND from_me AND status < ?3")?.execute(params![chat, id, status])? > 0 {
+                    out.touch(chat);
                 }
             }
         }
@@ -1074,7 +1164,13 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             let mut q = tx.prepare_cached("INSERT INTO members VALUES (?, ?) ON CONFLICT DO NOTHING")?;
             people.iter().try_for_each(|who| q.execute([chat, who]).map(drop))?;
         }
-        Event::Forwarded { messages, view_once, albums, previews, mentions } => {
+        Event::Forwarded { messages, view_once, albums, previews, mentions, waveforms } => {
+            for w in waveforms {
+                if let Some(wave) = wave(&w.waveform) {
+                    tx.prepare_cached("UPDATE messages SET waveform = ? WHERE chat = ? AND id = ?")?.execute(params![wave, w.chat, w.id])?;
+                    out.touch(&w.chat);
+                }
+            }
             for m in mentions {
                 set_mentions(tx, &m.chat, &m.id, &m.mentions)?;
                 out.touch(&m.chat);
@@ -1131,6 +1227,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             tx.execute("UPDATE messages SET quote_sender = ?2 WHERE quote_sender = ?1", [from, to])?;
             tx.execute("UPDATE OR REPLACE members SET person = ?2 WHERE person = ?1", [from, to])?;
             tx.execute("UPDATE OR REPLACE reactions SET sender = ?2 WHERE sender = ?1", [from, to])?;
+            tx.execute("UPDATE OR REPLACE seen_by SET person = ?2 WHERE person = ?1", [from, to])?;
             tx.execute("UPDATE OR REPLACE message_mentions SET person = ?2 WHERE person = ?1", [from, to])?;
             out.merged.push((from.clone(), to.clone()));
             out.touch(to);
@@ -1328,6 +1425,36 @@ mod tests {
         s.apply(2, &msg("1", 10, "offline", ""), 0).unwrap();
         let m = s.messages(A, 1).unwrap().remove(0);
         assert_eq!((m.kind.as_str(), m.text.as_str(), only(&s).unread), ("text", "t1", 1));
+    }
+
+    #[test]
+    fn group_ticks_wait_for_everyone_and_receipts_are_kept() {
+        let (_d, mut s) = store();
+        s.set_meta("me", "me@s.whatsapp.net").unwrap();
+        let g = "7@g.us";
+        let (b, c) = ("2@s.whatsapp.net", "3@s.whatsapp.net");
+        s.apply(1, &event(&format!(r#"{{"event":"members","chat":"{g}","people":["me@s.whatsapp.net","{b}","{c}"]}}"#)), 0).unwrap();
+        s.apply(2, &event(&format!(r#"{{"event":"contacts","contacts":[{{"id":"{b}","name":"Zoya"}},{{"id":"{c}","notify":"Abe"}}]}}"#)), 0).unwrap();
+        s.apply(3, &event(&format!(r#"{{"event":"messages","origin":"live","messages":[{{"id":"m","chat":"{g}","sender":"me@s.whatsapp.net","fromMe":true,"ts":10,"kind":"text","text":"hi","status":2}}]}}"#)), 0).unwrap();
+        let mut n = 3;
+        let mut got = |s: &mut Store, who: &str, what: &str| {
+            n += 1;
+            s.apply(n, &event(&format!(r#"{{"event":"receipts","updates":[{{"chat":"{g}","id":"m","person":"{who}",{what}}}]}}"#)), 0).unwrap();
+            s.messages(g, 9).unwrap()[0].status
+        };
+        assert_eq!(got(&mut s, b, r#""delivered":11"#), 2);
+        assert_eq!(got(&mut s, b, r#""read":12"#), 2, "one reader is not everyone");
+        assert_eq!(got(&mut s, c, r#""delivered":13"#), 3);
+        assert_eq!(got(&mut s, c, r#""read":14"#), 4);
+        got(&mut s, c, r#""read":99"#);
+        let (seen, total) = s.seen_by(g, "m").unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(seen.iter().map(|p| (p.name.as_str(), p.delivered, p.read)).collect::<Vec<_>>(), [("Zoya", Some(11), Some(12)), ("~Abe", Some(13), Some(14))], "saved names first, first times kept");
+        // People who join later were not sent this message.
+        s.apply(50, &event(&format!(r#"{{"event":"members","chat":"{g}","people":["me@s.whatsapp.net","{b}","{c}","4@s.whatsapp.net"]}}"#)), 0).unwrap();
+        assert_eq!(s.seen_by(g, "m").unwrap().1, 2);
+        s.apply(51, &event(&format!(r#"{{"event":"merge","from":"{c}","to":"5@s.whatsapp.net"}}"#)), 0).unwrap();
+        assert!(s.seen_by(g, "m").unwrap().0.iter().any(|p| p.id == "5@s.whatsapp.net"));
     }
 
     #[test]
@@ -1615,7 +1742,7 @@ mod tests {
         let path = dir.path().join("t.db");
         let old = Connection::open(&path).unwrap();
         old.execute_batch(SCHEMA).unwrap();
-        old.execute_batch("ALTER TABLE messages DROP COLUMN starred; ALTER TABLE messages DROP COLUMN pinned; ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE messages DROP COLUMN link_url; ALTER TABLE messages DROP COLUMN link_title; ALTER TABLE messages DROP COLUMN link_text; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;").unwrap();
+        old.execute_batch("ALTER TABLE messages DROP COLUMN starred; ALTER TABLE messages DROP COLUMN pinned; ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE messages DROP COLUMN link_url; ALTER TABLE messages DROP COLUMN link_title; ALTER TABLE messages DROP COLUMN link_text; ALTER TABLE messages DROP COLUMN waveform; ALTER TABLE messages DROP COLUMN people; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;").unwrap();
         old.execute_batch(&format!("PRAGMA user_version = 1; INSERT INTO chats (id, ts) VALUES ('{A}', 1), ('9@lid', 2);
             INSERT INTO contacts VALUES ('{A}', '+91∙∙∙∙∙∙∙∙18', 'Asha'), ('9@lid', '+91∙∙∙∙∙∙∙∙07', 'Neil'), ('x', 'Meera', NULL);")).unwrap();
         drop(old);
@@ -1654,7 +1781,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(SCHEMA).unwrap();
         old.execute_batch(
-            "ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE messages DROP COLUMN link_url; ALTER TABLE messages DROP COLUMN link_title; ALTER TABLE messages DROP COLUMN link_text; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;
+            "ALTER TABLE messages DROP COLUMN forwarded; ALTER TABLE messages DROP COLUMN album; ALTER TABLE messages DROP COLUMN link_url; ALTER TABLE messages DROP COLUMN link_title; ALTER TABLE messages DROP COLUMN link_text; ALTER TABLE messages DROP COLUMN waveform; ALTER TABLE messages DROP COLUMN people; ALTER TABLE chats DROP COLUMN disappearing; ALTER TABLE chats DROP COLUMN blocked;
              INSERT INTO chats (id, name, ts) VALUES ('1@s.whatsapp.net', 'Asha', 5);
              INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status) VALUES ('1@s.whatsapp.net', 'a', '', 0, 4, 'text', 'mood 100%', 4);
              INSERT INTO messages (chat, id, sender, from_me, ts, kind, text, status, quote_id, quote_sender, quote_text) VALUES ('1@s.whatsapp.net', 'b', 'me', 1, 5, 'text', 'why', 4, 'a', '', 'mood 100%');

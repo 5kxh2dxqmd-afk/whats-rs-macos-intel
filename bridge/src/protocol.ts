@@ -13,7 +13,9 @@ export type Kind =
 /** Status: 0 failed, 1 sending, 2 sent, 3 delivered, 4 read. */
 export type Status = 0 | 1 | 2 | 3 | 4;
 
-export interface Media { mime?: string; name?: string; size?: number; width?: number; height?: number; seconds?: number }
+export interface Media { mime?: string; name?: string; size?: number; width?: number; height?: number; seconds?: number;
+  /** The loudness of a voice message over time: 64 steps from 0 to 100, base64. */
+  waveform?: string }
 /** What a link leads to, as its sender saw it. */
 export interface Link { url: string; title: string; text?: string }
 export interface Quote { id: string; sender?: string; text: string }
@@ -58,6 +60,8 @@ export interface Chat {
   blocked?: boolean;
 }
 
+export interface Receipt { chat: string; id: string; person: string; delivered?: number; read?: number; played?: number }
+
 export interface Contact { id: string; name?: string; notify?: string }
 
 export type ConnectionState = 'connecting' | 'pairing' | 'open' | 'offline' | 'unlinked' | 'replaced';
@@ -95,6 +99,8 @@ export type DurableEvent =
   /** `origin` history is old news; offline and live messages count as unread, only live ones notify. */
   | { event: 'messages'; messages: Message[]; origin: 'history' | 'offline' | 'live' }
   | { event: 'status'; updates: { chat: string; id: string; status: Status }[] }
+  /** When someone got, read or played one of our messages, in Unix seconds. Absent means not known to have. */
+  | { event: 'receipts'; updates: Receipt[] }
   | { event: 'edit'; chat: string; id: string; text: string; mentions?: Mention[] }
   | { event: 'delete'; chat: string; id: string }
   | { event: 'reaction'; chat: string; id: string; sender: string; emoji: string }
@@ -109,7 +115,8 @@ export type DurableEvent =
       albums: { chat: string; id: string; album?: string }[];
       previews: { chat: string; id: string; thumb?: string; link?: Link }[];
       /** Mentions recovered for messages stored before the app understood them. */
-      mentions: { chat: string; id: string; mentions: Mention[] }[] }
+      mentions: { chat: string; id: string; mentions: Mention[] }[];
+      waveforms?: { chat: string; id: string; waveform: string }[] }
   /** Everyone in a group, replacing who was known. */
   | { event: 'members'; chat: string; people: string[] }
   /** Absent means unchanged. `gone` removes the message from this account only. */

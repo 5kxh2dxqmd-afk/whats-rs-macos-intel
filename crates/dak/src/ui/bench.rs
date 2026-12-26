@@ -37,7 +37,7 @@ impl Bench {
             app.avatars.known.insert(id.clone(), id.clone());
             app.avatars.handles.insert(id, CachedAvatar { handle: image::Handle::from_rgba(96, 96, px), used: 0 });
         } }
-        for f in [&include_bytes!("../../assets/fonts/Roboto-Regular.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Medium.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Italic.ttf")[..]] {
+        for f in [&include_bytes!("../../assets/fonts/Roboto-Regular.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Medium.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Italic.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-Bold.ttf")[..], &include_bytes!("../../assets/fonts/Roboto-BoldItalic.ttf")[..]] {
             iced::advanced::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(f));
         }
         Self { app, cache: Some(Cache::default()), r: iced::Renderer::new(widgets::REGULAR, iced::Pixels(16.0)), last: vec![], px: tiny_skia::Pixmap::new(W, H).unwrap(), mask: tiny_skia::Mask::new(W, H).unwrap(), vp: Viewport::with_physical_size(Size::new(W, H), S), cur: mouse::Cursor::Unavailable, _rx: rx, _d: d }
@@ -600,6 +600,37 @@ fn shots() {
         b.frame(&[mv(5.0, 300.0)]);
         b.frame(&[]);
         b.png(&format!("{look}-15-media"));
+        // Formatted words, a voice message, who read it, and what floats above the message bar.
+        let wave = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode((0..64u32).map(|i| (15 + i * 37 % 80) as u8).collect::<Vec<u8>>()) };
+        let list: Vec<String> = [
+            (false, r#""kind":"text","text":"*Bold*, _italic_, ~struck~, *_both_* and `code` in one line"}"#.to_owned()),
+            (false, r#""kind":"text","text":"Plan for *Saturday*:\n- Pick up the cake\n- Call the _venue_\n1. Doors at 6\n2. Music at 7\n> Bring cash\n> and an umbrella\nSee you there"}"#.to_owned()),
+            (true, r#""kind":"text","text":"```\nlet total = 3;\nprint(total)\n```"}"#.to_owned()),
+            (false, format!(r#""kind":"voice","text":"","media":{{"seconds":42,"waveform":"{wave}"}}}}"#)),
+            (true, format!(r#""kind":"voice","text":"","media":{{"seconds":7,"waveform":"{wave}"}}}}"#)),
+            (true, r#""kind":"text","text":"Shall we meet at *six*?"}"#.to_owned()),
+        ].iter().enumerate().map(|(i, (own, rest))| format!(r#"{{"id":"f{i}","chat":"{g}","sender":"{}","fromMe":{own},"ts":{},"status":3,{rest}"#, if *own { "me" } else { ann }, 1_760_104_000 + i)).collect();
+        b.app.store.apply(23_000, &serde_json::from_str(&format!(r#"{{"event":"messages","origin":"history","messages":[{}]}}"#, list.join(","))).unwrap(), 0).unwrap();
+        b.app.store.apply(23_001, &serde_json::from_str(&format!(r#"{{"event":"receipts","updates":[{{"chat":"{g}","id":"f5","person":"{ann}","delivered":1760104010,"read":1760104100}},{{"chat":"{g}","id":"f5","person":"{ravi}","delivered":1760104020}}]}}"#)).unwrap(), 0).unwrap();
+        drop(b.app.open(g.into()));
+        b.frame(&[mv(5.0, 300.0)]);
+        b.frame(&[]);
+        b.png(&format!("{look}-30-format"));
+        drop(b.app.update(Message::Info(Some("f5".into()))));
+        b.app.draft = text_editor::Content::with_text(":laugh");
+        b.app.draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        b.app.suggest_emoji(false);
+        b.frame(&[]);
+        b.frame(&[]);
+        b.png(&format!("{look}-31-info"));
+        b.app.composer.emoji.clear();
+        b.app.draft = text_editor::Content::with_text("Some chosen words");
+        b.app.draft.perform(text_editor::Action::SelectAll);
+        drop(b.app.update(Message::Info(None)));
+        b.frame(&[]);
+        b.frame(&[]);
+        b.png(&format!("{look}-32-formatbar"));
+        b.app.draft = text_editor::Content::new();
         drop(b.app.update(Message::Menu(Some(Menu::React("q3".into())))));
         b.app.menu_at = Point::new(700.0, 400.0);
         drop(b.app.update(Message::MoreReactions));

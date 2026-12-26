@@ -5,6 +5,7 @@ mod bench;
 mod bubble;
 mod call;
 mod emoji;
+mod format;
 mod frame;
 mod panels;
 mod view;
@@ -135,6 +136,17 @@ pub enum Message {
     CancelAmend,
     Mention(String),
     Voice(compose::Action),
+    /// Goes to a part of a voice message, 0 to 1.
+    Seek(String, f32),
+    /// Plays voice messages at the next speed.
+    Speed,
+    Format(compose::Style),
+    /// Moves among the suggested emoji.
+    EmojiStep(i32),
+    /// Takes a suggested emoji, by default the chosen one.
+    TakeEmoji(Option<usize>),
+    /// Who got and read a message of ours. None closes it.
+    Info(Option<String>),
     ServiceTick,
     ToggleAccess,
     Attach,
@@ -691,6 +703,10 @@ impl Avatars {
     }
 }
 
+/// Who got, read and played a message of ours, out of how many people.
+#[derive(Debug, Clone)]
+pub struct Info { pub chat: String, pub id: String, pub seen: Vec<crate::store::Seen>, pub total: usize }
+
 pub struct App {
     composer: compose::State,
     access: access::Access,
@@ -727,6 +743,8 @@ pub struct App {
     menu_more: bool,
     picker: emoji::Picker,
     reactors: Vec<(String, String, String)>,
+    /// The message whose receipts are shown beside the chat.
+    pub info: Option<Info>,
     forward_query: String,
     pub find: (String, Vec<Found>),
     side: Side,
@@ -820,6 +838,8 @@ pub fn run(store: Store, commands: UnboundedSender<Command>, updates: UnboundedR
     .font(include_bytes!("../../assets/fonts/Roboto-Regular.ttf").as_slice())
     .font(include_bytes!("../../assets/fonts/Roboto-Medium.ttf").as_slice())
     .font(include_bytes!("../../assets/fonts/Roboto-Italic.ttf").as_slice())
+    .font(include_bytes!("../../assets/fonts/Roboto-Bold.ttf").as_slice())
+    .font(include_bytes!("../../assets/fonts/Roboto-BoldItalic.ttf").as_slice())
     .default_font(widgets::REGULAR)
     .window(window::Settings { size: iced::Size::new(1180.0, 760.0), min_size: Some(iced::Size::new(420.0, 480.0)), position: window::Position::Centered, icon, exit_on_close_request: false, decorations: !cfg!(windows), platform_specific: borderless(), ..Default::default() })
     .run()
@@ -860,7 +880,7 @@ impl App {
             activity: HashMap::new(),
             store, commands, p: &DARK, look, system_dark: true, pattern, link: Link::Connecting, linked, qr: None, by_phone: false, phone: String::new(), code: None, history: None,
             baileys: String::new(), screen: Screen::Chats, chats: vec![], shown: vec![], filter: Filter::All, search: String::new(), list_y: 0.0, list_w, thread: None,
-            draft: text_editor::Content::new(), menu: None, closing: None, menu_at: Point::ORIGIN, menu_more: false, picker, reactors: vec![], forward_query: String::new(), find: Default::default(), problem: None, problems: 0, side, turn: None, turns: 0, call: None, call_minimized: false, windows_call, join_link: String::new(), viewer: None, viewer_from: Point::ORIGIN, notes: vec![], fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), pointer: Default::default(), notice: Notice::None, outage: 0, focused: true, online: None, presence: HashMap::new(), refresh_ticks: 0, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
+            draft: text_editor::Content::new(), menu: None, closing: None, menu_at: Point::ORIGIN, menu_more: false, picker, reactors: vec![], info: None, forward_query: String::new(), find: Default::default(), problem: None, problems: 0, side, turn: None, turns: 0, call: None, call_minimized: false, windows_call, join_link: String::new(), viewer: None, viewer_from: Point::ORIGIN, notes: vec![], fetching: HashSet::new(), unavailable: HashSet::new(), avatars: Avatars::default(), list_y_live: Arc::new(AtomicU32::new(0.0f32.to_bits())), thread_scroll: ScrollMeter::default(), list_glide: view::Glide::default(), thread_glide: view::Glide::default(), pointer: Default::default(), notice: Notice::None, outage: 0, focused: true, online: None, presence: HashMap::new(), refresh_ticks: 0, composing: false, maximized: false, size: (1180.0, 760.0 - frame::BAR_H),
         };
         app.repaint();
         app.load_chats();
@@ -895,8 +915,9 @@ impl App {
                 },
                 _ => None,
             }),
-            if self.composer.voice.is_some() || self.composer.playback.is_some() || self.access.enabled() {
-                iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::ServiceTick)
+            if self.composer.voice.is_some() || self.composer.playback.as_ref().is_some_and(compose::Playback::playing) || self.access.enabled() {
+                let quick = self.composer.playback.as_ref().is_some_and(compose::Playback::playing);
+                iced::time::every(std::time::Duration::from_millis(if quick { 100 } else { 250 })).map(|_| Message::ServiceTick)
             } else { Subscription::none() },
             if self.call.is_some() {
                 iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::CallTick)
@@ -1194,6 +1215,20 @@ impl App {
         }
     }
 
+    /// The message info that belongs to the open chat, if its message is still there.
+    pub fn info_here(&self) -> Option<(&Info, &MessageRow)> {
+        let info = self.info.as_ref().filter(|i| self.thread.as_ref().is_some_and(|t| t.chat == i.chat))?;
+        Some((info, self.message(&info.id).filter(|m| m.kind != "deleted")?))
+    }
+
+    fn load_info(&mut self) {
+        let Some(info) = &mut self.info else { return };
+        match self.store.seen_by(&info.chat, &info.id) {
+            Ok((seen, total)) => { info.seen = seen; info.total = total; }
+            Err(e) => self.problem = Some(format!("whats-rs could not read its files: {e}")),
+        }
+    }
+
     fn load_thread(&mut self) -> Task<Message> {
         self.sync_thread_viewport();
         let Some(t) = &mut self.thread else { return Task::none() };
@@ -1220,6 +1255,10 @@ impl App {
             }
         }
         let effect = t.absorb(fetched);
+        if self.info.as_ref().is_some_and(|i| i.chat == t.chat) {
+            self.load_info();
+        }
+        let Some(t) = &mut self.thread else { return Task::none() };
         // Keep the pinned bar in step with pins/unpins, including ones made
         // elsewhere. When the shown pin disappears, fall back to the newest.
         if let Ok(pins) = self.store.pinned(&t.chat) {
@@ -1640,12 +1679,28 @@ impl App {
                 self.voice_action(compose::Action::Tick);
             }
             Message::Voice(action) => self.voice_action(action),
+            Message::Seek(id, part) => self.seek_note(&id, part),
+            Message::Speed => self.next_speed(),
+            Message::Format(style) => return self.format(style),
+            Message::EmojiStep(by) => {
+                let n = self.composer.emoji.len();
+                if n > 0 { self.composer.at = (self.composer.at as i32 + by).rem_euclid(n as i32) as usize; }
+            }
+            Message::TakeEmoji(i) => return self.take_emoji(i),
+            Message::Info(id) => {
+                self.menu = None;
+                self.info = id.and_then(|id| Some(Info { chat: self.thread.as_ref()?.chat.clone(), id, seen: vec![], total: 0 }));
+                self.load_info();
+                return self.pump_avatars();
+            }
             Message::Amend(id) => return self.amend(id),
             Message::CancelAmend => self.cancel_amend(),
             Message::Mention(id) => return self.choose_mention(id),
             Message::Edit(a) => {
                 let edits = a.is_edit();
+                let closed = matches!(a, text_editor::Action::Edit(text_editor::Edit::Insert(':')));
                 self.draft.perform(a);
+                self.suggest_emoji(closed);
                 if edits { self.update_mentions(); }
                 if edits && let Some(t) = &self.thread {
                     let active = !self.draft.text().trim().is_empty();
@@ -1671,6 +1726,7 @@ impl App {
                     }
                     self.composer.selected.clear();
                     self.composer.suggestions.clear();
+                    self.composer.emoji.clear();
                     let (quote, chat) = {
                         let t = self.thread.as_mut().unwrap();
                         t.motion.capture();
@@ -1954,7 +2010,7 @@ impl App {
                 if m.pictured() || m.kind == "sticker" { return self.open_media(id); }
                 match &m.path {
                     Some(path) if std::path::Path::new(path).exists() => {
-                        if m.kind == "voice" {
+                        if compose::sound(&m.kind, m.mime.as_deref()).is_some() {
                             self.play_note(id, path.clone());
                         } else if let Err(e) = platform::open(path) { self.problem = Some(format!("Could not open the file: {e}")); }
                     }
@@ -2068,6 +2124,8 @@ impl App {
             Message::Key(Shortcut::Escape) => {
                 if self.media.take().is_some() { return Task::none(); }
                 if self.menu.take().is_some() {
+                } else if !self.composer.emoji.is_empty() { self.composer.emoji.clear();
+                } else if self.info_here().is_some() { self.info = None;
                 } else if self.thread.as_mut().is_some_and(|t| t.ticked.take().is_some()) {
                 } else if self.thread.as_mut().is_some_and(|t| t.reply.take().is_some()) {
                 } else if !self.search.is_empty() { self.search.clear(); self.sift(); return self.pump_avatars(); }
@@ -2184,7 +2242,7 @@ impl App {
                 let wanted = self.side.on(if chat.ends_with("@g.us") { "notify_groups" } else { "notify_people" });
                 if !watching && wanted && let Ok(Some((kind, text, name))) = self.store.message_text(&chat, &id) {
                     let name = if name.is_empty() { crate::store::number(&chat) } else { name };
-                    let words = if !self.side.on("notify_words") || self.side.locked { "New message".into() } else if text.is_empty() { crate::store::label(&kind).into() } else { text };
+                    let words = if !self.side.on("notify_words") || self.side.locked { "New message".into() } else if text.is_empty() { crate::store::label(&kind).into() } else { format::plain(&text).into_owned() };
                     if self.side.locked {
                         platform::notify("whats-rs".into(), words, self.side.on("notify_sound"), None);
                         return Task::none();
@@ -2433,7 +2491,7 @@ fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool) -
                 }
                 return Ok(());
             }
-            let mut ffmpeg = tokio::process::Command::new(std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into()));
+            let mut ffmpeg = tokio::process::Command::new(crate::bundle::tool("ffmpeg"));
             ffmpeg.kill_on_drop(true).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
             #[cfg(windows)]
             ffmpeg.creation_flags(0x08000000);
@@ -2445,7 +2503,7 @@ fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool) -
                 "-map", "0:v:0", "-an", "-sn", "-vf",
                 "fps=24,scale=800:450:force_original_aspect_ratio=decrease,pad=800:450:(ow-iw)/2:(oh-ih)/2",
                 "-pix_fmt", "rgba", "-f", "rawvideo", "-threads", "1", "pipe:1",
-            ]).spawn().map_err(|_| "FFmpeg is required to play this media.")?;
+            ]).spawn().map_err(|_| "Could not start the player. Reinstall whats-rs.")?;
             let mut audio = None;
             let mut frames = 0;
             let mut stdout = child.stdout.take().ok_or("Could not start playback.")?;
@@ -2457,7 +2515,7 @@ fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool) -
                     _ => return Err("Playback stopped while decoding this media."),
                 }
                 if frames == 0 && kind == "video" && !muted {
-                    let mut player = tokio::process::Command::new(std::env::var_os("FFPLAY_PATH").unwrap_or_else(|| "ffplay".into()));
+                    let mut player = tokio::process::Command::new(crate::bundle::tool("ffplay"));
                     player.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
                     #[cfg(windows)]
                     player.creation_flags(0x08000000);
@@ -2614,7 +2672,7 @@ mod tests {
     }
 
     fn row(n: i64, text: &str) -> MessageRow {
-        MessageRow {
+        MessageRow { waveform: vec![],
             n,
             id: format!("m{n}"),
             sender: None,

@@ -90,9 +90,26 @@ test('edits, deletes, ticks and reactions', () => {
     { event: 'edit', chat: PN, id: 'E1', text: 'fixed', mentions: [] },
     { event: 'delete', chat: PN, id: 'E1' },
     { event: 'status', updates: [{ chat: PN, id: 'E1', status: 3 }] },
-    { event: 'status', updates: [{ chat: GROUP, id: 'E2', status: 4 }] },
+    { event: 'receipts', updates: [{ chat: GROUP, id: 'E2', person: PN, read: 5 }] },
     { event: 'reaction', chat: PN, id: 'E1', sender: PN, emoji: '❤️' },
   ]);
+});
+
+test('receipts say who, and a voice message keeps its loudness', () => {
+  const key = { remoteJid: PN, id: 'R1', fromMe: true };
+  sock.ev.emit('message-receipt.update', [
+    { key, receipt: { userJid: PN, receiptTimestamp: 7 } },
+    { key: { ...key, fromMe: false }, receipt: { userJid: PN, readTimestamp: 8 } },
+  ]);
+  assert.deepEqual(out(), [
+    { event: 'receipts', updates: [{ chat: PN, id: 'R1', person: PN, delivered: 7 }] },
+    { event: 'status', updates: [{ chat: PN, id: 'R1', status: 3 }] },
+  ]);
+  receive(msg('R2', { audioMessage: { ptt: true, seconds: 3, waveform: new Uint8Array([0, 50, 100]) } }));
+  assert.deepEqual(out().find(e => e.event === 'messages').messages[0].media, { seconds: 3, waveform: 'ADJk' });
+  const old = msg('R3', { conversation: 'x' }, { key: { remoteJid: GROUP, id: 'R3', fromMe: true }, userReceipt: [{ userJid: PN, receiptTimestamp: 4, readTimestamp: 5 }] });
+  sock.ev.emit('messaging-history.set', { chats: [], contacts: [], messages: [old], isLatest: false });
+  assert.deepEqual(out().findLast(e => e.event === 'receipts'), { event: 'receipts', updates: [{ chat: GROUP, id: 'R3', person: PN, delivered: 4, read: 5 }] });
 });
 
 test('a private id is merged into the phone number once known', () => {

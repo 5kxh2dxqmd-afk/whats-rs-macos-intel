@@ -24,6 +24,7 @@ interface MediaFields {
   height?: number | null;
   seconds?: number | null;
   caption?: string | null;
+  waveform?: Uint8Array | null;
   contextInfo?: proto.IContextInfo | null;
 }
 
@@ -35,6 +36,7 @@ const media = (m: MediaFields): Media => {
   if (m.width) out.width = m.width;
   if (m.height) out.height = m.height;
   if (m.seconds) out.seconds = m.seconds;
+  if (m.waveform?.length) out.waveform = Buffer.from(m.waveform).toString('base64');
   return out;
 };
 

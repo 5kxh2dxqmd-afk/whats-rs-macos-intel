@@ -292,7 +292,9 @@ impl Engine {
     fn spawn(&mut self) {
         let log = self.log().map_or(Stdio::null(), Stdio::from);
         let mut p = Process::new(&self.config.program);
-        p.args(&self.config.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).kill_on_drop(true);
+        p.args(&self.config.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).kill_on_drop(true)
+            .env("FFMPEG_PATH", crate::bundle::tool("ffmpeg"))
+            .env("FFPLAY_PATH", crate::bundle::tool("ffplay"));
         #[cfg(windows)]
         p.creation_flags(0x0800_0000); // no console window
         let mut child = match p.spawn() {

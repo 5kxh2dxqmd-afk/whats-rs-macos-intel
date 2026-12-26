@@ -16,9 +16,10 @@ import makeWASocket, {
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket } from 'baileys';
 import { CallCenter, voipManager } from './calls.ts';
+import { gifToMp4, waveform } from './media.ts';
 import { album, body, forwarded, mentions, message, muteSeconds, num, preview, status } from './convert.ts';
 import { log, waLogger } from './log.ts';
-import type { Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods } from './protocol.ts';
+import type { Receipt, Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods } from './protocol.ts';
 import { reactionAuthor, reactionPairs, reactionText } from './reactions.ts';
 import type { ReactionKey } from './reactions.ts';
 import { Store } from './store.ts';
@@ -252,8 +253,24 @@ export class WhatsApp {
       }
       if (m.message) this.#store.putRaw(chat, dto.id, dto.ts, proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(m)).finish());
       out.push(dto);
+      const seen = this.#receipts(chat, m);
+      if (seen.length) this.#store.push({ event: 'receipts', updates: seen });
     }
     return out;
+  }
+
+  /** Who got and read one of our messages, as WhatsApp's history tells it. */
+  #receipts(chat: string, m: { key?: proto.IMessageKey | null; userReceipt?: proto.IUserReceipt[] | null }): Receipt[] {
+    const id = m.key?.id;
+    if (!m.key?.fromMe || !id || !m.userReceipt?.length) return [];
+    return m.userReceipt.flatMap(r => this.#receipt(chat, id, r) ?? []);
+  }
+
+  #receipt(chat: string, id: string, r: Partial<proto.IUserReceipt>): Receipt | undefined {
+    const person = r.userJid && this.id(jidNormalizedUser(r.userJid));
+    const [delivered, read, played] = [r.receiptTimestamp, r.readTimestamp, r.playedTimestamp].map(t => num(t as never));
+    if (!person || person === this.#ownId() || !(delivered || read || played)) return undefined;
+    return { chat, id, person, ...(delivered ? { delivered } : {}), ...(read ? { read } : {}), ...(played ? { played } : {}) };
   }
 
   #raw(chat: string, id: string): WAMessage | undefined {
@@ -490,12 +507,17 @@ export class WhatsApp {
     }));
 
     on('message-receipt.update', list => this.#commit(() => {
-      // Groups report per person; the first delivery or read is enough for the tick.
+      const receipts: Receipt[] = [];
       const updates = list.flatMap(({ key, receipt }) => {
         const chat = this.#chatOf(key);
         if (!chat || !key.id || !key.fromMe) return [];
+        const seen = this.#receipt(chat, key.id, receipt);
+        if (seen) receipts.push(seen);
+        // A group's ticks wait for everyone, which the app counts from the receipts.
+        if (isJidGroup(chat)) return [];
         return [{ chat, id: key.id, status: (num(receipt.readTimestamp as never) || num(receipt.playedTimestamp as never) ? 4 : 3) as 3 | 4 }];
       });
+      if (receipts.length) this.#store.push({ event: 'receipts', updates: receipts });
       if (updates.length) this.#store.push({ event: 'status', updates });
     }));
 
@@ -636,7 +658,7 @@ export class WhatsApp {
 
   /** Once per account: what older versions left out of messages they stored. */
   async #backfill() {
-    if (this.#store.isDone('context5')) return;
+    if (this.#store.isDone('context6')) return;
     const newest = new Map<string, { ts: number; seconds: number }>();
     for (let at = { chat: '', id: '' }; ;) {
       const page = this.#store.rawAfter(at.chat, at.id, 300);
@@ -647,10 +669,15 @@ export class WhatsApp {
       const albums: { chat: string; id: string; album?: string }[] = [];
       const previews: { chat: string; id: string; thumb?: string; link?: Link }[] = [];
       const mentioned: { chat: string; id: string; mentions: NonNullable<Message['mentions']> }[] = [];
+      const waveforms: { chat: string; id: string; waveform: string }[] = [];
+      const receipts: Receipt[] = [];
       for (const { chat, id, ts, body: bytes } of page) {
-        const content = proto.WebMessageInfo.decode(bytes).message;
+        const stored = proto.WebMessageInfo.decode(bytes);
+        const content = stored.message;
+        receipts.push(...this.#receipts(chat, stored));
         const b = body(content);
         if (!b) continue;
+        if (b.media?.waveform) waveforms.push({ chat, id, waveform: b.media.waveform });
         const ttl = b.context?.expiration;
         if (ttl && ttl > 0 && ts > 0) this.#store.scheduleExpiry(chat, id, ts + ttl);
         if (b.kind === 'viewOnce') hidden.push({ chat, id });
@@ -665,8 +692,9 @@ export class WhatsApp {
         if (people) mentioned.push({ chat, id, mentions: people });
         if (ts >= (newest.get(chat)?.ts ?? 0)) newest.set(chat, { ts, seconds: b.context?.expiration ?? 0 });
       }
-      if (messages.length || hidden.length || albums.length || previews.length || mentioned.length) {
-        this.#commit(() => this.#store.push({ event: 'forwarded', messages, viewOnce: hidden, albums, previews, mentions: mentioned }));
+      if (receipts.length) this.#commit(() => this.#store.push({ event: 'receipts', updates: receipts }));
+      if (messages.length || hidden.length || albums.length || previews.length || mentioned.length || waveforms.length) {
+        this.#commit(() => this.#store.push({ event: 'forwarded', messages, viewOnce: hidden, albums, previews, mentions: mentioned, waveforms }));
       }
       at = page[page.length - 1]!;
       await new Promise(r => setImmediate(r));
@@ -675,7 +703,7 @@ export class WhatsApp {
       // Groups say so themselves, see #groupNames.
       const chats = [...newest].filter(([id, { seconds }]) => !isJidGroup(id) && this.#store.setExpiry(id, seconds)).map(([id, { seconds }]) => ({ id, disappearing: seconds }));
       if (chats.length) this.#store.push({ event: 'chats', chats });
-      this.#store.setDone('context5');
+      this.#store.setDone('context6');
     });
   }
 
@@ -794,24 +822,21 @@ export class WhatsApp {
   async sendFile({ chat, id, path, caption, fresh, voice }: P<'sendFile'>): R<'sendFile'> {
     const mimetype = MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
     const file = { url: path };
-    if (voice) return this.#deliver(chat, id, { audio: file, mimetype: 'audio/ogg; codecs=opus', ptt: true }, {}, fresh);
+    if (voice) {
+      const wave = await waveform(path).catch(() => undefined);
+      const note = { audio: file, mimetype: 'audio/ogg; codecs=opus', ptt: true, ...(wave ? { waveform: wave } : {}) };
+      return this.#deliver(chat, id, note, {}, fresh);
+    }
     if (extname(path).toLowerCase() === '.webp') {
       return this.#deliver(chat, id, { sticker: file }, {}, fresh);
     }
     if (extname(path).toLowerCase() === '.gif') {
-      const { execFile } = await import('node:child_process');
       const { mkdtemp } = await import('node:fs/promises');
       const { tmpdir } = await import('node:os');
       const dir = await mkdtemp(join(tmpdir(), 'whats-rs-gif-'));
       const output = join(dir, 'animation.mp4');
       try {
-        await new Promise<void>((resolve, reject) => {
-          execFile(process.env.FFMPEG_PATH || 'ffmpeg', [
-            '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'gif', '-ignore_loop', '1',
-            '-i', path, '-t', '30', '-vf', 'fps=20,scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2',
-            '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output,
-          ], { timeout: 60000, windowsHide: true }, error => error ? reject(new Error('Could not convert GIF with FFmpeg')) : resolve());
-        });
+        await gifToMp4(path, output);
         return await this.#deliver(chat, id, { video: { url: output }, gifPlayback: true, mimetype: 'video/mp4', caption }, {}, fresh);
       } finally {
         await rm(dir, { recursive: true, force: true }).catch(() => {});

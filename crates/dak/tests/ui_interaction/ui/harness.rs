@@ -552,6 +552,8 @@ impl Harness {
         self.app.store.apply(900_000, &e, 0).unwrap();
     }
 
+    pub fn app_event(&mut self, event: &crate::protocol::Event) { self.app.store.apply(900_001, event, 0).unwrap(); }
+
     pub fn app_photo(&mut self, id: &str, path: &str) {
         self.app.avatars.known.insert(id.into(), path.into());
     }
@@ -1120,6 +1122,8 @@ impl Harness {
             );
         }
     }
+
+    pub fn press(&mut self, key: keyboard::Key, modifiers: keyboard::Modifiers) { self.key_event(key, None, modifiers); }
 
     pub fn press_enter(&mut self) {
         self.key_event(keyboard::Key::Named(Named::Enter), None, keyboard::Modifiers::NONE);

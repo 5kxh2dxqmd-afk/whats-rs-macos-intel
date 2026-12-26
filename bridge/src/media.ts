@@ -3,11 +3,11 @@
  * the other side's audio; the other side's video is decoded to JPEG frames for
  * the app. baileys-voip carries all of it inside the call (PCM, yuv420p, H.264).
  *
- * FFmpeg and FFplay are external tools: on PATH, or at FFMPEG_PATH and
- * FFPLAY_PATH. FFplay is used for playback because FFmpeg has no portable
+ * FFmpeg and FFplay are separate programs. The app ships them and passes their
+ * places in FFMPEG_PATH and FFPLAY_PATH; without those they are taken from PATH. FFplay is used for playback because FFmpeg has no portable
  * "play to the default output device" muxer.
  */
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -155,17 +155,56 @@ export function resolveTools(): Promise<ToolPaths> {
     try {
       await run(ffmpeg, ['-hide_banner', '-version']);
     } catch {
-      throw new Error('Calls need FFmpeg installed and on PATH, or FFMPEG_PATH set.');
+      throw new Error('Calls need FFmpeg, which could not be started. Reinstall whats-rs, or set FFMPEG_PATH.');
     }
     try {
       await run(ffplay, ['-hide_banner', '-version']);
     } catch {
-      throw new Error('Calls need FFplay installed with FFmpeg, or FFPLAY_PATH set.');
+      throw new Error('Calls need FFplay, which could not be started. Reinstall whats-rs, or set FFPLAY_PATH.');
     }
     return { ffmpeg, ffplay };
   })();
   toolsCache.catch(() => { toolsCache = undefined; });
   return toolsCache;
+}
+
+/** Runs FFmpeg on a local file and returns what it wrote to stdout. */
+function convert(args: string[], timeout: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    execFile(commandEnv('FFMPEG_PATH') ?? 'ffmpeg', ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe', ...args],
+      { timeout, windowsHide: true, encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 }, (error, stdout) => error ? reject(error) : resolve(stdout));
+  });
+}
+
+/** H.264 encoders, best first. The FFmpeg we ship has the last two. */
+const ENCODERS = [['libx264'], ['h264_mf', '-b:v', '1500k'], ['libopenh264', '-b:v', '1500k']];
+
+/** WhatsApp sends GIFs as silent videos of at most 30 seconds. */
+export async function gifToMp4(path: string, output: string) {
+  for (const encoder of ENCODERS) {
+    try {
+      await convert(['-y', '-f', 'gif', '-ignore_loop', '1', '-i', path, '-t', '30',
+        '-vf', 'fps=20,scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2',
+        '-an', '-c:v', ...encoder, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output], 60_000);
+      return;
+    } catch (e) { log('warn', `gif: ${encoder[0]} failed`, e) }
+  }
+  throw new Error('Could not convert this GIF');
+}
+
+/** The loudness of a recording in 64 steps from 0 to 100, as WhatsApp draws it. */
+export async function waveform(path: string): Promise<Uint8Array> {
+  const pcm = await convert(['-i', path, '-vn', '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], 30_000);
+  const samples = Math.floor(pcm.length / 2);
+  if (samples < 64) throw new Error('recording too short');
+  const steps = Array.from({ length: 64 }, (_, i) => {
+    const [from, to] = [Math.floor(i * samples / 64), Math.floor((i + 1) * samples / 64)];
+    let sum = 0;
+    for (let n = from; n < to; n++) sum += Math.abs(pcm.readInt16LE(n * 2));
+    return sum / Math.max(1, to - from);
+  });
+  const top = Math.max(...steps, 1);
+  return Uint8Array.from(steps, s => Math.round(s / top * 100));
 }
 
 async function findDevices(ffmpeg: string): Promise<{ audio: InputSpec[]; video: InputSpec[] }> {

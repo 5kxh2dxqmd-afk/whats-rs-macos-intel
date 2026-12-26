@@ -192,6 +192,7 @@ impl App {
             }
             _ => {}
         }
+        if let Some((info, _)) = self.info_here() { out.extend(info.seen.iter().take(24).map(|s| s.id.clone())); }
         out.extend(self.side.me.clone());
         out
     }
@@ -578,7 +579,7 @@ fn lasts(seconds: i64) -> &'static str {
     match seconds { 0 => "Off", 86_400 => "24 hours", 604_800 => "7 days", 7_776_000 => "90 days", _ => "On" }
 }
 
-fn face(a: &App, size: f32) -> Element<'_> {
+pub fn face(a: &App, size: f32) -> Element<'_> {
     let name = a.side.account.as_ref().map_or("", |x| x.name.as_str());
     let me = a.side.me.as_deref().unwrap_or_default();
     avatar(a.p, me, name, size, a.side.portrait.as_ref().filter(|_| size > 60.0).or_else(|| a.avatar(me)))

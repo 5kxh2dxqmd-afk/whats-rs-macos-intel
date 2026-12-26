@@ -25,12 +25,14 @@ Plan a hike in a group chat, send a voice note, or find the address someone shar
 2. **Open the executable.** The app unpacks its own runtime on first launch. You can start chatting without installing Node.js.
 3. **Link your phone.** In WhatsApp, open **Linked devices → Link a device** and scan the QR code. You can also choose phone-number pairing in the desktop app.
 
-For voice notes and calls, install [FFmpeg and FFplay](https://ffmpeg.org/download.html) on your `PATH` with Opus audio and H.264 video support. These tools are separate from the download.
+Voice messages, videos and calls work without installing anything else: [FFmpeg](https://ffmpeg.org) is included in the download.
 
 ## Everyday conversations
 
 | | What you can do |
 | :--- | :--- |
+| **Text** | Write `*bold*`, `_italic_`, `~struck~`, code, lists and quotes, or select words for the format bar. Type `:laugh` to pick an emoji. |
+| **Read receipts** | Open **Message info** to see who received, read or played what you sent, and when. |
 | **Messages** | Quote a reply, edit your own text, react, forward, or mark a chat unread for later. |
 | **Groups** | Mention someone with `@`, pin the meeting point and see who wrote each message. |
 | **Media** | Share photos, videos and documents. Record a voice note and preview it before sending. |
@@ -110,7 +112,7 @@ The live check requests a QR code without pairing. The release check compares th
 | --- | --- |
 | `DAK_DATA` | Use a separate local profile for testing |
 | `DAK_BRIDGE` | Point development builds at a different `bridge.mjs` |
-| `FFMPEG_PATH` / `FFPLAY_PATH` | Override call media executables |
+| `FFMPEG_PATH` / `FFPLAY_PATH` | Use your own FFmpeg and FFplay instead of the included ones |
 
 The [Windows workflow](.github/workflows/windows.yml) builds and tests version tags. Stable `v*` tags trigger publication after those checks pass. Release candidates (`-rc.*`) are published as prereleases with reviewed notes.
 </details>

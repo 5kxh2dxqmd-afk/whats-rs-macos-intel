@@ -512,6 +512,84 @@ fn selecting_messages_acts_on_the_ticked_ones() {
 }
 
 #[test]
+fn a_typed_name_suggests_emoji_and_enter_takes_one() {
+    use iced::keyboard::{Key, Modifiers, key::Named};
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+    h.type_text("so :laugh");
+    assert_eq!(h.app().composer.emoji[0], "😂");
+    assert!(h.has_text("😂", Scope::Window));
+    h.take_commands();
+    h.press_enter();
+    assert_eq!(h.composer_text().trim_end(), "so 😂");
+    assert!(!h.take_commands().iter().any(|c| matches!(c, Command::Send { .. })), "taking an emoji does not send");
+    assert!(h.app().composer.emoji.is_empty());
+    h.type_text(" :laugh");
+    h.press(Key::Named(Named::ArrowRight), Modifiers::NONE);
+    let second = h.app().composer.emoji[1];
+    h.press(Key::Named(Named::Tab), Modifiers::NONE);
+    assert_eq!(h.composer_text().trim_end(), format!("so 😂 {second}"));
+    h.type_text(" :+1:");
+    assert_eq!(h.composer_text().trim_end(), format!("so 😂 {second} 👍"));
+    h.type_text(" at 10:30");
+    assert!(h.app().composer.emoji.is_empty());
+    h.press_enter();
+    assert!(h.take_commands().iter().any(|c| matches!(c, Command::Send { .. })));
+}
+
+#[test]
+fn escape_closes_the_emoji_row_and_keeps_the_words() {
+    use iced::keyboard::{Key, Modifiers, key::Named};
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+    h.type_text(":smi");
+    h.press(Key::Named(Named::Escape), Modifiers::NONE);
+    h.system(Message::Key(Shortcut::Escape));
+    assert!(h.app().composer.emoji.is_empty() && h.thread_chat().is_some());
+    h.type_text("x");
+    assert_eq!(h.composer_text().trim_end(), ":smix", "still writing");
+}
+
+#[test]
+fn selected_words_can_be_formatted() {
+    use iced::keyboard::{Key, Modifiers};
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+    h.type_text("hello");
+    let ctrl = |h: &mut Harness, k: &str| h.press(Key::Character(k.into()), Modifiers::CTRL);
+    ctrl(&mut h, "a");
+    assert!(h.app().selecting());
+    ctrl(&mut h, "b");
+    assert_eq!(h.composer_text().trim_end(), "*hello*");
+    ctrl(&mut h, "i");
+    assert_eq!(h.composer_text().trim_end(), "_*hello*_");
+    h.system(Message::Format(super::compose::Style::Quote));
+    assert_eq!(h.composer_text().trim_end(), "> _*hello*_");
+    h.system(Message::Format(super::compose::Style::Quote));
+    ctrl(&mut h, "i");
+    ctrl(&mut h, "b");
+    assert_eq!(h.composer_text().trim_end(), "hello");
+}
+
+#[test]
+fn message_info_opens_beside_the_chat_and_escape_closes_it() {
+    let mut h = Harness::new();
+    h.click_text("Aarav Short", Scope::List);
+    let id = h.app().thread.as_ref().unwrap().messages.iter().rev().find(|m| m.from_me && m.status >= 2).unwrap().id.clone();
+    let chat = h.thread_chat().unwrap().to_owned();
+    h.system(Message::Menu(Some(Menu::Message(id.clone()))));
+    h.click_text("Message info", Scope::Window);
+    assert!(h.app().menu.is_none());
+    assert!(h.has_text("Message info", Scope::Window) && h.has_text("Read", Scope::Window) && h.has_text("Delivered", Scope::Window), "{}", h.diagnostics());
+    let event: crate::protocol::Event = serde_json::from_str(&format!(r#"{{"event":"receipts","updates":[{{"chat":"{chat}","id":"{id}","person":"{chat}","delivered":{0},"read":{0}}}]}}"#, engine::now())).unwrap();
+    h.app_event(&event);
+    h.system(Message::Engine(Update::Changed { chats: false, in_chats: vec![chat], merged: vec![] }));
+    assert!(h.all_texts().iter().any(|s| s.starts_with("Today at")), "it is refreshed while open: {:?}", h.all_texts());
+    h.system(Message::Key(Shortcut::Escape));
+    assert!(h.app().info.is_none() && h.thread_chat().is_some());
+}
+
+#[test]
 fn searching_a_chat_scrolls_to_an_old_message() {
     let mut h = Harness::new();
     h.click_text("Meera Long", Scope::List);

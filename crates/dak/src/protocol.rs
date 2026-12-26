@@ -19,6 +19,8 @@ pub struct Media {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub seconds: Option<i64>,
+    /// The loudness of a voice message, base64.
+    pub waveform: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,6 +134,24 @@ pub struct StatusUpdate {
     pub status: u8,
 }
 
+/// When someone got, read or played one of our messages, in Unix seconds.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Receipt {
+    pub chat: String,
+    pub id: String,
+    pub person: String,
+    pub delivered: Option<i64>,
+    pub read: Option<i64>,
+    pub played: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Waveform {
+    pub chat: String,
+    pub id: String,
+    pub waveform: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
@@ -207,6 +227,7 @@ pub enum Event {
     Contacts { contacts: Vec<Contact> },
     Messages { messages: Vec<Message>, origin: Origin },
     Status { updates: Vec<StatusUpdate> },
+    Receipts { updates: Vec<Receipt> },
     Edit { chat: String, id: String, text: String, #[serde(default)] mentions: Option<Vec<Mention>> },
     Delete { chat: String, id: String },
     Reaction { chat: String, id: String, sender: String, emoji: String },
@@ -223,6 +244,8 @@ pub enum Event {
         previews: Vec<Preview>,
         #[serde(default)]
         mentions: Vec<MentionUpdate>,
+        #[serde(default)]
+        waveforms: Vec<Waveform>,
     },
     Members { chat: String, people: Vec<String> },
     Mark { chat: String, id: String, starred: Option<bool>, pinned: Option<bool>, #[serde(default)] gone: bool },
