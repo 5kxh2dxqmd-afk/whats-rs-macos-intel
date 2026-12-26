@@ -26,15 +26,20 @@ jobs:
         working-directory: bridge
       - run: npm test
         working-directory: bridge
-      - run: npm run test:live
+      - if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        run: npm run test:live
         working-directory: bridge
       - run: cargo test --locked
+      - run: ./packaging/ui-regression.ps1
       - run: ./packaging/package.ps1
       - run: ./packaging/smoke.ps1
+      - run: ./packaging/smoke.ps1 -Mcp
       - uses: actions/upload-artifact@v4
         with:
           name: whats-rs-windows-x64
-          path: dist/whats-rs.exe
+          path: |
+            dist/whats-rs.exe
+            dist/whats-rs.exe.sha256
           if-no-files-found: error
   release:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')
@@ -47,7 +52,7 @@ jobs:
         with:
           name: whats-rs-windows-x64
           path: dist
-      - run: gh release create "${{ github.ref_name }}" dist/whats-rs.exe --title "whats-rs ${{ github.ref_name }}" --generate-notes
+      - run: gh release create "${{ github.ref_name }}" dist/whats-rs.exe dist/whats-rs.exe.sha256 --title "whats-rs ${{ github.ref_name }}" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
