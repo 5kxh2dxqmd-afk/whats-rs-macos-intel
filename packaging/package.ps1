@@ -38,5 +38,9 @@ try {
 if (Test-Path dist) { Remove-Item -Recurse -Force dist }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item 'target\release\dak.exe' 'dist\whats-rs.exe'
+$hash = (Get-FileHash 'dist\whats-rs.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+$checksum = Join-Path (Get-Location) 'dist\whats-rs.exe.sha256'
+[System.IO.File]::WriteAllText($checksum, "$hash  whats-rs.exe`n", [System.Text.Encoding]::ASCII)
 $mb = (Get-Item 'dist\whats-rs.exe').Length / 1MB
 'Built dist\whats-rs.exe ({0:N1} MB)' -f $mb
+'Wrote dist\whats-rs.exe.sha256 ({0})' -f $hash
