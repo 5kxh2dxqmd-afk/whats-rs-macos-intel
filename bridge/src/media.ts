@@ -479,11 +479,14 @@ export class MediaSession {
       while (this.#previewPending.length >= FRAME_BYTES) {
         const frame = this.#previewPending.subarray(0, FRAME_BYTES);
         this.#previewPending = this.#previewPending.subarray(FRAME_BYTES);
-        if (this.#previewFrames++ % PREVIEW_EVERY === 0) {
+        if (this.#previewFrames++ % PREVIEW_EVERY === 0 && !encoder.stdin!.writableNeedDrain) {
           try { encoder.stdin!.write(frame); } catch {}
         }
       }
-      if (this.#previewPending.length > FRAME_BYTES * 2) this.#previewPending = Buffer.alloc(0);
+      if (this.#previewPending.length > FRAME_BYTES * 2) {
+        // Drop only whole frames so the remainder stays aligned with the next raw frame.
+        this.#previewPending = this.#previewPending.subarray(this.#previewPending.length - (this.#previewPending.length % FRAME_BYTES));
+      }
     });
     const player = createVideoPlayer({ behaviors: { noSubscriber: 'pause' } });
     player.on('error', error => this.#problem('video', error));
@@ -502,7 +505,7 @@ export class MediaSession {
   }
 
   disableVideo() {
-    this.#videoPlayer?.stop();
+    try { this.#videoPlayer?.stop(); } catch {}
     try { this.#videoSub?.unsubscribe(); } catch {}
     this.#videoSub = undefined;
     this.#videoPlayer = undefined;
@@ -597,7 +600,7 @@ export class MediaSession {
     try { speaker?.stdin?.destroy(); } catch {}
     this.#kill(speaker);
 
-    this.#videoPlayer?.stop();
+    try { this.#videoPlayer?.stop(); } catch {}
     try { this.#videoSub?.unsubscribe(); } catch {}
     this.#videoPlayer = undefined;
     this.#videoSub = undefined;
