@@ -103,16 +103,16 @@ class FakeMedia implements MediaLike {
   destroy() { this.destroyed = true }
 }
 
-function setup() {
+function setup(prepare?: (video: boolean) => Promise<MediaPlan>) {
   const manager = new FakeManager();
   const live: any[] = [];
   const media: FakeMedia[] = [];
-  let prepareCalls: boolean[] = [];
+  const prepareCalls: boolean[] = [];
   let prepareError: Error | undefined;
   const center = new CallCenter(manager as unknown as CallManagerLike, {
     emit: e => live.push(e),
     id: jid => jid === LID ? PN : jid,
-    prepare: async video => { prepareCalls.push(video); if (prepareError) throw prepareError; return PLAN; },
+    prepare: async video => { prepareCalls.push(video); if (prepareError) throw prepareError; return prepare ? prepare(video) : PLAN; },
     media: (call, _plan, onFrame) => {
       const m = new FakeMedia();
       media.push(m);
@@ -457,6 +457,109 @@ test('the call manager loads its WASM engine and hooks call stanzas', async () =
   await (manager as unknown as { ready: Promise<unknown> }).ready;
   await manager.destroy();
   assert.equal(sock.handler, undefined, 'destroying unhooks the call stanza handler');
+});
+
+test('concurrent place calls share the in-flight slot and only one starts', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { manager, center } = setup(async () => { await gate; return PLAN; });
+  const first = center.place({ chat: PN, video: false });
+  const second = center.place({ chat: PN, video: false });
+  await assert.rejects(second, /already in a call/);
+  release();
+  assert.deepEqual(await first, { id: 'C1' });
+  assert.equal(manager.places.length, 1);
+});
+
+test('concurrent place and joinLink cannot both start', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { manager, center } = setup(async () => { await gate; return PLAN; });
+  const placing = center.place({ chat: PN, video: false });
+  const joining = center.joinLink({ link: 'https://call.whatsapp.com/video/ABC123', video: false });
+  await assert.rejects(joining, /already in a call/);
+  release();
+  assert.deepEqual(await placing, { id: 'C1' });
+  assert.equal(manager.places.length, 1);
+  assert.equal(manager.joins.length, 0);
+});
+
+test('concurrent joinLink calls share the in-flight slot', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { manager, center } = setup(async () => { await gate; return PLAN; });
+  const first = center.joinLink({ link: 'https://call.whatsapp.com/video/ABC123', video: false });
+  const second = center.joinLink({ link: 'https://call.whatsapp.com/video/DEF456', video: false });
+  await assert.rejects(second, /already in a call/);
+  release();
+  assert.deepEqual(await first, { id: 'L1' });
+  assert.equal(manager.joins.length, 1);
+});
+
+test('destroy while place is preparing rejects without starting a call', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { manager, center, media } = setup(async () => { await gate; return PLAN; });
+  const placing = center.place({ chat: PN, video: false });
+  await center.destroy();
+  release();
+  await assert.rejects(placing, /not available/);
+  assert.equal(manager.places.length, 0);
+  assert.equal(media.length, 0);
+  assert.equal(manager.destroyed, true);
+});
+
+test('destroy while the manager is placing hangs up the returned call', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { manager, center, media } = setup();
+  const call = new FakeCall('C9');
+  manager.place = async (jid: string, options: any = {}) => {
+    manager.places.push({ jid, options });
+    await gate;
+    return call;
+  };
+  const placing = center.place({ chat: PN, video: false });
+  for (let i = 0; i < 5 && manager.places.length === 0; i++) await new Promise(resolve => setImmediate(resolve));
+  await center.destroy();
+  release();
+  await assert.rejects(placing, /not available/);
+  assert.equal(call.hangupCalls, 1);
+  assert.equal(media.length, 0);
+});
+
+test('destroy while joining a call link hangs up the returned call', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { manager, center, media } = setup();
+  const call = new FakeCall('L9', true);
+  manager.joinCallLink = async (link: string, options: any = {}) => {
+    manager.joins.push({ link, options });
+    await gate;
+    return call;
+  };
+  const joining = center.joinLink({ link: 'https://call.whatsapp.com/video/ABC123', video: false });
+  for (let i = 0; i < 5 && manager.joins.length === 0; i++) await new Promise(resolve => setImmediate(resolve));
+  await center.destroy();
+  release();
+  await assert.rejects(joining, /not available/);
+  assert.equal(call.hangupCalls, 1);
+  assert.equal(media.length, 0);
+});
+
+test('destroy hangs up active calls and tolerates hangup failures', async () => {
+  const { manager, center, media } = setup();
+  await center.place({ chat: PN, video: false });
+  await center.destroy();
+  assert.equal(manager.call.hangupCalls, 1);
+  assert.equal(media[0]!.destroyed, true);
+
+  const h = setup();
+  await h.center.place({ chat: PN, video: false });
+  h.manager.call.hangup = async () => { throw new Error('network gone'); };
+  await h.center.destroy();
+  assert.equal(h.manager.destroyed, true);
+  assert.equal(h.media[0]!.destroyed, true);
 });
 
 test('device parsing and media arguments target the chosen inputs', () => {
