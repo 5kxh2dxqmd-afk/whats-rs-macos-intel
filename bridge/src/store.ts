@@ -43,8 +43,25 @@ export class Store {
     this.#last = p('SELECT body FROM raw WHERE chat = ? ORDER BY ts DESC LIMIT 50');
   }
 
+  #tx = 0;
   transaction<T>(run: () => T): T {
+    if (this.#tx > 0) {
+      const savepoint = `sp_${this.#tx}`;
+      this.#db.exec(`SAVEPOINT ${savepoint}`);
+      this.#tx++;
+      try {
+        const out = run();
+        this.#db.exec(`RELEASE ${savepoint}`);
+        return out;
+      } catch (e) {
+        this.#db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+        throw e;
+      } finally {
+        this.#tx--;
+      }
+    }
     this.#db.exec('BEGIN IMMEDIATE');
+    this.#tx++;
     try {
       const out = run();
       this.#db.exec('COMMIT');
@@ -52,6 +69,8 @@ export class Store {
     } catch (e) {
       this.#db.exec('ROLLBACK');
       throw e;
+    } finally {
+      this.#tx--;
     }
   }
 
@@ -120,9 +139,11 @@ export class Store {
 
   /** Returns true when this mapping is new. */
   putAlias(lid: string, pn: string): boolean {
-    const moved = Number(this.#putAlias.run(lid, pn).changes) > 0;
-    if (moved) for (const table of ['raw', 'expiry']) this.#db.prepare(`UPDATE OR REPLACE ${table} SET chat = ? WHERE chat = ?`).run(pn, lid);
-    return moved;
+    return this.transaction(() => {
+      const moved = Number(this.#putAlias.run(lid, pn).changes) > 0;
+      if (moved) for (const table of ['raw', 'expiry', 'deadlines']) this.#db.prepare(`UPDATE OR REPLACE ${table} SET chat = ? WHERE chat = ?`).run(pn, lid);
+      return moved;
+    });
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
