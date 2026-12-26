@@ -107,6 +107,21 @@ fn a_crash_while_sending_loses_nothing_and_repeats_the_same_id() {
 }
 
 #[test]
+fn an_unconfirmed_message_is_sent_again_while_connected() {
+    let mut r = rig("silent");
+    r.open();
+    r.send("important");
+    r.settles("important", 2);
+    r.send("refused");
+    r.settles("refused", 0);
+    r.stop();
+    let sent = r.calls("send");
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0]["id"], sent[1]["id"]);
+    assert_eq!(r.calls("hello").len(), 1, "the bridge was not restarted");
+}
+
+#[test]
 fn a_voice_note_retries_as_ptt_with_the_same_id_after_a_crash() {
     let mut r = rig("crash");
     r.open();

@@ -35,7 +35,16 @@ class FakeSocket extends EventEmitter {
     this.keys.critical_unblock_low = { version: 8 };
     this.emit('contacts.upsert', [{ id: PEER, name: 'Meera Saved' }]);
   }
-  async sendMessage(...a: any[]) { this.calls.push(['send', ...a]); return { key: {}, messageTimestamp: 1 } }
+  ws = new EventEmitter();
+  /** What WhatsApp's server says to each message: its confirmation, an error code, or nothing. */
+  server: 'ok' | 'silent' | string = 'ok';
+  confirm(id: string, error?: string) { this.ws.emit('CB:ack,class:message', { tag: 'ack', attrs: { id, class: 'message', from: PEER, ...(error ? { error } : {}) } }) }
+  async sendMessage(...a: any[]) {
+    this.calls.push(['send', ...a]);
+    const id = a[2]?.messageId;
+    if (id && this.server !== 'silent') this.confirm(id, this.server === 'ok' ? undefined : this.server);
+    return { key: {}, messageTimestamp: 1 };
+  }
   async chatModify(...a: any[]) { this.calls.push(['modify', ...a]) }
   async fetchBlocklist() { this.emit('blocklist.set', { blocklist: [OTHER] }); return [OTHER] }
   async updateBlockStatus(...a: any[]) { this.calls.push(['block', ...a]) }
@@ -99,6 +108,45 @@ test('editing uses the original key and only commits after acceptance', async ()
   sock.sendMessage = async () => { throw new Error('rejected') };
   await assert.rejects(wa.edit({ chat: PEER, id: 'mine', text: 'late' }), /rejected/);
   assert.deepEqual(drain(), []);
+});
+
+test('a message counts as sent only once the server confirms it', async () => {
+  sock.server = 'silent';
+  let state = 'waiting';
+  const sending = wa.send({ chat: PEER, id: 'A1', text: 'hi' }).then(() => { state = 'sent' });
+  await new Promise(r => setTimeout(r, 20));
+  sock.confirm('another');
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(state, 'waiting', 'written to the socket is not enough');
+  sock.confirm('A1');
+  await sending;
+  assert.equal(state, 'sent');
+});
+
+test('a message lost with the connection stays queued, and a refused one fails', async () => {
+  sock.server = 'silent';
+  // The app keeps a message queued for these words; see `temporary` in engine.rs.
+  const lost = assert.rejects(wa.send({ chat: PEER, id: 'A2', text: 'hi' }), /Connection/);
+  await new Promise(r => setTimeout(r, 5));
+  sock.emit('connection.update', { connection: 'close' });
+  await lost;
+  wa.confirmWithin = 10;
+  await assert.rejects(wa.send({ chat: PEER, id: 'A2', text: 'hi' }), /timed out/);
+  wa.confirmWithin = 30_000;
+  const proven = wa.send({ chat: PEER, id: 'A2', text: 'hi' });
+  await new Promise(r => setTimeout(r, 5));
+  sock.emit('message-receipt.update', [{ key: { remoteJid: PEER, id: 'A2', fromMe: true }, receipt: { userJid: PEER, receiptTimestamp: 5 } }]);
+  await proven;
+  sock.server = '463';
+  await assert.rejects(wa.send({ chat: PEER, id: 'A3', text: 'hi' }), e => /refused.*463/.test(String(e)) && !/offline|Connection|[Tt]imed [Oo]ut/.test(String(e)));
+});
+
+test('only messages the app queued are reported as waiting', async () => {
+  drain();
+  await wa.send({ chat: PEER, id: 'Q1', text: 'hi' });
+  const own = (id: string) => ({ key: { remoteJid: PEER, id, fromMe: true }, status: 1, messageTimestamp: 5, message: { conversation: 'hi' } });
+  sock.emit('messages.upsert', { type: 'append', messages: [own('Q1'), own('forwarded')] });
+  assert.deepEqual(drain().find(e => e.event === 'messages').messages.map((m: any) => m.status), [1, 2]);
 });
 
 test('only selected current participants receive mention metadata', async () => {

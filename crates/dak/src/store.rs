@@ -1066,7 +1066,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
         }
         Event::Status { updates } => {
             // Ticks only move forward; a late "delivered" must not undo "read".
-            let mut q = tx.prepare_cached("UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2 AND from_me AND ((?3 = 0 AND status <= 1) OR ?3 > status)")?;
+            // The server can still refuse a message that left this computer.
+            let mut q = tx.prepare_cached("UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2 AND from_me AND ((?3 = 0 AND status <= 2) OR ?3 > status)")?;
             for u in updates {
                 if q.execute(params![u.chat, u.id, u.status])? > 0 {
                     out.touch(&u.chat);

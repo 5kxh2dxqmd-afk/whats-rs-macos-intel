@@ -44,6 +44,10 @@ test('the socket offers every function the bridge calls', () => {
   assert.equal(sock.getStatus(), 'idle');
 });
 
+test('Baileys itself listens to the server confirmations we wait for', () => {
+  assert.equal((sock.ws as unknown as NodeJS.EventEmitter).listenerCount('CB:ack,class:message'), 2);
+});
+
 test('a live text message', () => {
   receive(msg('A1', { conversation: 'कल मिलते हैं 🙌' }));
   assert.deepEqual(out(), [{ event: 'messages', origin: 'live', messages: [{ id: 'A1', chat: PN, sender: PN, senderName: 'Meera', fromMe: false, ts: 1_700_000_000, kind: 'text', text: 'कल मिलते हैं 🙌', status: 3 }] }]);

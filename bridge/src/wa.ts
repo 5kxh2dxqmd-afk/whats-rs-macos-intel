@@ -246,6 +246,8 @@ export class WhatsApp {
         this.#store.push({ event: 'chats', chats: [{ id: chat, name: business }] });
       }
       if (!chat || !dto) continue;
+      // "Waiting" is only for what the app queued; it would send anything else again.
+      if (dto.fromMe && dto.status === 1 && !this.#queued.has(dto.id)) dto.status = 2;
       const ttl = body(m.message)?.context?.expiration;
       if (ttl && ttl > 0 && dto.ts > 0) {
         this.#store.scheduleExpiry(chat, dto.id, dto.ts + ttl);
@@ -394,6 +396,7 @@ export class WhatsApp {
     const oldCalls = this.#calls;
     this.#calls = undefined;
     if (oldCalls) void oldCalls.destroy().catch(e => log('warn', 'closing old calls', e));
+    this.#unconfirmable();
     this.#sock = sock;
     if (sock.user?.id) this.#me = sock.user.id;
     // A real Baileys socket can carry calls. Minimal stand-ins in tests may not.
@@ -431,6 +434,7 @@ export class WhatsApp {
         sock.fetchBlocklist().catch(e => log('warn', 'loading blocked contacts', e));
         this.#backfill().catch(e => log('warn', 'reading stored messages', e));
       } else if (u.connection === 'close') {
+        this.#unconfirmable();
         this.#presence.clear();
         this.#presenceSent.clear();
         this.#watchedAt.clear();
@@ -489,6 +493,8 @@ export class WhatsApp {
       for (const { key, update } of list) {
         const chat = this.#chatOf(key);
         if (!chat || !key.id) continue;
+        // A receipt proves the server has it, even if its confirmation got lost.
+        if (key.fromMe && (update.status ?? 0) >= 2) this.#settle(key.id);
         if (update.status != null) updates.push({ chat, id: key.id, status: status(update.status) });
         if (update.starred != null) this.#store.push({ event: 'mark', chat, id: key.id, starred: update.starred });
         const edited = normalizeMessageContent(update.message)?.editedMessage?.message ?? update.message?.editedMessage?.message;
@@ -511,6 +517,7 @@ export class WhatsApp {
       const updates = list.flatMap(({ key, receipt }) => {
         const chat = this.#chatOf(key);
         if (!chat || !key.id || !key.fromMe) return [];
+        this.#settle(key.id);
         const seen = this.#receipt(chat, key.id, receipt);
         if (seen) receipts.push(seen);
         // A group's ticks wait for everyone, which the app counts from the receipts.
@@ -537,6 +544,10 @@ export class WhatsApp {
     // chatstate only ends typing and never changes online/last-seen by itself.
     const rawWs = (sock as unknown as { ws?: { on?: (event: string, fn: (node: BinaryNode) => void) => void } }).ws;
     if (rawWs && typeof rawWs.on === 'function') {
+      rawWs.on('CB:ack,class:message', ({ attrs }) => {
+        if (this.#sock !== sock) return;
+        this.#settle(attrs?.id, attrs?.error ? new Error(`WhatsApp refused the message (${attrs.error})`) : undefined);
+      });
       for (const [event, chatstate] of [['CB:presence', false], ['CB:chatstate', true]] as const) {
         rawWs.on(event, node => {
           if (this.#sock !== sock) return;
@@ -773,9 +784,46 @@ export class WhatsApp {
     return seconds ? { ephemeralExpiration: seconds } : {};
   }
 
+  /** Messages the app queued. It marks them sent itself, once `send` answers. */
+  #queued = new Set<string>();
+  /** On their way, but not yet confirmed by WhatsApp's server. */
+  #unconfirmed = new Map<string, (failure?: Error) => void>();
+  /** How long the server may take to confirm. The app then sends again with the same id. */
+  confirmWithin = 30_000;
+
+  /** Answers once the server has the message, not merely when it left this computer. */
   async #deliver(chat: string, id: string, content: AnyMessageContent, options: object = {}, fresh = false) {
+    const sock = this.#live();
+    this.#queued.add(id);
+    // Listening starts first: the confirmation can arrive before the write returns.
+    const confirmed = new Promise<Error | undefined>(resolve => this.#unconfirmed.set(id, resolve));
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const written = await this.#write(sock, chat, id, content, options, fresh);
+      timer = setTimeout(() => this.#settle(id, new Error('timed out waiting for WhatsApp to confirm')), this.confirmWithin);
+      const failure = await confirmed;
+      if (failure) {
+        log('warn', 'a message was not confirmed', failure);
+        throw failure;
+      }
+      return written;
+    } finally {
+      clearTimeout(timer);
+      this.#unconfirmed.delete(id);
+    }
+  }
+
+  #settle(id: string | null | undefined, failure?: Error) {
+    if (id) this.#unconfirmed.get(id)?.(failure);
+  }
+
+  #unconfirmable() {
+    for (const id of [...this.#unconfirmed.keys()]) this.#settle(id, new Error('Connection closed before WhatsApp confirmed'));
+  }
+
+  async #write(sock: WASocket, chat: string, id: string, content: AnyMessageContent, options: object, fresh: boolean) {
     const lasting = this.#lasting(chat, fresh);
-    const sent = await this.#live().sendMessage(chat, content, { messageId: id, ...lasting, ...options });
+    const sent = await sock.sendMessage(chat, content, { messageId: id, ...lasting, ...options });
     if (!sent) throw new Error('not sent');
     if (lasting.ephemeralExpiration) {
       this.#store.scheduleExpiry(chat, id, (num(sent.messageTimestamp as never) || Math.floor(Date.now()/1000)) + lasting.ephemeralExpiration);
@@ -1522,6 +1570,7 @@ export class WhatsApp {
       await this.#opening?.catch(e => log('warn', 'opening session', e));
       await this.#forgetting?.catch(e => log('warn', 'forgetting session', e));
       const [sock, auth, calls] = [this.#sock, this.#auth, this.#calls];
+      this.#unconfirmable();
       this.#sock = undefined;
       this.#auth = undefined;
       this.#calls = undefined;

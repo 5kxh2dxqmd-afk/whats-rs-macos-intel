@@ -186,6 +186,8 @@ struct Engine {
     reading: HashSet<String>,
     changes: Changes,
     flush_at: Option<Instant>,
+    /// When to try again what could not be sent although the connection stayed up.
+    pump_at: Option<Instant>,
     start_at: Option<Instant>,
     backoff: Duration,
     /// True between a live call event that is not ended and its ended event (or a lost bridge).
@@ -236,7 +238,7 @@ pub fn run(config: Config, store: Store, ui: UnboundedSender<Update>, commands: 
     let backoff = config.first_backoff;
     let engine = Engine {
         config, store, ui, bridge: None, asked: HashMap::new(), next: 1, link: Link::Connecting, busy: HashSet::new(), reading: HashSet::new(),
-        changes: Changes::default(), flush_at: None, start_at: Some(Instant::now()), backoff, calling: false,
+        changes: Changes::default(), flush_at: None, pump_at: None, start_at: Some(Instant::now()), backoff, calling: false,
     };
     runtime.block_on(engine.main(commands));
 }
@@ -272,6 +274,7 @@ impl Engine {
                 },
                 _ = at(self.start_at) => { self.start_at = None; self.spawn(); }
                 _ = at(self.flush_at) => self.flush(),
+                _ = at(self.pump_at) => self.pump(),
                 _ = at(deadline) => if self.expire() { self.lost("stopped responding").await },
                 _ = ping.tick() => if self.bridge.is_some() { self.ask("ack", json!({ "seq": 0 }), Asked::Ping, self.config.patience) },
             }
@@ -565,7 +568,9 @@ impl Engine {
             // Stays queued when the connection was the problem; `pump` sends it again.
             Asked::Send { chat, id } => {
                 self.busy.remove(&chat);
-                if !temporary(e) {
+                if temporary(e) {
+                    if self.link == Link::Open { self.pump_at.get_or_insert(Instant::now() + self.config.patience / 3); }
+                } else {
                     let saved = self.store.set_status(&chat, &id, 0);
                     self.stored(saved);
                     self.touch(&chat);
@@ -649,6 +654,7 @@ impl Engine {
 
     /// Sends what is waiting, one at a time per chat to keep the order.
     fn pump(&mut self) {
+        self.pump_at = None;
         if self.link != Link::Open {
             return;
         }

@@ -20,6 +20,8 @@ createInterface({ input: process.stdin }).on('line', l => {
   if (method === 'connect') { say({ id, ok: null }); return say({ event: 'connection', state: 'open', user: { id: 'me@s.whatsapp.net' } }) }
   if (method === 'send' || method === 'sendFile') {
     if (mode === 'crash' && first) process.exit(1);
+    if (mode === 'silent' && !globalThis.asked) { globalThis.asked = true; return say({ id, error: 'timed out waiting for WhatsApp to confirm' }) }
+    if (params.text === 'refused') return say({ id, error: 'WhatsApp refused the message (463)' });
     if (params.text === 'bad') return say({ id, error: 'not-acceptable' });
     return say({ id, ok: { ts: 1 } });
   }
