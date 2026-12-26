@@ -335,6 +335,41 @@ test('close is shared and waits for an in-flight unlink cleanup', async () => {
   assert.deepEqual(sessionFiles(), []);
 });
 
+test('unlink resets learned business names and the default disappearing timer', async () => {
+  const s = attach();
+  (s as any).updateDefaultDisappearingMode = async () => {};
+  await wa.setTimer({ seconds: 86400 });
+  const businessMessage = () => ({
+    key: { remoteJid: PEER, id: 'BIZ1', fromMe: false },
+    message: { conversation: 'hello' },
+    messageTimestamp: 10,
+    verifiedBizName: 'Synthetic Business',
+  });
+  s.emit('messages.upsert', { messages: [businessMessage()], type: 'notify' });
+  await tick();
+  assert.ok(store.pending(0).some(e => e.event === 'chats' && e.chats[0]?.name === 'Synthetic Business'));
+
+  s.emit('connection.update', closeUpdate(401, 'logged out', 'server'));
+  await until(() => live.some(e => e.state === 'unlinked'));
+  live.length = 0;
+
+  const next = attach();
+  Object.assign(next, {
+    updateDefaultDisappearingMode: async () => {},
+    fetchPrivacySettings: async () => ({}),
+    fetchDisappearingDuration: async () => undefined,
+    getUsername: async () => ({ username: 'synthetic' }),
+    executeUSyncQuery: async () => ({ list: [], sideList: [] }),
+  });
+  next.emit('messages.upsert', { messages: [businessMessage()], type: 'notify' });
+  await tick();
+  assert.ok(
+    store.pending(0).some(e => e.event === 'chats' && e.chats[0]?.name === 'Synthetic Business'),
+    'a business name learned before unlink is emitted again for the fresh session',
+  );
+  assert.equal((await wa.account()).timer, 0);
+});
+
 test('a group fetch that finishes after unlink cannot write into the wiped store', async () => {
   const s = attach();
   const gate = deferred();

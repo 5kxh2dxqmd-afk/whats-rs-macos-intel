@@ -80,7 +80,7 @@ export class WhatsApp {
   #photoGen = 0;
   #photoInflight = new Map<string, Promise<{ path: string | null }>>();
   #photoActive = 0;
-  #photoWaiters: (() => void)[] = [];
+  #photoWaiters: ((granted: boolean) => void)[] = [];
   #business = new Map<string, string>();
   /** When each chat's presence was last requested, so periodic refreshes re-subscribe. */
   #watchedAt = new Map<string, number>();
@@ -703,6 +703,9 @@ export class WhatsApp {
     this.#me = undefined;
     this.#groups.clear();
     this.#reactions.clear();
+    this.#business.clear();
+    this.#invalidating.clear();
+    this.#timer = 0;
     const photos = this.#resetProfilePhotos();
     const done = (async () => {
       await calls?.destroy().catch(e => log('warn', 'closing calls', e));
@@ -1149,11 +1152,19 @@ export class WhatsApp {
     if (gen !== this.#photoGen) return { path: null };
     // Only the one being looked at is kept.
     const dir = this.#photoDir();
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    for (const old of await readdir(dir)) if (old.startsWith('full-')) await rm(join(dir, old), { force: true });
-    const path = join(dir, `full-${randomBytes(8).toString('hex')}${ext}`);
-    await writeFile(path, bytes, { mode: 0o600 });
-    return { path };
+    return this.#photoLocked(async () => {
+      if (gen !== this.#photoGen) return { path: null };
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      for (const old of await readdir(dir)) if (old.startsWith('full-')) await rm(join(dir, old), { force: true });
+      if (gen !== this.#photoGen) return { path: null };
+      const path = join(dir, `full-${randomBytes(8).toString('hex')}${ext}`);
+      await writeFile(path, bytes, { mode: 0o600 });
+      if (gen !== this.#photoGen) {
+        await rm(path, { force: true }).catch(() => {});
+        return { path: null };
+      }
+      return { path };
+    });
   }
 
   // Serialize invalidation with disk writes. A lookup started before the
@@ -1441,26 +1452,25 @@ export class WhatsApp {
     if (remaining <= 0) return false;
     return new Promise<boolean>(resolve => {
       let settled = false;
-      const grant = () => {
+      let timer!: ReturnType<typeof setTimeout>;
+      const settle = (granted: boolean) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(true);
+        resolve(granted);
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        const i = this.#photoWaiters.indexOf(grant);
+      timer = setTimeout(() => {
+        const i = this.#photoWaiters.indexOf(settle);
         if (i >= 0) this.#photoWaiters.splice(i, 1);
-        resolve(false);
+        settle(false);
       }, remaining);
-      this.#photoWaiters.push(grant);
+      this.#photoWaiters.push(settle);
     });
   }
 
   #releasePhotoSlot() {
     const next = this.#photoWaiters.shift();
-    if (next) next();
+    if (next) next(true);
     else this.#photoActive = Math.max(0, this.#photoActive - 1);
   }
 
@@ -1474,6 +1484,8 @@ export class WhatsApp {
     this.#photoAborts.clear();
     this.#photoInflight.clear();
     this.#photoCache = { entries: {} };
+    const waiters = this.#photoWaiters.splice(0);
+    for (const settle of waiters) settle(false);
     return this.#photoLocked(async () => {
       try { await rm(this.#photoDir(), { recursive: true, force: true }); }
       catch { log('warn', 'clearing profile photos'); }
