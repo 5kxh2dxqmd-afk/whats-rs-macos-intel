@@ -7,10 +7,20 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tiny_skia::Transform;
 
 use std::cell::RefCell;
-use std::collections::hash_map;
 use std::fs;
 use std::panic;
 use std::sync::Arc;
+
+/// Upper bounds for parsed SVG trees and cached SVG rasters.
+const MAX_TREES: usize = 256;
+const MAX_RASTER_ENTRIES: usize = 128;
+const MAX_RASTER_BYTES: usize = 64 * 1024 * 1024;
+
+fn pixmap_bytes(size: Size<u32>) -> usize {
+    (size.width as usize)
+        .saturating_mul(size.height as usize)
+        .saturating_mul(4)
+}
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -89,6 +99,7 @@ struct Cache {
     tree_hits: FxHashSet<u64>,
     rasters: FxHashMap<RasterKey, (tiny_skia::Pixmap, bool)>,
     raster_hits: FxHashSet<RasterKey>,
+    raster_bytes: usize,
     fontdb: Option<Arc<usvg::fontdb::Database>>,
 }
 
@@ -111,16 +122,12 @@ impl Cache {
             self.fontdb = Some(Arc::new(fontdb));
         }
 
-        let options = usvg::Options {
-            fontdb: self
-                .fontdb
-                .as_ref()
-                .expect("fontdb must be initialized")
-                .clone(),
-            ..usvg::Options::default()
-        };
+        if !self.trees.contains_key(&id) {
+            let options = usvg::Options {
+                fontdb: self.fontdb.as_ref()?.clone(),
+                ..usvg::Options::default()
+            };
 
-        if let hash_map::Entry::Vacant(entry) = self.trees.entry(id) {
             let svg = match handle.data() {
                 Data::Path(path) => {
                     fs::read_to_string(path).ok().and_then(|contents| {
@@ -132,11 +139,26 @@ impl Cache {
                 }
             };
 
-            let _ = entry.insert(svg);
+            self.make_tree_room();
+            let _ = self.trees.insert(id, svg);
         }
 
         let _ = self.tree_hits.insert(id);
-        self.trees.get(&id).unwrap().as_ref()
+        self.trees.get(&id).and_then(Option::as_ref)
+    }
+
+    fn make_tree_room(&mut self) {
+        while self.trees.len() >= MAX_TREES {
+            let hit = self
+                .trees
+                .keys()
+                .find(|id| !self.tree_hits.contains(id))
+                .copied();
+            let victim =
+                hit.or_else(|| self.trees.keys().next().copied());
+            let Some(victim) = victim else { break };
+            let _ = self.trees.remove(&victim);
+        }
     }
 
     fn viewport_dimensions(&mut self, handle: &Handle) -> Option<Size<u32>> {
@@ -155,6 +177,9 @@ impl Cache {
         if size.width == 0 || size.height == 0 {
             return None;
         }
+        if pixmap_bytes(size) > MAX_RASTER_BYTES {
+            return None;
+        }
 
         let key = RasterKey {
             id: handle.id(),
@@ -162,7 +187,6 @@ impl Cache {
             size,
         };
 
-        #[allow(clippy::map_entry)]
         if !self.rasters.contains_key(&key) {
             let tree = self.load(handle)?;
 
@@ -225,11 +249,38 @@ impl Cache {
             }
 
             let opaque = fast::is_opaque(&image);
-            let _ = self.rasters.insert(key, (image, opaque));
+            let bytes = pixmap_bytes(Size::new(image.width(), image.height()));
+            self.make_raster_room(bytes);
+            if let Some((old, _)) = self.rasters.insert(key, (image, opaque)) {
+                self.raster_bytes = self.raster_bytes.saturating_sub(pixmap_bytes(
+                    Size::new(old.width(), old.height()),
+                ));
+            }
+            self.raster_bytes = self.raster_bytes.saturating_add(bytes);
         }
 
         let _ = self.raster_hits.insert(key);
         self.rasters.get(&key).map(|(image, opaque)| (image.as_ref(), *opaque))
+    }
+
+    fn make_raster_room(&mut self, incoming: usize) {
+        while self.rasters.len() >= MAX_RASTER_ENTRIES
+            || self.raster_bytes.saturating_add(incoming) > MAX_RASTER_BYTES
+        {
+            let hit = self
+                .rasters
+                .keys()
+                .find(|key| !self.raster_hits.contains(key))
+                .copied();
+            let victim =
+                hit.or_else(|| self.rasters.keys().next().copied());
+            let Some(victim) = victim else { break };
+            if let Some((old, _)) = self.rasters.remove(&victim) {
+                self.raster_bytes = self.raster_bytes.saturating_sub(pixmap_bytes(
+                    Size::new(old.width(), old.height()),
+                ));
+            }
+        }
     }
 
     fn trim(&mut self) {
@@ -246,6 +297,11 @@ impl Cache {
 
         self.tree_hits.clear();
         self.raster_hits.clear();
+        self.raster_bytes = self
+            .rasters
+            .values()
+            .map(|(image, _)| pixmap_bytes(Size::new(image.width(), image.height())))
+            .sum();
     }
 }
 
@@ -256,5 +312,75 @@ impl std::fmt::Debug for Cache {
             .field("rasters", &self.rasters)
             .field("raster_hits", &self.raster_hits)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svg(index: usize) -> Handle {
+        let source = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\">\
+             <rect width=\"1\" height=\"1\" fill=\"red\"/><!--{index}--></svg>"
+        );
+        Handle::from_memory(source.into_bytes())
+    }
+
+    #[test]
+    fn raster_cache_respects_entry_limit() {
+        let mut cache = Cache::default();
+
+        for i in 0..(MAX_RASTER_ENTRIES + 5) {
+            let handle = svg(i);
+            assert!(
+                cache.draw(&handle, None, Size::new(1, 1)).is_some(),
+                "draw {i}"
+            );
+        }
+
+        assert!(cache.rasters.len() <= MAX_RASTER_ENTRIES);
+        assert!(cache.raster_bytes <= MAX_RASTER_BYTES);
+        assert_eq!(
+            cache.raster_bytes,
+            cache
+                .rasters
+                .values()
+                .map(|(image, _)| pixmap_bytes(Size::new(image.width(), image.height())))
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn raster_cache_rejects_oversized_targets_and_evicts_for_bytes() {
+        let mut cache = Cache::default();
+        let handle = svg(0);
+
+        assert!(cache.draw(&handle, None, Size::new(1, 1)).is_some());
+        assert_eq!(cache.raster_bytes, 4);
+
+        let huge = Size::new(MAX_RASTER_BYTES as u32 / 4 + 1, 1);
+        assert!(cache.draw(&handle, None, huge).is_none());
+        assert_eq!(cache.rasters.len(), 1);
+        assert_eq!(cache.raster_bytes, 4);
+
+        cache.make_raster_room(MAX_RASTER_BYTES);
+        assert!(cache.rasters.is_empty());
+        assert_eq!(cache.raster_bytes, 0);
+    }
+
+    #[test]
+    fn tree_cache_respects_entry_limit() {
+        let mut cache = Cache::default();
+
+        for i in 0..(MAX_TREES + 5) {
+            let handle = svg(i);
+            assert!(
+                cache.viewport_dimensions(&handle).is_some(),
+                "load {i}"
+            );
+        }
+
+        assert!(cache.trees.len() <= MAX_TREES);
     }
 }

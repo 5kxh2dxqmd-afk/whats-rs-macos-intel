@@ -6,6 +6,24 @@ use crate::graphics;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::hash_map;
+use std::sync::Arc;
+
+/// Upper bounds for cached scaled pictures.
+const MAX_SCALED_ENTRIES: usize = 64;
+const MAX_SCALED_BYTES: usize = 64 * 1024 * 1024;
+
+fn pixmap_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
+}
+
+fn unreadable_pixels() -> raster::Error {
+    raster::Error::Invalid(Arc::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "image pixels could not be read",
+    )))
+}
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -130,10 +148,11 @@ struct Cut {
 struct Cache {
     /// Frames since the last trim.
     frames: u32,
-    entries: FxHashMap<raster::Id, Option<Entry>>,
+    entries: FxHashMap<raster::Id, Result<Entry, raster::Error>>,
     hits: FxHashSet<raster::Id>,
     scaled: FxHashMap<(raster::Id, Cut), (tiny_skia::Pixmap, bool)>,
     scaled_hits: FxHashSet<(raster::Id, Cut)>,
+    scaled_bytes: usize,
 }
 
 impl Cache {
@@ -147,6 +166,10 @@ impl Cache {
         let size = cut.size;
 
         if !self.scaled.contains_key(&key) {
+            let bytes = pixmap_bytes(size.width, size.height);
+            if bytes > MAX_SCALED_BYTES {
+                return None;
+            }
             let image = self.allocate(handle).ok()?;
             let mut scaled = tiny_skia::Pixmap::new(size.width, size.height)?;
             scaled.draw_pixmap(
@@ -180,12 +203,72 @@ impl Cache {
                 scaled.apply_mask(&mask);
             }
             let opaque = fast::is_opaque(&scaled);
-            let _ = self.scaled.insert(key, (scaled, opaque));
+            self.make_scaled_room(bytes);
+            if let Some((old, _)) = self.scaled.insert(key, (scaled, opaque)) {
+                self.scaled_bytes = self.scaled_bytes.saturating_sub(pixmap_bytes(
+                    old.width(),
+                    old.height(),
+                ));
+            }
+            self.scaled_bytes = self.scaled_bytes.saturating_add(bytes);
         }
 
         let _ = self.hits.insert(key.0);
         let _ = self.scaled_hits.insert(key);
         self.scaled.get(&key).map(|(image, opaque)| (image.as_ref(), *opaque))
+    }
+
+    fn make_scaled_room(&mut self, incoming: usize) {
+        while self.scaled.len() >= MAX_SCALED_ENTRIES
+            || self.scaled_bytes.saturating_add(incoming) > MAX_SCALED_BYTES
+        {
+            let hit = self
+                .scaled
+                .keys()
+                .find(|key| !self.scaled_hits.contains(key))
+                .copied();
+            let victim = hit.or_else(|| self.scaled.keys().next().copied());
+            let Some(victim) = victim else { break };
+            if let Some((old, _)) = self.scaled.remove(&victim) {
+                self.scaled_bytes = self
+                    .scaled_bytes
+                    .saturating_sub(pixmap_bytes(old.width(), old.height()));
+            }
+        }
+    }
+
+    fn decode(
+        image: graphics::image::Buffer,
+    ) -> Result<Entry, raster::Error> {
+        let width = image.width();
+        let height = image.height();
+        if width == 0 || height == 0 {
+            return Err(raster::Error::Empty);
+        }
+
+        let len = usize::try_from(width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .ok_or(raster::Error::OutOfMemory)?;
+
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(len)
+            .map_err(|_| raster::Error::OutOfMemory)?;
+
+        for pixel in image.pixels() {
+            let [r, g, b, a] = pixel.0;
+
+            buffer.push(bytemuck::cast(
+                tiny_skia::ColorU8::from_rgba(b, g, r, a).premultiply(),
+            ));
+        }
+
+        Ok(Entry { width, height, pixels: buffer })
     }
 
     pub fn allocate(
@@ -195,53 +278,28 @@ impl Cache {
         let id = handle.id();
 
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(id) {
-            let image = match graphics::image::load(handle) {
-                Ok(image) => image,
-                Err(error) => {
-                    let _ = entry.insert(None);
-
-                    return Err(error);
-                }
-            };
-
-            if image.width() == 0 || image.height() == 0 {
-                return Err(raster::Error::Empty);
+            let loaded =
+                graphics::image::load(handle).and_then(Self::decode);
+            let error = loaded.as_ref().err().cloned();
+            let _ = entry.insert(loaded);
+            if let Some(error) = error {
+                return Err(error);
             }
-
-            let mut buffer =
-                vec![0u32; image.width() as usize * image.height() as usize];
-
-            for (i, pixel) in image.pixels().enumerate() {
-                let [r, g, b, a] = pixel.0;
-
-                buffer[i] = bytemuck::cast(
-                    tiny_skia::ColorU8::from_rgba(b, g, r, a).premultiply(),
-                );
-            }
-
-            let _ = entry.insert(Some(Entry {
-                width: image.width(),
-                height: image.height(),
-                pixels: buffer,
-            }));
         }
 
         let _ = self.hits.insert(id);
 
-        Ok(self
-            .entries
-            .get(&id)
-            .unwrap()
-            .as_ref()
-            .map(|entry| {
-                tiny_skia::PixmapRef::from_bytes(
-                    bytemuck::cast_slice(&entry.pixels),
-                    entry.width,
-                    entry.height,
-                )
-                .expect("Build pixmap from image bytes")
-            })
-            .expect("Image should be allocated"))
+        let entry =
+            self.entries.get(&id).ok_or_else(unreadable_pixels)?;
+        match entry {
+            Ok(entry) => tiny_skia::PixmapRef::from_bytes(
+                bytemuck::cast_slice(&entry.pixels),
+                entry.width,
+                entry.height,
+            )
+            .ok_or_else(unreadable_pixels),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     fn trim(&mut self) {
@@ -259,6 +317,11 @@ impl Cache {
         self.hits.clear();
         self.scaled.retain(|key, _| self.scaled_hits.contains(key));
         self.scaled_hits.clear();
+        self.scaled_bytes = self
+            .scaled
+            .values()
+            .map(|(image, _)| pixmap_bytes(image.width(), image.height()))
+            .sum();
     }
 }
 
@@ -267,4 +330,85 @@ struct Entry {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::image as raster;
+
+    fn cut(at: i32) -> Cut {
+        Cut {
+            size: Size::new(1, 1),
+            whole: Size::new(1, 1),
+            at: (at, 0),
+            radius: [0; 4],
+        }
+    }
+
+    #[test]
+    fn failed_allocations_return_errors_on_every_frame() {
+        let mut cache = Cache::default();
+        let handle = raster::Handle::from_bytes(vec![0, 1, 2, 3]);
+
+        assert!(cache.allocate(&handle).is_err());
+        assert!(matches!(cache.entries.get(&handle.id()), Some(Err(_))));
+
+        for _ in 0..4 {
+            assert!(cache.allocate(&handle).is_err());
+        }
+    }
+
+    #[test]
+    fn scaled_cache_respects_entry_limit() {
+        let mut cache = Cache::default();
+        let handle =
+            raster::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+
+        for i in 0..(MAX_SCALED_ENTRIES as i32 + 5) {
+            assert!(
+                cache
+                    .scaled(&handle, cut(i), raster::FilterMethod::Linear)
+                    .is_some()
+            );
+        }
+
+        assert!(cache.scaled.len() <= MAX_SCALED_ENTRIES);
+        assert!(cache.scaled_bytes <= MAX_SCALED_BYTES);
+        assert_eq!(
+            cache.scaled_bytes,
+            cache
+                .scaled
+                .values()
+                .map(|(image, _)| pixmap_bytes(image.width(), image.height()))
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn scaled_cache_rejects_oversized_entries_and_evicts_for_bytes() {
+        let mut cache = Cache::default();
+        let handle =
+            raster::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+
+        let huge = Cut {
+            size: Size::new(MAX_SCALED_BYTES as u32 / 4 + 1, 1),
+            whole: Size::new(1, 1),
+            at: (0, 0),
+            radius: [0; 4],
+        };
+        assert!(
+            cache
+                .scaled(&handle, huge, raster::FilterMethod::Linear)
+                .is_none()
+        );
+        assert!(cache.scaled.is_empty());
+
+        assert!(cache.scaled(&handle, cut(0), raster::FilterMethod::Linear).is_some());
+        assert_eq!(cache.scaled_bytes, 4);
+
+        cache.make_scaled_room(MAX_SCALED_BYTES);
+        assert!(cache.scaled.is_empty());
+        assert_eq!(cache.scaled_bytes, 0);
+    }
 }
