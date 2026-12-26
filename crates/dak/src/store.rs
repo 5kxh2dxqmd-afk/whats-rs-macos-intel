@@ -183,6 +183,7 @@ fn like(text: &str) -> String { format!("%{}%", text.replace('\\', "\\\\").repla
 /// Looks through everything, away from the store so that nothing waits for it.
 pub fn search(path: &Path, text: &str) -> Result<Hits> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA busy_timeout = 5000;")?;
     let find = like(text);
     let digits: String = text.chars().filter(char::is_ascii_digit).collect();
     let number_like = if digits.len() > 3 { like(&digits) } else { "-".into() };
@@ -738,7 +739,8 @@ impl Store {
     /// What `flag` would change, as it is now.
     pub fn flag(&self, chat: &str, flag: Flag) -> Result<Flag> {
         if matches!(flag, Flag::Reminder(_)) {
-            return self.db.query_row("SELECT unread = -1 FROM chats WHERE id = ?", [chat], |r| Ok(Flag::Reminder(r.get(0)?)));
+            let reminder: Option<bool> = self.db.query_row("SELECT unread = -1 FROM chats WHERE id = ?", [chat], |r| r.get(0)).optional()?;
+            return Ok(Flag::Reminder(reminder.unwrap_or(false)));
         }
         let row = self.db.query_row("SELECT pinned, archived, muted_until FROM chats WHERE id = ?", [chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         let (pinned, archived, until) = row.unwrap_or_default();
@@ -1238,6 +1240,28 @@ mod tests {
         s.set_flag(A, Flag::Reminder(false)).unwrap();
         assert_eq!(s.mark_read(A).unwrap(), 1);
         assert_eq!(s.receipts().unwrap()[0].1, ["2"]);
+    }
+
+    #[test]
+    fn reminder_flag_on_missing_chat_is_false() {
+        let (_d, s) = store();
+        assert_eq!(s.flag(A, Flag::Reminder(true)).unwrap(), Flag::Reminder(false));
+        assert_eq!(s.flag(A, Flag::Reminder(false)).unwrap(), Flag::Reminder(false));
+    }
+
+    #[test]
+    fn search_waits_for_a_busy_database() {
+        use std::time::Duration;
+        let (dir, s) = store();
+        let path = dir.path().join("t.db");
+        drop(s);
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;").unwrap();
+        let search_path = path.clone();
+        let searching = std::thread::spawn(move || search(&search_path, "hello"));
+        std::thread::sleep(Duration::from_millis(200));
+        blocker.execute_batch("COMMIT;").unwrap();
+        assert!(searching.join().unwrap().is_ok());
     }
 
     #[test]
