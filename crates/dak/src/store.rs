@@ -431,9 +431,11 @@ impl Store {
         effects(&tx, event, now, &mut changes)?;
         tx.execute("INSERT INTO meta VALUES ('seq', ?) ON CONFLICT DO UPDATE SET value = excluded.value", [seq.to_string()])?;
         tx.commit()?;
-        if let Some(root) = self.path().and_then(|db| db.parent().map(Path::to_path_buf)) {
-            for path in removed {
-                remove_owned_file(&root, Path::new(&path));
+        if !removed.is_empty() && let Some(root) = self.path().and_then(|db| db.parent().map(Path::to_path_buf)) {
+            // The same file can have been sent twice.
+            let kept: HashSet<String> = self.db.prepare("SELECT path FROM messages WHERE path IS NOT NULL")?.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+            for path in removed.iter().filter(|p| !kept.contains(*p)) {
+                remove_owned_file(&root, Path::new(path));
             }
         }
         Ok(changes)
@@ -1406,6 +1408,9 @@ mod tests {
         let gone_media = make("media/gone.jpg");
         let chat_gone_voice = make("voice/group.ogg");
         let deleted_media = make("media/deleted.jpg");
+        let shared = make("media/shared.jpg");
+        insert(A, "m7", &shared);
+        insert(G, "g2", &shared);
         let outside = make("selected.jpg");
         let escaped = root.join("media").join("..").join("selected.jpg");
         insert(A, "m1", &gone_media);
@@ -1423,9 +1428,11 @@ mod tests {
         s.apply(3, &event(&format!(r#"{{"event":"chatCleared","chat":"{A}"}}"#)), 0).unwrap();
         assert!(!cleared_media.exists());
         assert!(!cleared_voice.exists());
+        assert!(shared.exists(), "another message still shows this file");
         assert!(outside.exists(), "the original attachment selected by the user is kept");
         s.apply(4, &event(&format!(r#"{{"event":"chatGone","chat":"{G}"}}"#)), 0).unwrap();
         assert!(!chat_gone_voice.exists());
+        assert!(!shared.exists());
     }
 
     #[test]

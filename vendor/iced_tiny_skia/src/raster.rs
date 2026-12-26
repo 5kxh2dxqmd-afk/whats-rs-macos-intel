@@ -8,8 +8,9 @@ use std::cell::RefCell;
 use std::collections::hash_map;
 use std::sync::Arc;
 
-/// Upper bounds for cached scaled pictures.
-const MAX_SCALED_ENTRIES: usize = 64;
+/// Upper bounds for cached scaled pictures. More must fit than one window shows:
+/// otherwise every frame scales them again.
+const MAX_SCALED_ENTRIES: usize = 512;
 const MAX_SCALED_BYTES: usize = 64 * 1024 * 1024;
 
 fn pixmap_bytes(width: u32, height: u32) -> usize {

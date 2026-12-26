@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 /// Upper bounds for parsed SVG trees and cached SVG rasters.
 const MAX_TREES: usize = 256;
-const MAX_RASTER_ENTRIES: usize = 128;
+const MAX_RASTER_ENTRIES: usize = 512;
 const MAX_RASTER_BYTES: usize = 64 * 1024 * 1024;
 
 fn pixmap_bytes(size: Size<u32>) -> usize {
