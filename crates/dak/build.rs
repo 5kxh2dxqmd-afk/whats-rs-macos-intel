@@ -41,7 +41,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
         res.set("ProductName", "whats-rs");
-        res.set("FileDescription", "whats-rs - a native desktop client for WhatsApp");
+        res.set("FileDescription", "whats-rs - an unofficial desktop client");
         res.set("OriginalFilename", "whats-rs.exe");
         res.set("LegalCopyright", "Copyright (c) 2026 Parth Khandelwal");
         let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();

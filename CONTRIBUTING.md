@@ -1,5 +1,7 @@
 # Contributing to whats-rs
 
+whats-rs is an unofficial client for personal use; read the [disclaimer](README.md#disclaimer). Features for bulk or automated messaging, scraping or watching people will not be accepted, nor will ways around view-once or other privacy settings.
+
 Start with an [open issue](https://github.com/parthkhxndelwal/whats-rs/issues) or a [good first issue](https://github.com/parthkhxndelwal/whats-rs/labels/good%20first%20issue). For a larger change, comment with the workflow you want to support and how you’ll verify it. The issue’s acceptance criteria describe the expected behavior; mark any remaining gaps in your PR.
 
 ## Local setup

@@ -1483,7 +1483,7 @@ pub(super) fn list(a: &App) -> Element<'_> {
                 ..iced::widget::button::Style::default()
             }
         });
-    let wordmark = column![title("WhatsApp", p.accent), tiny("by whats-rs", p.ink_muted)].spacing(0);
+    let wordmark = column![title("whats-rs", p.accent), tiny("Unofficial client", p.ink_muted)].spacing(0);
     let header = row![
         wordmark,
         container(meta(if a.notice == Notice::Connecting { "Connecting…" } else { "" }, p.ink_muted)).width(Fill).padding(pad(5.0, 0.0, 0.0, 6.0)),

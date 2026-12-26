@@ -1,12 +1,13 @@
 <div align="center">
   <img src="crates/dak/assets/icon.svg" width="88" alt="">
   <h1>whats-rs</h1>
-  <p><strong>WhatsApp for Windows, built in Rust.</strong><br>
+  <p><strong>An unofficial, independent desktop client that works with WhatsApp.</strong><br>
+  Built in Rust for Windows. Not affiliated with WhatsApp or Meta.<br>
   One executable. Searchable local history. Light and dark themes.</p>
 
   [![Windows](https://github.com/parthkhxndelwal/whats-rs/actions/workflows/windows.yml/badge.svg)](https://github.com/parthkhxndelwal/whats-rs/actions/workflows/windows.yml)
   [![Windows x64](https://img.shields.io/badge/Windows-x64-1674d1)](#get-started)
-  [![Release candidate](https://img.shields.io/badge/1.0.0-RC1-ecac31)](docs/DESKTOP-V1.md)
+  [![Release candidate](https://img.shields.io/badge/1.0.0-RC2-ecac31)](docs/DESKTOP-V1.md)
   [![License: MIT](https://img.shields.io/badge/license-MIT-21c063)](LICENSE)
 
   **[Windows releases](https://github.com/parthkhxndelwal/whats-rs/releases) · [Get started](#get-started) · [Build from source](#build-from-source) · [Contribute](#contribute)**
@@ -17,7 +18,16 @@
 Plan a hike in a group chat, send a voice note, or find the address someone shared last month. **whats-rs** runs as a native Windows app. It keeps synced conversations on your PC so you can search them offline.
 
 > [!WARNING]
-> **Unofficial, unsigned release candidate.** WhatsApp may restrict accounts using third-party clients. Use a spare account while testing. [See what still needs verification](docs/DESKTOP-V1.md).
+> **Unofficial, unsigned release candidate.** This is not an official WhatsApp app. WhatsApp's terms restrict unofficial clients, and it may limit or ban accounts that use them. Use a spare account and decide for yourself whether to accept that risk. Read the [disclaimer](#disclaimer) first. [See what still needs verification](docs/DESKTOP-V1.md).
+
+## What this project is for
+
+whats-rs is a free, open source, non-commercial project to learn how far a small native interface can go, and to let people use **their own** account and read **their own** messages on their own PC.
+
+- **You link it yourself.** It connects as a linked device that you approve on your phone and can remove there at any time.
+- **It is for personal conversations.** It has no features for bulk or scheduled messages, scraping, or watching other people, and changes that add them will not be accepted.
+- **It respects what senders chose.** View-once messages stay on the phone.
+- **It goes by its own name.** Please do not present this project, or a fork of it, as an official WhatsApp or Meta product.
 
 ## Get started
 
@@ -119,14 +129,28 @@ The [Windows workflow](.github/workflows/windows.yml) builds and tests version t
 
 ## Contribute
 
-New here? Pick a [good first issue](https://github.com/parthkhxndelwal/whats-rs/labels/good%20first%20issue) or browse the [WhatsApp Web parity backlog](https://github.com/parthkhxndelwal/whats-rs/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22whatsapp-web-parity%22). The [contributor guide](CONTRIBUTING.md) maps the code and test commands. For vulnerabilities, use [private security reporting](SECURITY.md).
+New here? Pick a [good first issue](https://github.com/parthkhxndelwal/whats-rs/labels/good%20first%20issue) or browse the [feature backlog](https://github.com/parthkhxndelwal/whats-rs/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22whatsapp-web-parity%22). The [contributor guide](CONTRIBUTING.md) maps the code and test commands. For vulnerabilities, use [private security reporting](SECURITY.md).
 
 [Report a bug](https://github.com/parthkhxndelwal/whats-rs/issues) with your Windows version, steps to reproduce and a fictional example. Keep personal logs, phone numbers, QR codes and session files private.
 
 For a pull request, run the checks above. Mirror bridge contract changes in [Rust](crates/dak/src/protocol.rs) and add a regression test. For visual changes, include [demo screenshots](docs/screenshots/README.md).
 
+## Disclaimer
+
+> This project is not affiliated, associated, authorized, endorsed by, or in any way officially connected with WhatsApp, Meta Platforms, Inc., or any of their subsidiaries or affiliates. The official WhatsApp website is [whatsapp.com](https://www.whatsapp.com). "WhatsApp" as well as related names, marks, emblems and images are registered trademarks of their respective owners. They are used here only to say what this software works with.
+>
+> The maintainers of whats-rs do not in any way condone the use of this application in practices that violate the [Terms of Service of WhatsApp](https://www.whatsapp.com/legal/terms-of-service). You are responsible for how you use it, for following those terms and the laws that apply to you, and for anything that happens to your account.
+>
+> Use at your own discretion. Do not spam people with this. We discourage any stalkerware, bulk or automated messaging usage.
+
+The software is provided "as is", without warranty of any kind, and its authors are not liable for claims or damages arising from it, as set out in the [MIT License](LICENSE).
+
+The connection to WhatsApp is made by [Baileys](https://github.com/WhiskeySockets/Baileys), a separate open source project. This disclaimer is based on theirs. Its maintainers are not responsible for whats-rs.
+
+**Rights holders:** if something here concerns you, please [open an issue](https://github.com/parthkhxndelwal/whats-rs/issues) or use [private reporting](https://github.com/parthkhxndelwal/whats-rs/security/advisories/new) for anything confidential. Reports are taken seriously and will be looked at promptly.
+
 ## License and credits
 
 [MIT](LICENSE) © 2026 Parth Khandelwal · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Roboto](crates/dak/assets/fonts/OFL.txt)
 
-whats-rs is an independent project. WhatsApp and Meta have no affiliation with it and do not endorse it. WhatsApp is a trademark of Meta Platforms, Inc.
+The MIT License covers this project's code. It grants no rights to the names, trademarks or artwork of others.

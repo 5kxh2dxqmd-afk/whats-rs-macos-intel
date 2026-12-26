@@ -24,7 +24,7 @@ fn boots_linked_offline_with_synthetic_chats() {
 
     // Two chats have unread messages (1 + 2), so the window title says (2).
     assert_eq!(h.title(), "(2) whats-rs");
-    assert!(h.has_text("WhatsApp", Scope::Window) && h.has_text("by whats-rs", Scope::Window));
+    assert!(h.has_text("whats-rs", Scope::Window) && h.has_text("Unofficial client", Scope::Window) && !h.has_text("WhatsApp", Scope::Window));
     assert!(h.thread_chat().is_none(), "no chat should be open at boot");
     assert!(h.has_text("Aarav Short", Scope::List));
     assert!(h.has_text("Meera Long", Scope::List));

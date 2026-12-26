@@ -3,7 +3,7 @@ name = "dak"
 version = "1.0.0-rc.2"
 edition = "2024"
 license = "MIT"
-description = "A small, fast desktop client for WhatsApp"
+description = "An unofficial, independent desktop client that works with WhatsApp"
 
 [features]
 preview = []
