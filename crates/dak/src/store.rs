@@ -416,18 +416,17 @@ impl Store {
         if seq <= done {
             return Ok(changes);
         }
-        let removed: Option<String> = if let Event::Delete {chat,id} = event {
-            tx.query_row("SELECT path FROM messages WHERE chat=? AND id=? AND path IS NOT NULL",
-                [chat,id], |r| r.get(0)).optional()?
-        } else { None };
+        let removed = match event {
+            Event::Delete { chat, id } | Event::Mark { chat, id, gone: true, .. } => message_paths(&tx, chat, Some(id))?,
+            Event::ChatGone { chat } | Event::ChatCleared { chat } => message_paths(&tx, chat, None)?,
+            _ => Vec::new(),
+        };
         effects(&tx, event, now, &mut changes)?;
         tx.execute("INSERT INTO meta VALUES ('seq', ?) ON CONFLICT DO UPDATE SET value = excluded.value", [seq.to_string()])?;
         tx.commit()?;
-        if let Some(path) = removed && let Some(db) = self.path() && let Some(root) = db.parent() {
-            // Never delete the original of an attachment the user selected.
-            let path = Path::new(&path);
-            if [root.join("media"), root.join("voice")].iter().any(|dir| path.parent() == Some(dir.as_path())) {
-                let _ = std::fs::remove_file(path);
+        if let Some(root) = self.path().and_then(|db| db.parent().map(Path::to_path_buf)) {
+            for path in removed {
+                remove_owned_file(&root, Path::new(&path));
             }
         }
         Ok(changes)
@@ -969,6 +968,23 @@ fn set_mentions(tx: &Transaction, chat: &str, id: &str, list: &[MentionRef]) -> 
     Ok(())
 }
 
+fn message_paths(tx: &Transaction, chat: &str, id: Option<&str>) -> Result<Vec<String>> {
+    if let Some(id) = id {
+        return Ok(tx.query_row("SELECT path FROM messages WHERE chat=? AND id=? AND path IS NOT NULL", [chat, id], |r| r.get(0)).optional()?.into_iter().collect());
+    }
+    tx.prepare("SELECT path FROM messages WHERE chat=? AND path IS NOT NULL")?.query_map([chat], |r| r.get(0))?.collect()
+}
+
+/// Removes cached media only when its canonical parent is this profile's media or voice directory.
+fn remove_owned_file(root: &Path, path: &Path) {
+    let Some(name) = path.file_name() else { return };
+    let Some(parent) = path.parent() else { return };
+    let Ok(parent) = parent.canonicalize() else { return };
+    if ["media", "voice"].iter().any(|dir| root.join(dir).canonicalize().is_ok_and(|dir| dir == parent)) {
+        let _ = std::fs::remove_file(parent.join(name));
+    }
+}
+
 fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Result<()> {
     match event {
         Event::Chats { chats } => {
@@ -1360,6 +1376,49 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         blocker.execute_batch("COMMIT;").unwrap();
         assert!(searching.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn removing_chats_and_messages_deletes_only_owned_media_files() {
+        let (dir, mut s) = store();
+        let root = dir.path();
+        let make = |rel: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"synthetic").unwrap();
+            path
+        };
+        let insert = |chat: &str, id: &str, path: &Path| {
+            s.db.execute(
+                "INSERT INTO messages (chat, id, from_me, ts, kind, text, status, path) VALUES (?1, ?2, 0, 1, 'image', '', 3, ?3)",
+                rusqlite::params![chat, id, path.to_string_lossy()],
+            ).unwrap();
+        };
+        let cleared_media = make("media/cleared.jpg");
+        let cleared_voice = make("voice/cleared.ogg");
+        let gone_media = make("media/gone.jpg");
+        let chat_gone_voice = make("voice/group.ogg");
+        let deleted_media = make("media/deleted.jpg");
+        let outside = make("selected.jpg");
+        let escaped = root.join("media").join("..").join("selected.jpg");
+        insert(A, "m1", &gone_media);
+        insert(A, "m2", &cleared_media);
+        insert(A, "m3", &cleared_voice);
+        insert(A, "m4", &outside);
+        insert(A, "m5", &escaped);
+        insert(A, "m6", &deleted_media);
+        insert(G, "g1", &chat_gone_voice);
+
+        s.apply(1, &event(&format!(r#"{{"event":"mark","chat":"{A}","id":"m1","gone":true}}"#)), 0).unwrap();
+        assert!(!gone_media.exists());
+        s.apply(2, &event(&format!(r#"{{"event":"delete","chat":"{A}","id":"m6"}}"#)), 0).unwrap();
+        assert!(!deleted_media.exists());
+        s.apply(3, &event(&format!(r#"{{"event":"chatCleared","chat":"{A}"}}"#)), 0).unwrap();
+        assert!(!cleared_media.exists());
+        assert!(!cleared_voice.exists());
+        assert!(outside.exists(), "the original attachment selected by the user is kept");
+        s.apply(4, &event(&format!(r#"{{"event":"chatGone","chat":"{G}"}}"#)), 0).unwrap();
+        assert!(!chat_gone_voice.exists());
     }
 
     #[test]
