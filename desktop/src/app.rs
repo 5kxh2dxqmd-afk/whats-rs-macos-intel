@@ -639,6 +639,7 @@ pub struct App {
     settings_dirty: bool,
     last_settings_save: Instant,
     preview_proxy_startup_blocked: bool,
+    pub(crate) preview_access: Option<crate::backend::PreviewAccess>,
     pub roster: AccountRoster,
     pub accounts: Vec<Account>,
     pub active: usize,
@@ -1003,6 +1004,9 @@ pub struct App {
 
     pub page: Page,
     pub dialog: Option<Dialog>,
+    /// Absent while checking, or the result of preparing the local clear.
+    pub(crate) local_clear: Option<Option<crate::backend::LocalClearBoundary>>,
+    local_clear_sequence: u64,
     /// Places visited in this window, for the mouse's back and forward
     /// buttons. Cleared when the account on screen changes.
     nav_history: History,
@@ -2025,6 +2029,7 @@ impl App {
             locale,
             settings_dirty: theme_shown,
             preview_proxy_startup_blocked: false,
+            preview_access: None,
             last_settings_save: Instant::now(),
             files: fastframe_file::Writer::new(),
             clipboard_reader: ClipboardReader::default(),
@@ -2195,6 +2200,8 @@ impl App {
             scroll_route: ScrollRoute::default(),
             page: Page::Chats,
             dialog: None,
+            local_clear: None,
+            local_clear_sequence: 0,
             nav_history: History::default(),
             forward_search: String::new(),
             forward_recipients: Vec::new(),
@@ -2603,6 +2610,9 @@ impl App {
 
     /// Drops App-owned pointers into the previous account's chats and media.
     fn clear_account_ui(&mut self) {
+        if let Some(session) = &mut self.preview_access {
+            session.revoke();
+        }
         self.invalidate_composer_undo();
         self.picture_reopen = None;
         self.gif_request = self.gif_request.wrapping_add(1);
@@ -6086,6 +6096,17 @@ impl App {
                     self.reload_lists();
                 }
             }
+            Event::LocalClearPrepared {
+                chat,
+                request,
+                boundary,
+            } => {
+                if matches!(&self.dialog, Some(Dialog::ConfirmClearChat(id)) if *id == chat)
+                    && request == self.local_clear_sequence
+                {
+                    self.local_clear = Some(boundary);
+                }
+            }
             Event::ChatCleared {
                 chat,
                 through,
@@ -9387,9 +9408,29 @@ impl App {
         }
     }
 
+    pub fn start_preview_access(&mut self, output: std::fs::File) -> std::io::Result<()> {
+        self.preview_access = Some(crate::backend::PreviewAccess::start(
+            output, self.dirs.state.join("preview-access.jsonl"), self.waker.clone(),
+        )?);
+        Ok(())
+    }
+
+    fn poll_preview_access(&mut self) {
+        if let Some(mut session) = self.preview_access.take() {
+            let permitted = !self.app_lock.is_locked() && self.is_connected()
+                && !self.preview_proxy_startup_blocked && !self.adding_account;
+            if session.poll(&self.backend, permitted) {
+                self.preview_access = Some(session);
+            }
+        }
+    }
+
     /// A lock cancels exports for every account, including those off screen.
     fn sync_chat_export_permission(&mut self) {
         let allowed = !self.app_lock.is_locked();
+        if !allowed && let Some(session) = &mut self.preview_access {
+            session.revoke();
+        }
         for account in &mut self.accounts {
             if account.chat_export_allowed_sent != Some(allowed) {
                 account.backend.send(Command::SetChatExportAllowed(allowed));
@@ -11692,9 +11733,14 @@ impl App {
             // The chat leaves the list once the phone confirmed, through
             // `Event::ChatRemoved`.
             Action::DeleteChat(chat) => self.backend.send(Command::DeleteChat(chat)),
-            // The messages go once the phone confirmed, through
-            // `Event::ChatCleared`; the chat stays either way.
-            Action::ClearChat(chat) => self.backend.send(Command::ClearChat(chat)),
+            Action::ClearChat(chat) => {
+                if matches!(&self.dialog, Some(Dialog::ConfirmClearChat(id)) if *id == chat)
+                    && self.dialog_allowed(&Dialog::ConfirmClearChat(chat.clone()))
+                    && let Some(Some(boundary)) = self.local_clear.take()
+                {
+                    self.backend.send(Command::ClearChatLocal { chat, boundary });
+                }
+            }
             // A card goes only to the chat on screen, which may have closed
             // between the click and here.
             Action::PickContact(contact) => {
@@ -11791,6 +11837,14 @@ impl App {
                 }
                 self.cancel_contact_dialog_request();
                 self.clear_chat_lock_entry();
+                self.local_clear = None;
+                if let Dialog::ConfirmClearChat(chat) = &dialog {
+                    self.local_clear_sequence = self.local_clear_sequence.wrapping_add(1);
+                    self.backend.send(Command::PrepareLocalClear {
+                        chat: chat.clone(),
+                        request: self.local_clear_sequence,
+                    });
+                }
                 if dialog == Dialog::BlockedContacts {
                     self.backend.send(Command::FetchBlocklist);
                 }
@@ -11850,6 +11904,7 @@ impl App {
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
+                self.local_clear = None;
                 if matches!(self.dialog, Some(Dialog::ExportChat { .. }))
                     && self.chat_export.is_some()
                 {
@@ -13489,6 +13544,7 @@ impl App {
             ctx.request_repaint_after(wait);
         }
         self.sync_chat_export_permission();
+        self.poll_preview_access();
         self.sync_prefetch();
         self.hold_media();
         self.follow_receipts();
@@ -26771,7 +26827,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cleared_chat_keeps_its_row_until_the_phone_confirmed_it() {
+    fn local_clear_keeps_the_chat_until_the_archive_confirms_it() {
         let mut app = app();
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
@@ -26788,19 +26844,36 @@ mod tests {
         app.search_hits.push(message(other, "m2", 100));
 
         let ctx = egui::Context::default();
+        app.apply(Action::ShowDialog(Dialog::ConfirmClearChat(chat.into())), &ctx);
+        let request = app.local_clear_sequence;
+        app.apply(Action::ClearChat(chat.into()), &ctx);
+        let boundary = crate::backend::LocalClearBoundary {
+            through: 100,
+            messages: vec![("m1".into(), 100)],
+        };
+        app.apply_backend_event(
+            Event::LocalClearPrepared {
+                chat: chat.into(),
+                request,
+                boundary: Some(boundary.clone()),
+            },
+            true,
+        );
         app.apply(Action::ClearChat(chat.into()), &ctx);
 
-        // Nothing changes here until the phone has cleared the chat too.
+        // Nothing changes here until the archive reports the local clear.
         assert!(app.chat(chat).is_some());
         assert_eq!(
             app.conversations.get(chat).map(|open| open.messages.len()),
             Some(1)
         );
         assert!(app.drafts.contains_key(chat));
-        assert!(
-            std::iter::from_fn(|| commands.try_recv().ok())
-                .any(|command| matches!(command, Command::ClearChat(id) if id == chat))
-        );
+        let submitted: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(matches!(
+            submitted.as_slice(),
+            [Command::PrepareLocalClear { chat: target, .. }, Command::ClearChatLocal { chat: cleared, boundary: sent }]
+                if target == chat && cleared == chat && *sent == boundary
+        ));
 
         let (backend, events) = Backend::detached();
         app.backend = backend;

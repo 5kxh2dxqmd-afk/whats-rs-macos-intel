@@ -4,7 +4,7 @@
 use super::*;
 use crate::calls::{
     self, AudioDevice, CallOutcome, CallPhase, CallUpdate, CameraDevice, DeviceKind, DeviceList,
-    GroupCall, LostDevice,
+    GroupCall, LostDevice, Participant,
 };
 use crate::model::{CALL_ENTRY_PREFIX, CALL_LINK_CHAT, CallDirection, Content, Message};
 use crate::settings::DevicePreferences;
@@ -15,6 +15,15 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Instant as CallInstant;
+
+mod history;
+
+pub(super) fn persist(
+    archive: &Archive,
+    value: &Value,
+) -> crate::archive::Result<Option<Vec<Event>>> {
+    history::persist(archive, value)
+}
 
 const CALL_LOG_SESSION: u64 = 0;
 const RECENT_CALLS: usize = 64;
@@ -39,6 +48,7 @@ struct LiveCall {
     stop: Option<Stop>,
     timestamp: i64,
     preferred: DevicePreferences,
+    joined_peak: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +66,7 @@ impl LiveCall {
             stop: None,
             timestamp: now(),
             preferred: DevicePreferences::default(),
+            joined_peak: None,
         }
     }
 
@@ -487,6 +498,7 @@ fn update_call(w: &mut Worker<'_>, info: &Value) {
     call.id.get_or_insert_with(|| id.to_owned());
     let previous = call.update.clone();
     apply_info(&mut call.update, info, phase, group);
+    apply_roster(call, info, w.me.as_deref());
     apply_devices(call, info);
     if phase == CallPhase::Ended {
         let call = w.calling.current.take().unwrap();
@@ -519,6 +531,9 @@ fn apply_info(update: &mut CallUpdate, info: &Value, phase: CallPhase, group: bo
     if let Some(muted) = info["speakerMuted"].as_bool() {
         update.speaker_muted = muted;
     }
+    if let Some(remote) = info["remoteVideo"].as_bool() {
+        update.remote_video = remote && !group;
+    }
     update.video_requested = info["upgrade"] == true;
     if group && update.group.is_none() {
         update.group = Some(GroupCall::default());
@@ -533,6 +548,44 @@ fn apply_info(update: &mut CallUpdate, info: &Value, phase: CallPhase, group: bo
     }
     if phase == CallPhase::Ended {
         end(update, info["reason"].as_str());
+    }
+}
+
+fn apply_roster(call: &mut LiveCall, info: &Value, me: Option<&str>) {
+    let Some(group) = &mut call.update.group else {
+        return;
+    };
+    call.update.remote_video = false;
+    if let Some(caller) = info["caller"].as_str() {
+        group.caller = Some(caller.to_owned());
+    }
+    let Some(people) = info["participants"].as_array() else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    group.participants = people
+        .iter()
+        .filter_map(|person| {
+            let id = person["id"].as_str()?;
+            if Some(id) == me
+                || !matches!(ChatKind::from_id(id), ChatKind::Direct)
+                || !seen.insert(id)
+            {
+                return None;
+            }
+            let joined = person["joined"] == true;
+            Some(Participant {
+                id: id.to_owned(),
+                joined,
+                video: joined && person["video"] == true,
+            })
+        })
+        .collect();
+    if call.update.started.is_some() {
+        let others = group.joined().count() as u32;
+        if others > 0 {
+            call.joined_peak = Some(call.joined_peak.unwrap_or(0).max(others + 1));
+        }
     }
 }
 
@@ -652,8 +705,12 @@ fn file_call(w: &Worker<'_>, call: &LiveCall) -> crate::archive::Result<()> {
         return Ok(());
     }
     let from_me = update.direction == CallDirection::Outgoing;
-    let id = format!("{CALL_ENTRY_PREFIX}{id}");
-    if w.archive.message(chat, &id)?.is_some() {
+    let local_id = format!("{CALL_ENTRY_PREFIX}{id}");
+    if w.archive.message(chat, &local_id)?.is_some()
+        || w.archive
+            .message(chat, id)?
+            .is_some_and(|row| matches!(row.content, Content::Call { .. }))
+    {
         return Ok(());
     }
     if !link {
@@ -667,9 +724,18 @@ fn file_call(w: &Worker<'_>, call: &LiveCall) -> crate::archive::Result<()> {
             .ensure_chat(chat, crate::model::phone_of(chat).unwrap_or(chat))?;
     }
     let message = Message {
-        id,
+        id: local_id,
         chat: chat.to_owned(),
-        sender: if from_me { me } else { chat }.to_owned(),
+        sender: if from_me {
+            me
+        } else {
+            update
+                .group
+                .as_ref()
+                .and_then(|group| group.caller.as_deref())
+                .unwrap_or(chat)
+        }
+        .to_owned(),
         sender_name: None,
         from_me,
         timestamp: call.timestamp,
@@ -681,7 +747,7 @@ fn file_call(w: &Worker<'_>, call: &LiveCall) -> crate::archive::Result<()> {
                 .started
                 .map_or(0, |started| started.elapsed().as_secs()),
             group: update.group.is_some(),
-            participants: None,
+            participants: call.joined_peak,
         },
         status: Delivery::None,
         delivered_at: None,
@@ -723,10 +789,27 @@ fn video_frame(w: &mut Worker<'_>, value: &Value) {
         Some("remote") => false,
         _ => return,
     };
+    let from = if local {
+        None
+    } else if let Some(group) = &call.update.group {
+        let Some(sender) = value["from"].as_str().filter(|sender| {
+            group
+                .participants
+                .iter()
+                .any(|person| person.id == *sender && person.video)
+        }) else {
+            return;
+        };
+        Some(sender.to_owned())
+    } else if value["from"].is_null() {
+        None
+    } else {
+        return;
+    };
     let Some(frame) = value["jpeg"].as_str().and_then(decode_frame).map(Arc::new) else {
         return;
     };
-    if !local && (!call.update.remote_video || !call.update.video) {
+    if !local && from.is_none() && (!call.update.remote_video || !call.update.video) {
         call.update.remote_video = true;
         call.update.video = true;
         w.ui.emit(Event::Call(Box::new(call.update.clone())));
@@ -739,7 +822,7 @@ fn video_frame(w: &mut Worker<'_>, value: &Value) {
     w.ui.emit(Event::CallVideo {
         local,
         remote,
-        from: None,
+        from,
     });
 }
 

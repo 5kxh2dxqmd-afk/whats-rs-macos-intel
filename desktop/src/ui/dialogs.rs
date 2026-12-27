@@ -118,7 +118,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
                 Dialog::ConfirmLockChat(_) => {}
                 Dialog::ConfirmDeleteChat(id) => confirm_delete_chat(app, ui, &id),
-                Dialog::ConfirmClearChat(_) => clear_chat_unavailable(app, ui),
+                Dialog::ConfirmClearChat(chat) => confirm_clear_chat_local(app, ui, &chat),
                 Dialog::ExportChat {
                     chat,
                     include_media,
@@ -1478,19 +1478,39 @@ fn confirm_delete_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
     );
 }
 
-fn clear_chat_unavailable(app: &mut App, ui: &mut egui::Ui) {
+fn confirm_clear_chat_local(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let locale = app.locale;
+    let remote = crate::i18n::gettext(
+        locale,
+        "Clearing on WhatsApp is unavailable because starred messages cannot be protected.",
+    );
+    if matches!(app.local_clear, Some(Some(_))) {
+        let local = crate::i18n::gettext(
+            locale,
+            "Remove unstarred messages and their downloaded media from this computer only. Starred messages and newer messages stay. Your phone and other devices are unaffected.",
+        );
+        confirm_destructive(
+            app,
+            ui,
+            &crate::i18n::gettext(locale, "Clear chat on this computer?"),
+            &[&local, &remote],
+            &crate::i18n::gettext(locale, "Clear on this computer"),
+            [Action::ClearChat(chat.to_owned())],
+        );
+        return;
+    }
     title(
         ui,
         app,
-        &crate::i18n::gettext(locale, "Clear chat is unavailable"),
+        &crate::i18n::gettext(locale, "Clear chat on this computer"),
     );
-    theme::paragraph(
-        ui,
-        crate::i18n::gettext(locale, "Clearing this chat could delete starred messages."),
-        theme::regular(13.5),
-        app.palette.text,
-    );
+    let status = if app.local_clear.is_some() {
+        crate::i18n::gettext(locale, "No saved messages can be cleared on this computer right now.")
+    } else {
+        crate::i18n::gettext(locale, "Checking saved messages…")
+    };
+    theme::paragraph(ui, status, theme::regular(13.5), app.palette.text);
+    theme::paragraph(ui, remote, theme::regular(13.0), app.palette.secondary);
     cancel_row(app, ui);
 }
 
@@ -2680,7 +2700,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_clear_chat_explains_the_risk_and_only_offers_close() {
+    fn unprepared_clear_chat_explains_the_risk_and_only_offers_close() {
         let (_root, mut app) = forward_app();
         app.locale = crate::i18n::Locale::English;
         app.dialog = Some(crate::model::Dialog::ConfirmClearChat(
@@ -2707,8 +2727,8 @@ mod tests {
             .iter()
             .filter_map(|(_, node)| node.label().or_else(|| node.value()))
             .collect();
-        assert!(labels.contains(&"Clear chat is unavailable"), "{labels:?}");
-        assert!(labels.contains(&"Clearing this chat could delete starred messages."));
+        assert!(labels.contains(&"Clear chat on this computer"), "{labels:?}");
+        assert!(labels.contains(&"Clearing on WhatsApp is unavailable because starred messages cannot be protected."));
         assert!(!labels.contains(&"Starred messages are kept."));
         let buttons: Vec<_> = tree
             .nodes

@@ -19,11 +19,14 @@ pub(super) struct State {
 
 pub(super) enum Pending {
     Post {
+        account: String,
         attempt: u64,
         _picture: Option<NamedTempFile>,
     },
     Media {
+        account: String,
         id: String,
+        timestamp: i64,
         staging: TempDir,
     },
 }
@@ -39,10 +42,15 @@ pub(super) fn command(
             text,
             background,
         } => {
+            let Some(account) = w.me.clone() else {
+                fail(w, attempt, "offline");
+                return Ok(None);
+            };
             bridge.ask(
                 "postStatus",
                 json!({ "text": text, "background": background }),
                 Request::Statuses(Box::new(Pending::Post {
+                    account,
                     attempt,
                     _picture: None,
                 })),
@@ -52,17 +60,24 @@ pub(super) fn command(
             attempt,
             path,
             caption,
-        } => match prepare_image(&path) {
-            Ok(picture) => bridge.ask(
-                "postStatus",
-                json!({ "path": picture.path(), "caption": caption }),
-                Request::Statuses(Box::new(Pending::Post {
-                    attempt,
-                    _picture: Some(picture),
-                })),
-            ),
-            Err(_) => fail(w, attempt, "Could not prepare the status picture"),
-        },
+        } => {
+            let Some(account) = w.me.clone() else {
+                fail(w, attempt, "offline");
+                return Ok(None);
+            };
+            match prepare_image(&path) {
+                Ok(picture) => bridge.ask(
+                    "postStatus",
+                    json!({ "path": picture.path(), "caption": caption }),
+                    Request::Statuses(Box::new(Pending::Post {
+                        account,
+                        attempt,
+                        _picture: Some(picture),
+                    })),
+                ),
+                Err(_) => fail(w, attempt, "Could not prepare the status picture"),
+            }
+        }
         Command::FetchStatusMedia { id } => {
             if let Some(post) = w
                 .archive
@@ -70,30 +85,15 @@ pub(super) fn command(
                 .filter(|post| post.is_live(crate::util::now()))
             {
                 fetch(w, bridge, &post, false)?;
+            } else {
+                publish(w)?;
             }
         }
         Command::MarkStatusViewed {
             id,
             receipts: true,
             sender,
-        } => {
-            if let Some(post) = w.archive.status(&id)?
-                && post.sender == sender
-                && !post.from_me
-                && !post.viewed
-                && post.is_live(crate::util::now())
-            {
-                // Persist the local intent even when the network or privacy setting
-                // prevents the remote receipt.
-                w.archive.mark_status_viewed(&id)?;
-                bridge.ask(
-                    "viewStatus",
-                    json!({ "id": id, "sender": sender }),
-                    Request::Quiet,
-                );
-                publish(w)?;
-            }
-        }
+        } => mark_viewed(w, &id, &sender, Some(bridge))?,
         other => return local(w, other),
     }
     Ok(None)
@@ -106,10 +106,7 @@ pub(super) fn local(w: &mut Worker<'_>, cmd: Command) -> Result<Option<Command>>
         command @ Command::MarkStatusViewed { receipts: true, .. } if w.link.is_connected() => {
             return Ok(Some(command));
         }
-        Command::MarkStatusViewed { id, .. } => {
-            w.archive.mark_status_viewed(&id)?;
-            publish(w)?;
-        }
+        Command::MarkStatusViewed { id, sender, .. } => mark_viewed(w, &id, &sender, None)?,
         Command::FetchStatusMedia { id } if !w.link.is_connected() => offline_download(w, &id)?,
         Command::PickStatusImage { token } => {
             let (events, waker, locale) = (w.ui.events.clone(), w.ui.waker.clone(), w.locale);
@@ -134,8 +131,34 @@ pub(super) fn local(w: &mut Worker<'_>, cmd: Command) -> Result<Option<Command>>
     Ok(None)
 }
 
-pub(super) fn offline_download(w: &Worker<'_>, id: &str) -> Result<()> {
-    w.archive.set_status_download_failed(id, true)?;
+fn mark_viewed(w: &Worker<'_>, id: &str, sender: &str, bridge: Option<&mut Bridge>) -> Result<()> {
+    if let Some(post) = w.archive.status(id)?
+        && post.sender == sender
+        && !post.from_me
+        && !post.viewed
+        && post.is_live(crate::util::now())
+    {
+        // Keep the local view even if the network or phone privacy suppresses the receipt.
+        w.archive.mark_status_viewed(id)?;
+        if let Some(bridge) = bridge {
+            bridge.ask(
+                "viewStatus",
+                json!({ "id": id, "sender": sender }),
+                Request::Quiet,
+            );
+        }
+    }
+    publish(w)
+}
+
+fn offline_download(w: &Worker<'_>, id: &str) -> Result<()> {
+    if let Some(post) = w.archive.status(id)?
+        && post.is_live(crate::util::now())
+        && let Some(media) = post.content.media()
+        && !media.path.as_ref().is_some_and(|path| path.is_file())
+    {
+        w.archive.set_status_download_failed(id, true)?;
+    }
     publish(w)
 }
 
@@ -172,8 +195,9 @@ pub(super) fn event(w: &mut Worker<'_>, value: &Value) -> Result<()> {
                 ingest(w, row)?;
             }
         }
-        Some("statusRevoked") => {
+        Some("statusRevoked" | "delete") if is_event(value) => {
             if let Some(id) = string(&value["id"]) {
+                w.statuses.early_views.remove(&id);
                 let old = w.archive.status(&id)?;
                 w.archive.remove_status(&id)?;
                 if let Some(post) = old {
@@ -185,7 +209,7 @@ pub(super) fn event(w: &mut Worker<'_>, value: &Value) -> Result<()> {
             if let Some(id) = string(&value["id"]) {
                 if w.archive.status(&id)?.is_some() {
                     w.archive.mark_status_viewed(&id)?;
-                } else {
+                } else if !w.archive.status_removed(&id)? {
                     let now = crate::util::now();
                     w.statuses
                         .early_views
@@ -196,7 +220,6 @@ pub(super) fn event(w: &mut Worker<'_>, value: &Value) -> Result<()> {
                 }
             }
         }
-        Some("delete") if value["chat"] == STATUS_CHAT => {}
         _ => {}
     }
     Ok(())
@@ -309,7 +332,7 @@ pub(super) fn pump(w: &Worker<'_>, bridge: &mut Bridge) -> Result<()> {
     for post in w.archive.statuses()? {
         if post.is_live(now)
             && !post.download_failed
-            && matches!(&post.content, Content::Image { media, .. } if media.path.is_none())
+            && matches!(&post.content, Content::Image { .. })
             && fetch(w, bridge, &post, true)?
         {
             remaining -= 1;
@@ -327,16 +350,23 @@ fn fetch(
     post: &StatusUpdate,
     automatic: bool,
 ) -> Result<bool> {
-    let Some(media) = post.content.media() else {
-        return Ok(false);
-    };
-    if media.path.as_ref().is_some_and(|path| path.is_file())
+    if post
+        .content
+        .media()
+        .is_none_or(|media| media.path.as_ref().is_some_and(|path| path.is_file()))
         || bridge.pending.values().any(|(req, _)| {
             matches!(req, Request::Statuses(p) if matches!(p.as_ref(), Pending::Media { id, .. } if id == &post.id))
         })
     {
+        if !automatic {
+            publish(w)?;
+        }
         return Ok(false);
     }
+    let Some(account) = w.me.clone() else {
+        offline_download(w, &post.id)?;
+        return Ok(false);
+    };
     let staging = w
         .dirs
         .as_ref()
@@ -355,7 +385,12 @@ fn fetch(
     bridge.ask(
         "statusMedia",
         json!({ "id": post.id, "sender": post.sender, "dir": staging.path(), "automatic": automatic }),
-        Request::Statuses(Box::new(Pending::Media { id: post.id.clone(), staging })),
+        Request::Statuses(Box::new(Pending::Media {
+            account,
+            id: post.id.clone(),
+            timestamp: post.timestamp,
+            staging,
+        })),
     );
     Ok(true)
 }
@@ -392,6 +427,12 @@ fn valid_cache_file(path: &Path, parent: &Path) -> bool {
 }
 
 pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> Result<()> {
+    let account = match &pending {
+        Pending::Post { account, .. } | Pending::Media { account, .. } => account,
+    };
+    if w.me.as_ref() != Some(account) || matches!(w.link, LinkStatus::LoggedOut) {
+        return Ok(());
+    }
     match pending {
         Pending::Post { attempt, .. } => {
             if story(&value["ok"], crate::util::now()).is_some_and(|post| post.from_me) {
@@ -408,17 +449,22 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
                 );
             }
         }
-        Pending::Media { id, staging } => {
-            if let Some(post) = w
-                .archive
-                .status(&id)?
-                .filter(|post| post.is_live(crate::util::now()))
-            {
+        Pending::Media {
+            id,
+            timestamp,
+            staging,
+            ..
+        } => {
+            if let Some(post) = w.archive.status(&id)?.filter(|post| {
+                post.timestamp == timestamp
+                    && post.is_live(crate::util::now())
+                    && post.content.media().is_some()
+            }) {
                 let path = value["ok"]["path"].as_str().map(PathBuf::from);
                 if let Some(path) = path.filter(|path| valid_cache_file(path, staging.path())) {
                     w.archive.set_status_media_path(&id, &path)?;
-                    w.archive.set_status_download_failed(&id, false)?;
                     let _ = staging.keep();
+                    w.archive.set_status_download_failed(&id, false)?;
                     remove_cached(w, &post);
                 } else {
                     w.archive.set_status_download_failed(&id, true)?;
@@ -453,4 +499,163 @@ fn fail(w: &Worker<'_>, attempt: u64, error: &str) {
         attempt,
         error: error.into_owned(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: &str = "15550000000@s.whatsapp.net";
+    const PEER: &str = "15550000001@s.whatsapp.net";
+
+    fn post(id: &str, kind: &str) -> Value {
+        json!({
+            "id": id, "sender": PEER, "fromMe": false,
+            "ts": crate::util::now(), "kind": kind, "text": "Fixture",
+        })
+    }
+
+    #[test]
+    fn local_views_publish_without_marking_a_different_senders_post() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        ingest(&mut w, &post("story", "text")).unwrap();
+
+        for (sender, viewed) in [(ME, false), (PEER, true), (PEER, true)] {
+            assert!(
+                local(
+                    &mut w,
+                    Command::MarkStatusViewed {
+                        id: "story".into(),
+                        sender: sender.into(),
+                        receipts: false,
+                    },
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(matches!(
+                received.try_recv().unwrap(),
+                Event::Statuses(posts) if posts.len() == 1 && posts[0].viewed == viewed
+            ));
+        }
+    }
+
+    #[test]
+    fn offline_media_failure_only_changes_downloadable_posts() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        ingest(&mut w, &post("text", "text")).unwrap();
+        ingest(&mut w, &post("video", "video")).unwrap();
+
+        for id in ["missing", "text", "video"] {
+            offline_download(&w, id).unwrap();
+            assert!(matches!(
+                received.try_recv().unwrap(),
+                Event::Statuses(posts) if posts.len() == 2
+                    && posts.iter().all(|post| post.download_failed == (id == "video" && post.id == id))
+            ));
+        }
+    }
+
+    #[test]
+    fn status_delete_is_authoritative_and_prevents_replay_or_a_late_view() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        let row = post("story", "image");
+        ingest(&mut w, &row).unwrap();
+
+        event(
+            &mut w,
+            &json!({ "event": "delete", "chat": STATUS_CHAT, "id": "story" }),
+        )
+        .unwrap();
+        event(&mut w, &json!({ "event": "statusViewed", "id": "story" })).unwrap();
+        ingest(&mut w, &row).unwrap();
+        assert!(w.archive.status("story").unwrap().is_none());
+        assert!(w.statuses.early_views.is_empty());
+    }
+
+    #[test]
+    fn a_media_reply_from_an_old_account_cannot_file_or_fail_the_current_post() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        w.me = Some(ME.into());
+        let row = post("story", "image");
+        let timestamp = row["ts"].as_i64().unwrap();
+        ingest(&mut w, &row).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let staged = staging.path().join("status.jpg");
+        fs::write(&staged, b"synthetic fixture").unwrap();
+        response(
+            &mut w,
+            Pending::Media {
+                account: PEER.into(),
+                id: "story".into(),
+                timestamp,
+                staging,
+            },
+            &json!({ "ok": { "path": staged } }),
+        )
+        .unwrap();
+        assert!(!staged.exists());
+        assert!(received.try_recv().is_err());
+        let current = w.archive.status("story").unwrap().unwrap();
+        assert!(!current.download_failed);
+        assert!(current.content.media().unwrap().path.is_none());
+
+        response(
+            &mut w,
+            Pending::Media {
+                account: ME.into(),
+                id: "story".into(),
+                timestamp,
+                staging: tempfile::tempdir().unwrap(),
+            },
+            &json!({ "error": "interrupted" }),
+        )
+        .unwrap();
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Event::Statuses(posts) if posts.len() == 1 && posts[0].download_failed
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir_in(root.path().canonicalize().unwrap()).unwrap();
+        let path = staging.path().join("status.jpg");
+        fs::write(&path, b"synthetic retry fixture").unwrap();
+        response(
+            &mut w,
+            Pending::Media {
+                account: ME.into(),
+                id: "story".into(),
+                timestamp,
+                staging,
+            },
+            &json!({ "ok": { "path": path } }),
+        )
+        .unwrap();
+        assert!(path.is_file());
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Event::Statuses(posts) if posts.len() == 1 && !posts[0].download_failed
+                && posts[0].content.media().unwrap().path.as_ref() == Some(&path)
+        ));
+    }
 }

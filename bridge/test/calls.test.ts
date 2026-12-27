@@ -264,7 +264,7 @@ test('joins a video call link without turning the camera on, and reports the wai
   await center.video({ id: 'L1', on: true });
   assert.equal(lastCall(live).videoOn, true);
   assert.equal(media[0]!.video, 1);
-  assert.equal(media[0]!.remote, 0, 'group/link calls do not decode a single peer video stream');
+  assert.ok(media[0]!.remote > 0, 'active video links subscribe to remote video');
 
   await center.hangup({ id: 'L1' });
   assert.equal(lastCall(live).phase, 'ended');

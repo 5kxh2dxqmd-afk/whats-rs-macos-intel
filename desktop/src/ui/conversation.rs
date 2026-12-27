@@ -820,13 +820,12 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 }));
                             }
                             super::blocking::menu(app, ui, &chat.id);
-                            // Clearing reaches the phone, so it waits for a
-                            // connection, as deleting does in the chat list.
+                            // This confirmation applies only to the local archive.
                             if super::menu::item_enabled(
                                 ui,
                                 Some(Icon::Eraser),
                                 clear_label.as_ref(),
-                                app.is_connected(),
+                                !chat.locked && !app.chat_known_locked(&chat.id),
                             ) {
                                 app.actions
                                     .push(Action::ShowDialog(Dialog::ConfirmClearChat(

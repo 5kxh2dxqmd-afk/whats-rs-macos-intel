@@ -4,7 +4,7 @@
  * MediaSession moves audio/video to the desktop's devices.
  */
 import { createCallManager } from 'baileys-voip';
-import type { Call as VoipCall, CallEndReason, CallManager } from 'baileys-voip';
+import type { Call as VoipCall, CallEndReason, CallManager, GroupCallRoster } from 'baileys-voip';
 import { log } from './log.ts';
 import { MediaSession, planMedia, resolveCallDevice } from './media.ts';
 import type { FrameSource, InputSpec, MediaPlan } from './media.ts';
@@ -40,6 +40,7 @@ export interface MediaLike {
   enableVideo(): void | Promise<void>;
   disableVideo(): void;
   watchRemoteVideo(): void;
+  stopRemoteVideo?(jid?: string): void;
   setSpeakerMuted(muted: boolean): void;
   setDevice(kind: CallDeviceKind, route: InputSpec | undefined): void | Promise<void>;
   destroy(): void;
@@ -49,10 +50,13 @@ export interface CallCenterOptions {
   emit: (event: LiveEvent) => void;
   /** Maps a jid to the canonical chat id the app uses. */
   id: (jid: string) => string;
+  owns?: (jid: string) => boolean;
   /** Checks tools and devices before placing or answering. */
   prepare?: (video: boolean, devices?: CallDeviceChoices) => Promise<MediaPlan>;
   findDevice?: typeof resolveCallDevice;
-  media?: (call: VoipCall, plan: MediaPlan, onFrame: (jpeg: Buffer, source: FrameSource) => void, onProblem: (what: string, error?: unknown) => void) => MediaLike;
+  media?: (call: VoipCall, plan: MediaPlan, onFrame: (jpeg: Buffer, source: FrameSource, sender?: string) => void,
+    onProblem: (what: string, error?: unknown) => void, stopped: (sender?: string) => void,
+    canWatch: (sender: string) => boolean) => MediaLike;
   now?: () => number;
 }
 
@@ -123,6 +127,7 @@ export class CallCenter {
   #manager: CallManagerLike;
   #emit: (event: LiveEvent) => void;
   #id: (jid: string) => string;
+  #owns: (jid: string) => boolean;
   #prepare: NonNullable<CallCenterOptions['prepare']>;
   #findDevice: typeof resolveCallDevice;
   #makeMedia: NonNullable<CallCenterOptions['media']>;
@@ -140,9 +145,11 @@ export class CallCenter {
     this.#manager = manager;
     this.#emit = options.emit;
     this.#id = options.id;
+    this.#owns = options.owns ?? (() => false);
     this.#prepare = options.prepare ?? planMedia;
     this.#findDevice = options.findDevice ?? resolveCallDevice;
-    this.#makeMedia = options.media ?? ((call, plan, onFrame, onProblem) => new MediaSession({ call, plan, onFrame, onProblem }));
+    this.#makeMedia = options.media ?? ((call, plan, onFrame, onProblem, onRemoteStopped, canWatch) =>
+      new MediaSession({ call, plan, onFrame, onProblem, onRemoteStopped, canWatch }));
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1000));
 
     manager.on('incoming', (offer: IncomingLike) => this.#incoming(offer));
@@ -174,6 +181,7 @@ export class CallCenter {
       videoOn: false,
       muted: false,
       phase: 'ringing',
+      ...(offer.isGroup && offer.caller ? { caller: this.#id(offer.callerPn || offer.caller) } : {}),
       ...(offer.name ? { name: offer.name } : {}),
     };
     this.#offers.set(offer.id, { offer, info });
@@ -519,7 +527,7 @@ export class CallCenter {
       await tracked.media.enableVideo();
       tracked.info.video = true;
       // A direct call can start receiving the other side's video as soon as it is upgraded.
-      if (!call.isGroup) tracked.media.watchRemoteVideo();
+      tracked.media.watchRemoteVideo();
       const asking = !tracked.info.upgrade && !tracked.videoStopped;
       if (tracked.info.upgrade) await call.acceptVideo();
       else if (tracked.videoStopped) await call.resumeVideo();
@@ -579,13 +587,44 @@ export class CallCenter {
       tracked.info.upgrade = true;
       this.#emitCall(tracked);
     });
-    call.on('peerVideo', (state: string) => this.#peerVideo(tracked, state));
+    call.on('peerVideo', (state: string, jid?: string) => this.#peerVideo(tracked, state, jid));
+    call.on('rosterUpdate', (roster: GroupCallRoster) => {
+      if (this.#calls.get(call.id) !== tracked) return;
+      this.#roster(tracked, roster);
+      if (tracked.info.video) tracked.media?.watchRemoteVideo();
+      this.#emitCall(tracked);
+    });
+    const roster = call.groupState?.snapshot;
+    if (roster) this.#roster(tracked, roster);
     return tracked;
   }
 
+  #roster(tracked: Tracked, roster: GroupCallRoster) {
+    const info = tracked.info;
+    const previous = new Map(info.participants?.map(person => [person.id, person]));
+    const people = new Map<string, NonNullable<CallInfo['participants']>[number]>();
+    info.group = true;
+    if (roster.media === 'video') info.video = true;
+    if (roster.callCreator) info.caller = this.#id(roster.callCreator);
+    for (const person of roster.participants) {
+      if (!person.jid || this.#owns(person.jid)) continue;
+      const id = this.#id(person.jid);
+      if (!id) continue;
+      const joined = person.state === 'connected' || !!people.get(id)?.joined;
+      people.set(id, { id, joined, video: joined && previous.get(id)?.video === true });
+    }
+    info.participants = [...people.values()];
+  }
+
   /** The other side's video state changed: upgrade accepted/rejected, camera off, and so on. */
-  #peerVideo(tracked: Tracked, state: string) {
+  #peerVideo(tracked: Tracked, state: string, jid?: string) {
     if (this.#calls.get(tracked.call.id) !== tracked) return;
+    if (state === 'disabled' || state === 'stopped' || state === 'paused') {
+      tracked.media?.stopRemoteVideo?.(jid);
+      this.#remotePicture(tracked, false, jid);
+    } else if (state === 'enabled') {
+      tracked.media?.watchRemoteVideo();
+    }
     // A plain "disabled" from the peer can just mean their camera is off while
     // they consider our upgrade request; only explicit refusal states cancel it.
     const refused = state === 'upgradeReject' || state === 'upgradeRejectByTimeout' || state === 'upgradeCancel'
@@ -630,11 +669,15 @@ export class CallCenter {
       media = this.#makeMedia(
         tracked.call,
         plan,
-        (jpeg, source) => {
+        (jpeg, source, sender) => {
           if (this.#destroyed || this.#calls.get(tracked.call.id) !== tracked) return;
-          this.#emit({ event: 'callVideo', id: tracked.call.id, stream: source, jpeg: jpeg.toString('base64') });
+          if (source === 'remote' && !this.#remotePicture(tracked, true, sender)) return;
+          const from = source === 'remote' && sender ? this.#id(sender) : undefined;
+          this.#emit({ event: 'callVideo', id: tracked.call.id, stream: source, jpeg: jpeg.toString('base64'), ...(from ? { from } : {}) });
         },
         (what, error) => log('warn', `call ${what}`, error),
+        sender => { this.#remotePicture(tracked, false, sender); },
+        sender => !this.#owns(sender) && tracked.info.participants?.some(person => person.joined && person.id === this.#id(sender)) === true,
       );
     } catch (error) {
       log('warn', 'starting call media', error);
@@ -654,8 +697,27 @@ export class CallCenter {
     attempt('audio', () => media.startAudio());
     if (video) {
       attempt('camera', () => media.enableVideo());
-      attempt('remote video', () => media.watchRemoteVideo());
     }
+    if (tracked.info.video) attempt('remote video', () => media.watchRemoteVideo());
+  }
+
+  #remotePicture(tracked: Tracked, visible: boolean, sender?: string): boolean {
+    if (this.#destroyed || this.#calls.get(tracked.call.id) !== tracked) return false;
+    if (tracked.info.group) {
+      if (!sender) return false;
+      const id = this.#id(sender);
+      const person = tracked.info.participants?.find(person => person.joined && person.id === id);
+      if (!person) return false;
+      if (person.video !== visible) {
+        const next = { ...person, video: visible };
+        tracked.info.participants = tracked.info.participants!.map(person => person.id === id ? next : person);
+        this.#emitCall(tracked);
+      }
+    } else if (Boolean(tracked.info.remoteVideo) !== visible) {
+      tracked.info.remoteVideo = visible;
+      this.#emitCall(tracked);
+    }
+    return true;
   }
 
   #changed(tracked: Tracked) {

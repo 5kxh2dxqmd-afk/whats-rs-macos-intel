@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { log } from './log.ts';
+import { PREVIEW_PROXY_MODE } from './preview-proxy.ts';
 import { PROTOCOL_VERSION } from './protocol.ts';
 import type { Method, Methods, Outgoing } from './protocol.ts';
 import { Store } from './store.ts';
@@ -35,6 +36,7 @@ const flush = () => {
 
 let proofMode = false;
 let proofAccepted = false;
+let connectRequested = false;
 const wa = new WhatsApp(dir, store, event => {
   write(event);
   if (!proofMode || event.event !== 'connection') return;
@@ -59,8 +61,18 @@ const call = async (method: Method, params: never): Promise<unknown> => {
   switch (method) {
     case 'hello': {
       const request = params as Methods['hello']['params'];
-      if (request.protocol !== PROTOCOL_VERSION) throw new Error(`protocol ${PROTOCOL_VERSION} required`);
       if (proofMode) throw new Error('Account proof has already been requested.');
+      if (request.proxy !== undefined) {
+        if (ready || connectRequested) throw new Error('Start a new bridge to configure a preview proxy.');
+        // Latch before validation: a refusal must never become a direct connect.
+        proofMode = true;
+      }
+      if (request.protocol !== PROTOCOL_VERSION) throw new Error(`protocol ${PROTOCOL_VERSION} required`);
+      if (request.proxy !== undefined) {
+        if (!request.accountProof || request.proxy?.mode !== PREVIEW_PROXY_MODE) throw new Error('Invalid preview proxy configuration.');
+        if (BAILEYS_VERSION !== '7.3.1') throw new Error('The preview proxy requires Baileys 7.3.1.');
+        wa.configurePreviewProxy(request.proxy.endpoint);
+      }
       const hello = { protocol: PROTOCOL_VERSION, store: store.id, bridge: BRIDGE_VERSION, baileys: BAILEYS_VERSION, node: process.versions.node, lockedChats: store.lockedChats() };
       // Protocol 1 callers that do not opt in keep their original replay ordering.
       if (!request.accountProof) {
@@ -81,7 +93,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
       proofAccepted = true;
       ready = account !== null;
       queueMicrotask(flush);
-      return { ...hello, account };
+      return { ...hello, account, ...(request.proxy ? { proxy: PREVIEW_PROXY_MODE } : {}) };
     }
     case 'ack': {
       const seq = (params as { seq?: unknown } | null | undefined)?.seq;
@@ -97,6 +109,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     }
     case 'connect':
       if (proofMode && !proofAccepted) throw new Error('The local WhatsApp account has not been verified.');
+      connectRequested = true;
       return wa.connect();
     case 'pair': return wa.pair(params);
     case 'checkContact': return wa.checkContact(params);
@@ -105,6 +118,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'send': return wa.send(params);
     case 'edit': return wa.edit(params);
     case 'sendFile': return wa.sendFile(params);
+    case 'stickerFavorite': return wa.stickerFavorite(params);
     case 'fetchHistory': return wa.fetchHistory(params);
     case 'sendPoll': return wa.sendPoll(params);
     case 'votePoll': return wa.votePoll(params);
@@ -158,7 +172,9 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'groupInviteLink': return wa.groupInviteLink(params);
     case 'groupInvitePreview': return wa.groupInvitePreview(params);
     case 'groupInviteJoin': return wa.groupInviteJoin(params);
-    case 'logout': return wa.logout();
+    case 'logout':
+      if (proofMode && !proofAccepted) throw new Error('Unverified account');
+      return wa.logout(proofMode);
     case 'shutdown': setImmediate(() => void shutdown()); return null;
     default: throw new Error(`unknown method ${String(method satisfies never)}`);
   }

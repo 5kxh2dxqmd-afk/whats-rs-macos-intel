@@ -460,7 +460,8 @@ fn content(row: &Value, kind: &str, text: &str) -> Content {
         "image" => Content::Image {
             caption: caption(),
             media: media(),
-            motion: None,
+            motion: (attachment["motionPhoto"].as_bool() == Some(true))
+                .then(crate::model::Motion::default),
         },
         "video" | "gif" => Content::Video {
             caption: caption(),

@@ -2954,14 +2954,27 @@ fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
         app.actions.push(Action::OpenChat(chat.id.clone()));
         app.actions.push(Action::OpenInfo(chat.id.clone()));
     }
-    // Blocking, clearing and deleting reach WhatsApp and need a connection.
     let connected = app.is_connected();
+    if let Some(session) = app.preview_access.as_ref() {
+        if session.approved_chat().is_some() {
+            if super::menu::item(ui, None, &crate::i18n::gettext(locale, "Revoke MCP approval")) {
+                if let Some(session) = &mut app.preview_access {
+                    session.revoke();
+                }
+            }
+        } else if connected && !app.chat_known_locked(&chat.id)
+            && super::menu::item(ui, None, &crate::i18n::gettext(locale,
+                "Approve this chat for MCP this session (reads blocked)"))
+        {
+            session.approve(&app.backend, chat.id.clone());
+        }
+    }
     super::blocking::menu(app, ui, &chat.id);
     if super::menu::item_enabled(
         ui,
         Some(Icon::Eraser),
         &crate::i18n::gettext(locale, "Clear chat"),
-        connected,
+        !chat.locked && !app.chat_known_locked(&chat.id),
     ) {
         app.actions
             .push(Action::ShowDialog(Dialog::ConfirmClearChat(
@@ -3479,7 +3492,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_chat_in_the_list_menu_is_disabled_while_disconnected() {
+    fn local_clear_chat_offline_requires_confirmation_and_excludes_locked_chats() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = App::headless(AppDirs::under(directory.path()), Settings::default());
         let clicked = Chat::new("clicked@g.us".into(), "Clicked group".into());
@@ -3490,6 +3503,11 @@ mod tests {
         };
         click_clear_chat_in_the_list_menu(&mut app, &clicked);
 
+        assert_eq!(app.actions, [Action::ShowDialog(Dialog::ConfirmClearChat(clicked.id.clone()))]);
+        app.actions.clear();
+        let mut locked = clicked;
+        locked.locked = true;
+        click_clear_chat_in_the_list_menu(&mut app, &locked);
         assert!(app.actions.is_empty(), "{:?}", app.actions);
         assert_eq!(app.open_chat.as_deref(), Some(open.id.as_str()));
     }

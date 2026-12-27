@@ -14,6 +14,7 @@ const BLOCKLIST_KEY: &str = "baileys_blocklist";
 pub(super) fn persist(archive: &Archive, value: &Value) -> Result<Option<Vec<Event>>> {
     let mut events = Vec::new();
     match value["event"].as_str() {
+        Some("callHistory") => return calling::persist(archive, value),
         Some("edit") => edit(archive, value, &mut events)?,
         Some("reaction") => reaction(archive, value, &mut events)?,
         Some("mark") if value["gone"].as_bool() != Some(true) => {

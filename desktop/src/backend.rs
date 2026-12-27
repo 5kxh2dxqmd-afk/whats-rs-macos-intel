@@ -18,14 +18,38 @@ use crate::paths::AccountDirs;
 pub(crate) mod picture_edit;
 
 mod baileys;
+pub(crate) use baileys::access::Desktop as PreviewAccess;
+
+pub fn isolate_mcp_stdout() -> std::io::Result<std::fs::File> {
+    baileys::access::isolate_stdout()
+}
 mod baileys_mapping;
 // Re-exported so the picker can detect pasted Signal pack links.
 mod read_sync;
 pub(crate) mod sticker_import;
 mod sticker_maker;
 pub(crate) mod sticker_store;
+#[cfg(test)]
 mod worker;
-pub use worker::{PINNED_CHATS, PLUS_PINNED_CHATS, host_owned_presence};
+#[path = "backend/worker/shared.rs"]
+mod worker_support;
+// Keep the helper paths used by Baileys in ordinary builds.
+#[cfg(not(test))]
+use worker_support as worker;
+
+/// WhatsApp keeps at most three pinned chats without WhatsApp Plus, and
+/// replaces an existing pin on the phone when a linked device adds a fourth.
+pub const PINNED_CHATS: usize = 3;
+/// WhatsApp Plus raises the limit to twenty.
+pub const PLUS_PINNED_CHATS: usize = 20;
+
+/// Gives the window ownership of presence announcements in the legacy client.
+/// Kept public for the presence integration test in `tests/presence.rs`.
+pub fn host_owned_presence<B, T, H, R>(
+    builder: whatsapp_rust::bot::BotBuilder<B, T, H, R>,
+) -> whatsapp_rust::bot::BotBuilder<B, T, H, R> {
+    builder.with_presence_policy(whatsapp_rust::features::PresencePolicy::Manual)
+}
 
 /// Result of a deletion request, without protocol errors crossing the bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,8 +242,24 @@ pub struct PendingFavorite {
     pub requested_at: i64,
 }
 
+/// Exact local rows reviewed for a bounded clear. This never goes to the bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalClearBoundary {
+    pub(crate) through: i64,
+    pub(crate) messages: Vec<(String, i64)>,
+}
+
+pub struct PreviewAccessRequest(pub(crate) baileys::access::Request);
+
+impl std::fmt::Debug for PreviewAccessRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreviewAccessRequest(redacted)")
+    }
+}
+
 #[derive(Debug)]
 pub enum Command {
+    PreviewAccess(PreviewAccessRequest),
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,
@@ -1162,6 +1202,14 @@ pub enum Command {
     /// Clears a chat's messages on the phone, then here once the phone
     /// agreed. The chat itself stays.
     ClearChat(ChatId),
+    PrepareLocalClear {
+        chat: ChatId,
+        request: u64,
+    },
+    ClearChatLocal {
+        chat: ChatId,
+        boundary: LocalClearBoundary,
+    },
     /// Whether the phone cleared a chat requested through `ClearChat`.
     ChatCleared {
         chat: ChatId,
@@ -1709,6 +1757,11 @@ pub enum Event {
     /// A chat was deleted here or on a linked device.
     ChatRemoved {
         chat: ChatId,
+    },
+    LocalClearPrepared {
+        chat: ChatId,
+        request: u64,
+        boundary: Option<LocalClearBoundary>,
     },
     /// A chat's messages were cleared while the chat itself stays.
     ChatCleared {

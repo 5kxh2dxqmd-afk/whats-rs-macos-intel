@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Component;
 
+mod favorites;
 mod packs;
 pub(in crate::backend::baileys) use packs::{Pending, bridge_command, response};
 
@@ -18,7 +19,7 @@ const UNSAFE_PATH: &str = "This sticker file is not available";
 const TOO_LARGE: &str = "The sticker archive is too large";
 
 #[derive(Default)]
-pub(super) struct Session(Arc<Mutex<bool>>, packs::PreviewState);
+pub(super) struct Session(Arc<Mutex<bool>>, packs::PreviewState, favorites::State);
 
 impl Session {
     pub(super) fn reset(&mut self) {
@@ -94,7 +95,7 @@ pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Resul
                 (Ok(_), None) => {
                     refresh(w);
                     w.ui.emit(Event::Info(
-                        gettext(w.locale, "Added to favorites").into_owned(),
+                        gettext(w.locale, "Favorite saved on this computer only").into_owned(),
                     ));
                 }
                 (Err(error), _) => w.ui.emit(Event::Error(
@@ -104,16 +105,24 @@ pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Resul
             }
         }
         Command::SaveSticker { path } => match favorite(w, dirs, &path) {
-            Ok(()) => refresh(w),
+            Ok(hash) => {
+                refresh(w);
+                return Ok(favorites::changed(w, path, hash, true));
+            }
             Err(error) => w.ui.emit(Event::Error(error)),
         },
         Command::ForgetSticker { path } => match forget(dirs, &path) {
-            Ok(()) => refresh(w),
+            Ok(hash) => {
+                refresh(w);
+                return Ok(favorites::changed(w, path, hash, false));
+            }
             Err(error) => w.ui.emit(Event::Error(error)),
         },
         Command::RemoveRecentSticker { path } => {
+            let mut removed = false;
             for (_, candidate, phone_hash) in recent(&w.archive, dirs)? {
                 if path == candidate {
+                    removed = true;
                     if let Some(hash) = phone_hash {
                         w.archive.remove_recent_sticker(&hash, now())?;
                     }
@@ -122,6 +131,9 @@ pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Resul
                 }
             }
             refresh(w);
+            if removed {
+                w.ui.emit(Event::Info(gettext(w.locale, "Sticker removed from Recent on this computer only").into_owned()));
+            }
         }
         Command::CreateStickerPack { name } => {
             let result = {
@@ -301,7 +313,7 @@ fn library_source(archive: &Archive, dirs: &AccountDirs, path: &Path) -> Result<
         .any(|sticker| sticker.path.as_deref() == Some(path)))
 }
 
-fn favorite(w: &Worker<'_>, dirs: &AccountDirs, path: &Path) -> Result<(), String> {
+fn favorite(w: &Worker<'_>, dirs: &AccountDirs, path: &Path) -> Result<String, String> {
     if !library_source(&w.archive, dirs, path)? {
         return Err(UNSAFE_PATH.into());
     }
@@ -311,7 +323,7 @@ fn favorite(w: &Worker<'_>, dirs: &AccountDirs, path: &Path) -> Result<(), Strin
     let target = root.join(format!("{hash}.webp"));
     reject_indirect_file(&target)?;
     if path == target {
-        return Ok(());
+        return Ok(hash);
     }
     if let Some(source) = w
         .archive
@@ -365,10 +377,10 @@ fn favorite(w: &Worker<'_>, dirs: &AccountDirs, path: &Path) -> Result<(), Strin
     } else {
         store_image(&root, &bytes)?;
     }
-    Ok(())
+    Ok(hash)
 }
 
-fn forget(dirs: &AccountDirs, path: &Path) -> Result<(), String> {
+fn forget(dirs: &AccountDirs, path: &Path) -> Result<String, String> {
     let root = dirs.saved_sticker_dir();
     if path.parent() != Some(root.as_path())
         || !plain_below(&dirs.state, path).is_some_and(|meta| meta.is_file())
@@ -397,7 +409,7 @@ fn forget(dirs: &AccountDirs, path: &Path) -> Result<(), String> {
         }
         return Err(error);
     }
-    Ok(())
+    Ok(hash)
 }
 
 fn store_image(root: &Path, bytes: &[u8]) -> Result<PathBuf, String> {

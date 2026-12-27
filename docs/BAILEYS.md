@@ -2,6 +2,21 @@
 
 whats-rs pins Baileys and keeps its types inside `bridge/`. Check the [release notes](https://baileys.wiki/release-notes/v7-3-0) and [production guide](https://baileys.wiki/production) before merging an upgrade. The TypeScript check, bridge contract tests, Rust tests and live QR handshake are release gates. The handshake checks connectivity only; linked-device history, media, receipts and reactions also need a test account.
 
+## Wiki and installed package differences (2026-12-27)
+
+The [7.3.1 release](https://baileys.wiki/release-notes/v7-3-1) is the current npm pin. Upstream `master` also declares 7.3.1, but includes changes absent from the published package. Check the installed implementation before enabling these features:
+
+- [Mention everyone](https://baileys.wiki/messaging/sending-messages): `mentionAll: true` is present in `lib/Types/Message.d.ts` and `lib/Utils/messages.js`. Send it only on an intentional group mention.
+- [Manage chats](https://baileys.wiki/messaging/chat-management): `setFavorites` and `favorites.update` are absent from this package. When upgrading, persist the complete ordered snapshot before enabling changes. An empty list removes all favorites.
+- The same guide documents `keepStarred: true`. The installed `lib/Utils/chat-utils.js` hardcodes the destructive clear flag, so never send a remote keep-starred clear on this pin. Verify the generated flag in an offline test before enabling it.
+- [Communities](https://baileys.wiki/features/communities): `communityJoinGroup` is in upstream source but absent from the installed socket. Distinguish pending approval from confirmed membership when enabling this API.
+
+### Isolated upstream experiment
+
+At [cf8c754](https://github.com/WhiskeySockets/Baileys/commit/cf8c754135a4269d8e6b1438271685dc6ca113b4), an isolated esbuild bundle of `packages/baileys/src/index.ts` with the bridge's installed external dependencies passed all 215 synthetic bridge tests, including the rebuilt subprocess. An offline `chatModificationToAppPatch` probe returned `index[2]` of `'0'` with `keepStarred: true` and `'1'` with `false`. No live clear was sent. This runtime experiment did not replace the npm pin, regenerate declaration files, or test the full upstream monorepo.
+
+## Integration checks
+
 - [Session management](https://baileys.wiki/authentication/session-management): keep one socket per local profile; persist `creds.update` via the SQLite auth store and close the store after the socket.
 - [Connection lifecycle](https://baileys.wiki/concepts/connection): reconnect immediately after the normal pairing restart, back off for temporary disconnects, and stop when the session is replaced or rejected. A temporary service failure must not erase the auth store.
 - [Socket config](https://baileys.wiki/concepts/socket-config): keep original message bodies for `getMessage`, including retries after a restart, and invalidate cached group metadata after group or membership changes.

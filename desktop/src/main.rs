@@ -14,6 +14,9 @@ mod windows_input;
 #[derive(Debug, Parser)]
 #[command(name = "zapfast", version, about)]
 struct Cli {
+    /// Start the experimental read-only MCP transport. Chat reads remain blocked.
+    #[arg(long)]
+    mcp: bool,
     #[command(subcommand)]
     command: Option<Control>,
     /// Log more from the WhatsApp library.
@@ -206,6 +209,8 @@ fn main() -> eframe::Result<()> {
 
 fn run() -> eframe::Result<()> {
     let cli = Cli::parse();
+    let mcp_output = cli.mcp.then(backend::isolate_mcp_stdout).transpose()
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
     let discovered = paths::AppDirs::discover();
     // A control command only talks to the running copy: whatever the answer,
     // it never starts ZapFast and never stops a process itself.
@@ -370,6 +375,10 @@ fn run() -> eframe::Result<()> {
         app::App::new(&waker, dirs, settings, app::AppOptions { tray: true })
             .map_err(|error| eframe::Error::AppCreation(error.into()))?
     };
+    if let Some(output) = mcp_output.filter(|_| !demo && instance.is_some()) {
+        app.start_preview_access(output)
+            .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    }
     if let Some(guard) = &instance {
         app.set_remote_control(guard);
     }

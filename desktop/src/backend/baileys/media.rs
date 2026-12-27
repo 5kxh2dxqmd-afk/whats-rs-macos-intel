@@ -1,6 +1,6 @@
 use super::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write;
 
@@ -20,6 +20,7 @@ pub(super) enum Pending {
         message: Value,
         account: Option<String>,
         draft: Option<(Option<ReplyTarget>, Unsent)>,
+        remaining: Option<FileBatch>,
         // Baileys reads a generated file asynchronously, up to the reply.
         _staging: Option<TempDir>,
     },
@@ -38,6 +39,7 @@ pub(super) enum Pending {
         account: String,
         staging: TempDir,
         identity: AttachmentIdentity,
+        kind: MotionKind,
     },
 }
 
@@ -79,6 +81,16 @@ pub(super) struct MediaFacts {
 struct MotionLease {
     path: PathBuf,
     _staging: TempDir,
+    expires_at: Option<i64>,
+    expiry_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for MotionLease {
+    fn drop(&mut self) {
+        if let Some(task) = &self.expiry_task {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +112,7 @@ pub(super) struct Cleanup {
     observations: BTreeMap<Target, Observation>,
     cleared_chats: BTreeSet<String>,
     locked_chats: BTreeSet<String>,
+    changed_motion: BTreeSet<Target>,
     view_once: BTreeSet<Target>,
 }
 
@@ -161,6 +174,16 @@ pub(super) fn before_event(w: &Worker<'_>, value: &Value) -> Result<Cleanup> {
         }
         Some("chatLock") => {
             if let Some(chat) = value["chat"].as_str() {
+                cleanup.locked_chats.insert(chat.into());
+            }
+        }
+        Some("motionChanged") => {
+            if let (Some(chat), Some(id)) = (value["chat"].as_str(), value["id"].as_str()) {
+                cleanup.changed_motion.insert((chat.into(), id.into()));
+            }
+        }
+        Some("merge") => {
+            if let Some(chat) = value["from"].as_str() {
                 cleanup.locked_chats.insert(chat.into());
             }
         }
@@ -247,6 +270,9 @@ pub(super) fn before_event(w: &Worker<'_>, value: &Value) -> Result<Cleanup> {
 
 pub(super) fn after_commit(w: &Worker<'_>, cleanup: Cleanup) {
     let mut facts = w.utilities.media_facts.borrow_mut();
+    for key in cleanup.changed_motion {
+        facts.motion.remove(&key);
+    }
     facts.motion.retain(|(chat, id), _| {
         !cleanup.locked_chats.contains(chat)
             && (!cleanup.cleared_chats.contains(chat)
@@ -439,36 +465,19 @@ pub(super) fn command(
                             }))
                 }) {
                     let fresh = w.archive.messages(&chat, None, 1)?.is_empty();
-                    let mut first = Some(SendOptions {
+                    let batch = FileBatch {
+                        documents,
+                        files: paths.into_iter().zip(items).collect(),
+                    };
+                    let options = SendOptions {
                         caption: caption.as_deref(),
                         mentions: &mentions,
-                        draft: (view_once || quoting.is_some() || !mentions.is_empty()).then(
-                            || {
-                                (
-                                    quoting.clone(),
-                                    Unsent::Files {
-                                        paths: vec![paths[0].clone()],
-                                        documents,
-                                        view_once,
-                                        caption: caption.clone(),
-                                    },
-                                )
-                            },
-                        ),
                         quote,
                         view_once,
-                    });
-                    for (file, staging) in items {
-                        send(
-                            w,
-                            bridge,
-                            &chat,
-                            file,
-                            first.take().unwrap_or_default(),
-                            fresh,
-                            staging,
-                        );
-                    }
+                        ..Default::default()
+                    };
+                    batch.send_next(w, bridge, &chat, options, quoting, fresh);
+                    return Ok(None);
                 } else {
                     reason = Some(Refusal::Unavailable);
                 }
@@ -532,6 +541,7 @@ pub(super) fn command(
                         draft,
                         quote,
                         view_once,
+                        ..Default::default()
                     },
                     fresh,
                     Some(staging),
@@ -725,6 +735,52 @@ struct File {
     mime: &'static str,
     size: u64,
     metadata: Value,
+    force_document: bool,
+}
+
+impl File {
+    fn wire_path(&self) -> Value {
+        if self.force_document {
+            // A bridge that understands only string paths must refuse this too.
+            json!({ "document": self.path })
+        } else {
+            json!(self.path)
+        }
+    }
+}
+
+pub(super) struct FileBatch {
+    documents: bool,
+    files: VecDeque<(PathBuf, (File, Option<TempDir>))>,
+}
+
+impl FileBatch {
+    fn send_next(
+        self,
+        w: &Worker<'_>,
+        bridge: &mut Bridge,
+        chat: &str,
+        mut options: SendOptions<'_>,
+        quoting: Option<ReplyTarget>,
+        fresh: bool,
+    ) {
+        let mut batch = self;
+        let Some((path, (file, staging))) = batch.files.pop_front() else {
+            return;
+        };
+        options.draft = Some((quoting, Unsent::Files {
+            paths: vec![path],
+            documents: batch.documents,
+            view_once: options.view_once,
+            caption: options.caption.map(str::to_owned),
+        }));
+        options.remaining = (!batch.files.is_empty()).then_some(batch);
+        send(w, bridge, chat, file, options, fresh, staging);
+    }
+
+    fn paths(self) -> impl Iterator<Item = PathBuf> {
+        self.files.into_iter().map(|(path, _)| path)
+    }
 }
 
 pub(super) fn picker_gif_path(dirs: &AccountDirs, id: &str) -> Option<PathBuf> {
@@ -769,11 +825,20 @@ fn prepare_attachment(
     path: &Path,
     documents: bool,
 ) -> Option<(File, Option<TempDir>)> {
-    let file = local_file(path)?;
-    // The bridge chooses the kind by extension, even when the reader asked
-    // for documents. Refuse whenever that would disclose an inline preview.
+    let mut file = local_file(path)?;
     if documents {
-        return (file.kind == "document").then_some((file, None));
+        file.kind = "document";
+        file.force_document = true;
+        file.mime = match file.path.extension().and_then(|ext| ext.to_str())
+            .unwrap_or_default().to_ascii_lowercase().as_str()
+        {
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "tif" | "tiff" => "image/tiff",
+            _ => file.mime,
+        };
+        file.metadata = json!({ "name": file.path.file_name()?.to_str()? });
+        return Some((file, None));
     }
     let is_photo = matches!(file.kind, "image" | "sticker")
         || path
@@ -857,6 +922,7 @@ fn local_file(path: &Path) -> Option<File> {
         mime,
         size: meta.len(),
         metadata,
+        force_document: false,
     })
 }
 
@@ -916,6 +982,7 @@ struct SendOptions<'a> {
     quote: Option<Value>,
     view_once: bool,
     draft: Option<(Option<ReplyTarget>, Unsent)>,
+    remaining: Option<FileBatch>,
 }
 
 fn send(
@@ -934,7 +1001,9 @@ fn send(
         quote,
         view_once,
         draft,
+        remaining,
     } = options;
+    let path = file.wire_path();
     file.metadata["mime"] = json!(file.mime);
     file.metadata["size"] = json!(file.size);
     let message = json!({
@@ -953,10 +1022,10 @@ fn send(
     let picker_gif = file.kind == "gif"
         && file.mime == "video/mp4"
         && file.path.extension().is_some_and(|ext| ext == "mp4");
-    if view_once || quote.is_some() || !mentions.is_empty() || picker_gif {
+    if file.force_document || view_once || quote.is_some() || !mentions.is_empty() || picker_gif {
         // Withhold top-level `path`: legacy bridges fail before opening the
         // file rather than sending it without the requested options.
-        let mut media = json!({ "path": file.path, "viewOnce": view_once, "mentions": mentions });
+        let mut media = json!({ "path": path, "viewOnce": view_once, "mentions": mentions });
         if let Some(quote) = quote {
             media["quote"] = quote["id"].clone();
         }
@@ -965,7 +1034,7 @@ fn send(
         }
         params["media"] = media;
     } else {
-        params["path"] = json!(file.path);
+        params["path"] = path;
     }
     bridge.ask(
         "sendFile",
@@ -974,6 +1043,7 @@ fn send(
             message,
             account: w.me.clone(),
             draft,
+            remaining,
             _staging: staging,
         })),
     );
@@ -1082,6 +1152,36 @@ fn download_params(chat: &str, id: &str, dir: &Path, limit: Option<u64>) -> Valu
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MotionKind {
+    StickerAudio,
+    Photo,
+}
+
+impl MotionKind {
+    fn of(content: &Content) -> Option<Self> {
+        match content {
+            Content::Sticker { audio: Some(_), .. } => Some(Self::StickerAudio),
+            Content::Image { motion: Some(_), .. } => Some(Self::Photo),
+            _ => None,
+        }
+    }
+
+    fn limit(self) -> u64 {
+        match self {
+            Self::StickerAudio => STICKER_AUDIO_LIMIT,
+            Self::Photo => ATTACHMENT_DOWNLOAD_LIMIT,
+        }
+    }
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::StickerAudio => "stickerAudio",
+            Self::Photo => "motionPhoto",
+        }
+    }
+}
+
 fn motion_source(
     w: &Worker<'_>,
     chat: &str,
@@ -1094,7 +1194,7 @@ fn motion_source(
         return Ok(None);
     };
     let expiry = expiry(w, chat, id, &identity);
-    if row.content.sticker_audio().is_none()
+    if MotionKind::of(&row.content).is_none()
         || row.sender.is_empty()
         || row.timestamp <= 0
         || !w.archive.chat(chat)?.is_some_and(|chat| !chat.locked)
@@ -1119,13 +1219,15 @@ fn download_motion(
         motion_event(w, chat, id, Err(motion_error(w.locale)));
         return Ok(());
     };
+    let Some(kind) = MotionKind::of(&row.content) else { return Ok(()) };
     let cached = w
         .utilities
         .media_facts
         .borrow()
         .motion
         .get(&(chat.clone(), id.clone()))
-        .filter(|lease| valid_motion_file(&root, &lease.path, &id))
+        .filter(|lease| lease.expires_at.is_none_or(|at| at > now())
+            && valid_motion_file(&root, &lease.path, &id, kind))
         .map(|lease| lease.path.clone());
     if let Some(path) = cached {
         motion_event(w, chat, id, Ok(path));
@@ -1144,11 +1246,11 @@ fn download_motion(
         return Ok(());
     };
     // Both older download request shapes are absent. In particular, an
-    // older bounded-download bridge cannot substitute the sticker image.
+    // older bounded-download bridge cannot substitute the parent image.
     let params = json!({
         "chat": chat, "id": id,
-        "motion": { "dir": staging.path(), "maxBytes": STICKER_AUDIO_LIMIT,
-            "kind": "stickerAudio", "sender": row.sender, "timestamp": row.timestamp, "fromMe": row.from_me },
+        "motion": { "dir": staging.path(), "maxBytes": kind.limit(),
+            "kind": kind.wire(), "sender": row.sender, "timestamp": row.timestamp, "fromMe": row.from_me },
     });
     bridge.ask(
         "download",
@@ -1159,42 +1261,84 @@ fn download_motion(
             account,
             staging,
             identity,
+            kind,
         })),
     );
     Ok(())
 }
 
-fn valid_motion_file(root: &Path, path: &Path, id: &str) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("ogg" | "m4a")
-    ) && cached_file(root, path, id)
-        .is_some_and(|meta| (1..=STICKER_AUDIO_LIMIT).contains(&meta.len()))
+fn valid_motion_file(root: &Path, path: &Path, id: &str, kind: MotionKind) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    let supported = match kind {
+        MotionKind::StickerAudio => matches!(ext, Some("ogg" | "m4a")),
+        MotionKind::Photo => ext == Some("mp4"),
+    };
+    supported && cached_file(root, path, id).is_some_and(|meta| (1..=kind.limit()).contains(&meta.len()))
 }
 
 pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> Result<()> {
+    response_inner(w, None, pending, value)
+}
+
+pub(super) fn response_with_bridge(
+    w: &mut Worker<'_>,
+    bridge: &mut Bridge,
+    pending: Pending,
+    value: &Value,
+) -> Result<()> {
+    response_inner(w, Some(bridge), pending, value)
+}
+
+fn response_inner(
+    w: &mut Worker<'_>,
+    bridge: Option<&mut Bridge>,
+    pending: Pending,
+    value: &Value,
+) -> Result<()> {
     match pending {
         Pending::Send {
             mut message,
             account,
             draft,
+            remaining,
             _staging,
         } => {
             if w.me != account || matches!(w.link, LinkStatus::LoggedOut) {
                 return Ok(());
             }
-            if let Some((quoting, unsent)) = draft
+            if let Some((quoting, mut unsent)) = draft
                 && let Some(reason) = preflight_rejection(value)
                 && let Some(chat) = string(&message["chat"])
             {
+                if let (Unsent::Files { paths, .. }, Some(batch)) = (&mut unsent, remaining) {
+                    paths.extend(batch.paths());
+                }
                 refuse(w, chat, quoting, unsent, reason);
                 return Ok(());
             }
-            let timestamp = value["ok"]["ts"].as_i64();
-            if let Some(timestamp) = timestamp.filter(|ts| *ts > 0) {
+            let timestamp = value["ok"]["ts"].as_i64().filter(|ts| *ts > 0);
+            if let Some(timestamp) = timestamp {
                 message["ts"] = json!(timestamp);
             }
+            let next = remaining.and_then(|batch| {
+                string(&message["chat"]).map(|chat| (batch, chat))
+            });
             w.finish_send(message, timestamp.is_some())?;
+            if let Some((batch, chat)) = next {
+                if timestamp.is_some() && w.link.is_connected() && let Some(bridge) = bridge {
+                    batch.send_next(w, bridge, &chat, SendOptions::default(), None, false);
+                } else {
+                    // Delivery of the in-flight file is uncertain. Only the
+                    // files never handed to the bridge can be safely restored.
+                    let documents = batch.documents;
+                    refuse(w, chat, None, Unsent::Files {
+                        paths: batch.paths().collect(),
+                        documents,
+                        view_once: false,
+                        caption: None,
+                    }, if w.link.is_connected() { Refusal::Unavailable } else { Refusal::Offline });
+                }
+            }
         }
         Pending::Download {
             chat,
@@ -1276,6 +1420,7 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
             account,
             staging,
             identity,
+            kind,
         } => {
             if w.me.as_ref() != Some(&account) || matches!(w.link, LinkStatus::LoggedOut) {
                 return Ok(());
@@ -1285,21 +1430,19 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
                 .map(PathBuf::from)
                 .filter(|path| {
                     path.parent() == Some(staging.path())
-                        && cache_path(w).is_some_and(|root| valid_motion_file(&root, path, &id))
+                        && cache_path(w).is_some_and(|root| valid_motion_file(&root, path, &id, kind))
                 });
             let result = if let Some(path) = path
-                && motion_source(w, &chat, &id)?.is_some_and(|(_, current)| current == identity)
+                && motion_source(w, &chat, &id)?.is_some_and(|(row, current)| {
+                    current == identity && MotionKind::of(&row.content) == Some(kind)
+                })
+                && let Some(lease) = motion_lease(path, staging, &value["ok"])
             {
                 // Playback derivatives are private cache files. They never use
                 // the attachment download destination or survive a restart
                 // without fresh lifecycle evidence.
-                w.utilities.media_facts.borrow_mut().motion.insert(
-                    (chat.clone(), id.clone()),
-                    MotionLease {
-                        path: path.clone(),
-                        _staging: staging,
-                    },
-                );
+                let path = lease.path.clone();
+                w.utilities.media_facts.borrow_mut().motion.insert((chat.clone(), id.clone()), lease);
                 Ok(path)
             } else {
                 Err(motion_error(w.locale))
@@ -1310,12 +1453,33 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
     Ok(())
 }
 
+fn motion_lease(path: PathBuf, staging: TempDir, value: &Value) -> Option<MotionLease> {
+    let (expires_at, expiry_task) = match value.get("motionExpiresAt") {
+        Some(deadline) => {
+            let at = deadline.as_i64().filter(|at| *at > now())?;
+            let until = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(at).ok()?))?;
+            let delay = until.duration_since(std::time::SystemTime::now()).ok()?;
+            let file = path.clone();
+            let task = tokio::runtime::Handle::try_current().ok()?.spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = fs::remove_file(file);
+            });
+            (Some(at), Some(task))
+        }
+        None => (None, None),
+    };
+    Some(MotionLease { path, _staging: staging, expires_at, expiry_task })
+}
+
 fn preflight_rejection(value: &Value) -> Option<Refusal> {
     match value["error"].as_str()? {
         "media quote not found" => Some(Refusal::QuoteUnavailable),
         "media mentions require an image or video caption"
         | "invalid group mention"
         | "mentions require a group"
+        | "invalid document options"
+        | "missing media path"
+        | "media file not found"
         | "view-once requires an image without quote or mentions"
         // Legacy bridge extname(undefined) rejects before opening the file.
         | "The \"path\" argument must be of type string. Received undefined" => Some(Refusal::Unavailable),
@@ -1511,6 +1675,97 @@ mod tests {
     }
 
     #[test]
+    fn forced_documents_keep_the_original_bytes_and_use_an_unambiguous_wire_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        let bytes = b"%PDF synthetic attachment";
+        for (name, mime) in [
+            ("looks-like-a-picture.png", "image/png"),
+            ("preview.gif", "image/gif"),
+            ("sticker.webp", "image/webp"),
+            ("movie.mp4", "video/mp4"),
+            ("unknown.blob", "application/octet-stream"),
+        ] {
+            let path = root.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            let (file, staging) = prepare_attachment(&w, &path, true).unwrap();
+            assert!(staging.is_none());
+            assert_eq!(file.kind, "document");
+            assert_eq!(file.mime, mime);
+            assert_eq!(file.metadata, json!({"name": name}));
+            assert_eq!(file.wire_path(), json!({"document": &file.path}));
+            assert!(file.wire_path().as_str().is_none());
+            assert_eq!(fs::read(&file.path).unwrap(), bytes);
+        }
+        assert!(prepare_attachment(&w, &root.path().join("looks-like-a-picture.png"), false).is_none());
+    }
+
+    #[test]
+    fn file_batch_refusal_restores_every_unsent_file_once_and_never_retries_uncertain_delivery() {
+        let root = tempfile::tempdir().unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        let owner = "15550000099@s.whatsapp.net";
+        w.me = Some(owner.into());
+        w.link = LinkStatus::Connected;
+        let path = |name| {
+            let path = root.path().join(name);
+            fs::write(&path, b"synthetic").unwrap();
+            path
+        };
+        let first = path("first.pdf");
+        let duplicate = path("twice.pdf");
+        let pending = |id, who| Pending::Send {
+            message: json!({
+                "chat": CHAT, "id": id, "fromMe": true, "sender": owner, "ts": 123,
+                "text": "fixture caption", "kind": "document"
+            }),
+            account: Some(who),
+            draft: Some((Some("original quote".into()), Unsent::Files {
+                paths: vec![first.clone()],
+                documents: true,
+                view_once: false,
+                caption: Some("fixture caption".into()),
+            })),
+            remaining: Some(FileBatch {
+                documents: true,
+                files: [duplicate.clone(), duplicate.clone()].into_iter()
+                    .map(|path| (path.clone(), (local_file(&path).unwrap(), None)))
+                    .collect(),
+            }),
+            _staging: None,
+        };
+        response(&mut w, pending("refused", owner.to_owned()), &json!({"error": "media quote not found"})).unwrap();
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Event::SendRefused {
+                chat, quoting: Some(quote), reason: Refusal::QuoteUnavailable,
+                unsent: Unsent::Files { paths, documents: true, view_once: false, caption: Some(caption) }
+            } if chat == CHAT && quote.id == "original quote" && caption == "fixture caption"
+                && paths == [first.clone(), duplicate.clone(), duplicate.clone()]
+        ));
+        assert!(received.try_recv().is_err());
+        assert!(w.archive.message(CHAT, "refused").unwrap().is_none());
+
+        response(&mut w, pending("uncertain", owner.to_owned()), &json!({"error": "acknowledgment lost"})).unwrap();
+        let refused: Vec<_> = received.try_iter().filter(|event| matches!(event, Event::SendRefused { .. })).collect();
+        assert!(matches!(
+            refused.as_slice(),
+            [Event::SendRefused {
+                quoting: None, unsent: Unsent::Files { paths, documents: true, caption: None, .. }, ..
+            }] if paths == &[duplicate.clone(), duplicate.clone()]
+        ));
+        assert_eq!(w.archive.message(CHAT, "uncertain").unwrap().unwrap().status, Delivery::Failed);
+
+        response(&mut w, pending("other-account", CHAT.to_owned()), &json!({"error": "missing media path"})).unwrap();
+        assert!(received.try_recv().is_err());
+        assert!(w.archive.message(CHAT, "other-account").unwrap().is_none());
+    }
+
+    #[test]
     fn private_send_options_are_not_downgraded() {
         let group = "12345@g.us";
         let mentions = [CHAT.to_owned()];
@@ -1588,7 +1843,9 @@ mod tests {
         let mut bytes = pixels_only.clone();
         bytes.extend_from_slice(b"private fixture data");
         fs::write(&original.path, &bytes).unwrap();
-        assert!(prepare_attachment(&w, &original.path, true).is_none());
+        let (document, _document_stage) = prepare_attachment(&w, &original.path, true).unwrap();
+        assert_eq!(document.kind, "document");
+        assert_eq!(fs::read(document.path).unwrap(), bytes);
         let (prepared, _staging) = prepare_attachment(&w, &original.path, false).unwrap();
         assert_eq!(fs::read(prepared.path).unwrap(), pixels_only);
         drop(source);
@@ -2006,6 +2263,7 @@ mod tests {
         );
         let (_, identity) = motion_source(&w, CHAT, "fixture").unwrap().unwrap();
         let request = |staging| Pending::Motion {
+            kind: MotionKind::StickerAudio,
             chat: CHAT.into(),
             id: "fixture".into(),
             account: own.into(),

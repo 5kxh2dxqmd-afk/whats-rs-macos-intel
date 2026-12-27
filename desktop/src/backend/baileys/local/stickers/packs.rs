@@ -1,11 +1,15 @@
 //! Native pack requests and account-scoped, opened-pack cache.
 use super::*;
 use crate::model::{Content, StickerPack};
+use serde::{Deserialize, Serialize};
+
+mod share_media;
 
 const PACK_LIMIT: usize = 60;
 const NATIVE_STICKER_BYTES: u64 = 1024 * 1024;
 pub(super) const PACK_BYTES: u64 = 64 * 1024 * 1024;
 const UNAVAILABLE: &str = "This sticker pack is no longer available";
+const PACK_SOURCE: &str = "pack-source.json";
 
 #[derive(Default)]
 pub(super) struct PreviewState {
@@ -18,7 +22,7 @@ struct Opened {
     dir: PathBuf,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Source {
     owner: Option<String>,
     chat: String,
@@ -32,12 +36,12 @@ pub(in crate::backend::baileys) struct Pending {
     owner: Option<String>,
     account: Arc<Mutex<bool>>,
     kind: PendingKind,
-    staging: tempfile::TempDir,
 }
 
 enum PendingKind {
-    View { serial: u64, source: Source },
-    Send { fallback: Value },
+    View { serial: u64, source: Source, staging: tempfile::TempDir },
+    Send { fallback: Value, _staging: tempfile::TempDir },
+    Favorite(favorites::Change),
 }
 
 pub(super) fn view(
@@ -105,6 +109,8 @@ pub(super) fn add(
             fs::write(copy.join(format!("{index:03}.webp")), bytes)
                 .map_err(|error| error.to_string())?;
         }
+        let provenance = serde_json::to_vec(&opened.source).map_err(|error| error.to_string())?;
+        fs::write(copy.join(PACK_SOURCE), provenance).map_err(|error| error.to_string())?;
         let _publication = w.local.sticker_session.0.lock().unwrap();
         let root = ensure_directory(&dirs.state, &["stickers", "packs"])?;
         publish_pack(copy, &root, name)
@@ -127,10 +133,20 @@ pub(in crate::backend::baileys) fn bridge_command(
     cmd: Command,
     request: impl FnOnce(Pending) -> Request,
 ) -> crate::archive::Result<Option<Command>> {
+    if matches!(cmd, Command::SaveSticker { .. } | Command::ForgetSticker { .. }) {
+        if let Some((params, change)) = favorites::take(w, &cmd)? {
+            bridge.ask("stickerFavorite", params, request(Pending {
+                owner: w.me.clone(),
+                account: Arc::clone(&w.local.sticker_session.0),
+                kind: PendingKind::Favorite(change),
+            }));
+        }
+        return Ok(None);
+    }
     let Some(dirs) = w.dirs.as_ref() else {
         return Ok(Some(cmd));
     };
-    let (method, params, staging, kind) = match cmd {
+    let (method, params, kind) = match cmd {
         Command::ViewStickerPack { chat, message } => {
             let Some(source) = source(&w.archive, &chat, &message)? else {
                 view_error(w.ui, w.locale, UNAVAILABLE);
@@ -152,10 +168,10 @@ pub(in crate::backend::baileys) fn bridge_command(
                 Ok((params, staging)) => (
                     "download",
                     params,
-                    staging,
                     PendingKind::View {
                         serial: w.local.sticker_session.1.serial,
                         source,
+                        staging,
                     },
                 ),
                 Err(error) => {
@@ -170,7 +186,7 @@ pub(in crate::backend::baileys) fn bridge_command(
                 return Ok(None);
             }
             let fresh = w.archive.messages(&chat, None, 1)?.is_empty();
-            let (staging, name, emojis) = match prepare_native(dirs, &dir) {
+            let (staging, name, emojis) = match prepare_native(&w.archive, dirs, &dir) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     send_error(w, &error);
@@ -191,7 +207,7 @@ pub(in crate::backend::baileys) fn bridge_command(
                 "ts": now(), "fromMe": true, "sender": w.me,
                 "media": { "stickerPack": { "name": name, "publisher": "", "count": emojis.len() } }
             });
-            ("sendFile", params, staging, PendingKind::Send { fallback })
+            ("sendFile", params, PendingKind::Send { fallback, _staging: staging })
         }
         other => return Ok(Some(other)),
     };
@@ -202,7 +218,6 @@ pub(in crate::backend::baileys) fn bridge_command(
             owner: w.me.clone(),
             account: Arc::clone(&w.local.sticker_session.0),
             kind,
-            staging,
         }),
     );
     Ok(None)
@@ -218,7 +233,8 @@ pub(in crate::backend::baileys) fn response(
     }
     let ok = value.get("ok");
     match pending.kind {
-        PendingKind::Send { mut fallback } => {
+        PendingKind::Favorite(change) => favorites::complete(w, change, ok.is_some_and(Value::is_null)),
+        PendingKind::Send { mut fallback, _staging } => {
             if let Some(timestamp) = ok.and_then(|ok| ok["ts"].as_i64()).filter(|ts| *ts > 0) {
                 fallback["ts"] = json!(timestamp);
             }
@@ -227,6 +243,7 @@ pub(in crate::backend::baileys) fn response(
         PendingKind::View {
             serial,
             source: requested,
+            staging,
         } => {
             if w.local.sticker_session.1.serial != serial {
                 return Ok(());
@@ -242,7 +259,7 @@ pub(in crate::backend::baileys) fn response(
                 .zip(ok)
                 .ok_or("WhatsApp did not return the sticker pack")
                 .and_then(|(dirs, ok)| {
-                    install_view(dirs, &requested, pending.staging.path(), ok)
+                    install_view(dirs, &requested, staging.path(), ok)
                         .map_err(|_| "The sticker pack could not be read")
                 });
             match result {
@@ -353,6 +370,7 @@ fn stage(dirs: &AccountDirs, prefix: &str) -> Result<tempfile::TempDir, String> 
 }
 
 fn prepare_native(
+    archive: &Archive,
     dirs: &AccountDirs,
     dir: &Path,
 ) -> Result<(tempfile::TempDir, String, Vec<Vec<String>>), String> {
@@ -364,6 +382,7 @@ fn prepare_native(
     {
         return Err(UNSAFE_PATH.into());
     }
+    check_share_source(archive, dir)?;
     let mut stickers = checked_files(dir, PACK_BYTES, NATIVE_STICKER_BYTES, PACK_LIMIT)?;
     let manifest = dir.join("pack.json");
     let manifest = if manifest.exists() {
@@ -390,6 +409,7 @@ fn prepare_native(
     }
     let staging = stage(dirs, "send-pack-")?;
     let mut emojis = Vec::with_capacity(stickers.len());
+    let mut artwork = HashSet::new();
     for (index, sticker) in stickers.iter().enumerate() {
         let bytes = read_bounded(sticker, NATIVE_STICKER_BYTES)?;
         let (width, height) = dimensions(&bytes)?;
@@ -421,18 +441,41 @@ fn prepare_native(
                 .write_image(&tray, TRAY_SIDE, TRAY_SIDE, image::ExtendedColorType::Rgba8)
                 .map_err(|error| error.to_string())?;
         }
-        let tags = crate::sticker_meta::emojis(&bytes);
+        let tags = crate::sticker_meta::emojis(&bytes).into_iter()
+            .flat_map(|tag| crate::sticker_meta::clean_emojis(&tag))
+            .collect::<Vec<_>>();
         if tags.iter().any(|tag| tag.encode_utf16().count() > 64) {
             return Err("A sticker's emoji metadata is too long".into());
         }
         emojis.push(tags);
-        fs::write(staging.path().join(format!("{index:03}.webp")), bytes)
+        let public = share_media::image_only(&bytes)?;
+        if !artwork.insert(sticker_store::content_hash(&public)) {
+            return Err("This sticker pack contains duplicate images".into());
+        }
+        fs::write(staging.path().join(format!("{index:03}.webp")), public)
             .map_err(|error| error.to_string())?;
     }
     if emojis.iter().map(Vec::len).sum::<usize>() > 180 {
         return Err("The sticker pack has too many emojis".into());
     }
     Ok((staging, name.to_owned(), emojis))
+}
+
+fn check_share_source(archive: &Archive, dir: &Path) -> Result<(), String> {
+    let path = dir.join(PACK_SOURCE);
+    match plain_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_file() => {}
+        _ => return Err(UNSAFE_PATH.into()),
+    }
+    let original: Source = serde_json::from_slice(&read_bounded(&path, 32 * 1024)?)
+        .map_err(|_| UNSAFE_PATH.to_owned())?;
+    if source(archive, &original.chat, &original.message)
+        .map_err(|error| error.to_string())?.as_ref() != Some(&original)
+    {
+        return Err("The original sticker pack is no longer available to share".into());
+    }
+    Ok(())
 }
 
 pub(super) fn checked_files(
@@ -687,7 +730,8 @@ mod tests {
         let root = ensure_directory(&dirs.state, &["stickers", "packs"]).unwrap();
         let pack = sticker_store::create_local_pack(&root, "Fixture", now()).unwrap();
         fs::write(pack.join("sticker.webp"), sticker()).unwrap();
-        let (stage, name, emojis) = prepare_native(&dirs, &pack).unwrap();
+        let archive = Archive::in_memory().unwrap();
+        let (stage, name, emojis) = prepare_native(&archive, &dirs, &pack).unwrap();
         assert_eq!(name, "Fixture");
         assert_eq!(emojis.len(), 1);
         assert!(
@@ -696,6 +740,6 @@ mod tests {
                 .starts_with(b"\x89PNG\r\n\x1a\n")
         );
         assert!(stage.path().join("000.webp").is_file());
-        assert!(prepare_native(&dirs, stage.path()).is_err());
+        assert!(prepare_native(&archive, &dirs, stage.path()).is_err());
     }
 }

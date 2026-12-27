@@ -146,6 +146,28 @@ test('image posting rechecks the audience after upload and relays only to the cu
   assert.ok(sock.sends[0]?.message.imageMessage?.directPath);
 });
 
+test('a post cannot use a blocklist fetched before a reconnect', async () => {
+  privacy({ mode: Mode.ALLOW_LIST, userJid: [A] });
+  sock.fetchBlocklist = async () => {
+    sock.ev.emit('connection.update', { connection: 'close' });
+    privacy({ mode: Mode.ALLOW_LIST, userJid: [B] });
+    return [];
+  };
+  await assert.rejects(wa.postStatus(draft), /offline/);
+  assert.deepEqual(sock.sends, []);
+  assert.ok(!store.pending(0).some(e => e.event === 'statusPosts'));
+});
+
+test('a receipt cannot use permission fetched before a reconnect', async () => {
+  receive('live');
+  sock.fetchPrivacySettings = async () => {
+    sock.ev.emit('connection.update', { connection: 'close' });
+    return { readreceipts: 'all' };
+  };
+  await assert.rejects(wa.viewStatus({ id: 'live', sender: A }), /offline/);
+  assert.deepEqual(sock.reads, []);
+});
+
 test('expired and revoked posts cannot be read; reception does not send read receipts', async () => {
   const cutoff = now() - 86400;
   assert.equal(storyExpiry(cutoff, cutoff + 86400), undefined);

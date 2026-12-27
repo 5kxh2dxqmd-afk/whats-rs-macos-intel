@@ -29,6 +29,8 @@ const VIDEO_BITRATE = 600_000;
 /** Longest side of a remote preview frame. The other side keeps its own aspect ratio. */
 const REMOTE_MAX = 480;
 const REMOTE_FPS_GAP_MS = 70;
+const MAX_REMOTE_DECODERS = 8;
+const REMOTE_IDLE_MS = 6_000;
 const PREVIEW_W = 320;
 const PREVIEW_H = 180;
 const PREVIEW_EVERY = 3;
@@ -62,6 +64,7 @@ interface DeviceEntry extends CallDevice { route: InputSpec }
 interface DeviceCatalog {
   choices: Record<CallDeviceKind, DeviceEntry[]>;
   defaults: Partial<Record<CallDeviceKind, InputSpec>>;
+  echoPairs?: { source: string; sink: string }[];
 }
 let deviceCache: { ffmpeg: string; at: number; catalog: Promise<DeviceCatalog> } | undefined;
 
@@ -243,9 +246,22 @@ export function parsePulseDevices(text: string) {
   });
 }
 
+/** Existing modules only; never load a module or change the system defaults.
+ * Only explicitly paired endpoints that FFmpeg also lists can become routes. */
+export function parsePulseEchoPairs(text: string) {
+  return text.split(/\r?\n/).flatMap(line => {
+    const [, module, args] = line.split('\t');
+    if (module !== 'module-echo-cancel' || !args) return [];
+    const source = /(?:^|\s)source_name=([a-zA-Z0-9_.-]+)(?=\s|$)/.exec(args)?.[1];
+    const sink = /(?:^|\s)sink_name=([a-zA-Z0-9_.-]+)(?=\s|$)/.exec(args)?.[1];
+    return source && sink ? [{ source, sink }] : [];
+  });
+}
+
 async function probeDevices(ffmpeg: string): Promise<DeviceCatalog> {
   const choices: DeviceCatalog['choices'] = { microphone: [], camera: [], speaker: [] };
   const defaults: DeviceCatalog['defaults'] = {};
+  let echoPairs: DeviceCatalog['echoPairs'];
   if (process.platform === 'win32') {
     const devices = parseDshowDevices(await probeText(ffmpeg, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], 8_000));
     for (const kind of ['microphone', 'camera'] as const) {
@@ -270,14 +286,16 @@ async function probeDevices(ffmpeg: string): Promise<DeviceCatalog> {
   } else {
     const formats = await probeText(ffmpeg, ['-hide_banner', '-devices']);
     if (/\bpulse\b/.test(formats)) {
-      const [sources, sinks] = await Promise.all([
+      const [sources, sinks, modules] = await Promise.all([
         probeText(ffmpeg, ['-hide_banner', '-sources', 'pulse']),
         probeText(ffmpeg, ['-hide_banner', '-sinks', 'pulse']),
+        probeText('pactl', ['list', 'short', 'modules'], 2_000),
       ]);
       choices.microphone = parsePulseDevices(sources).filter(device => !device.name.endsWith('.monitor'))
         .map(({ name, label }) => entry('microphone', label, { format: 'pulse', input: name }));
       choices.speaker = parsePulseDevices(sinks)
         .map(({ name, label }) => entry('speaker', label, { format: 'pulse', input: name }));
+      echoPairs = parsePulseEchoPairs(modules);
       defaults.microphone = { format: 'pulse', input: 'default' };
     } else if (/\balsa\b/.test(formats)) {
       defaults.microphone = { format: 'alsa', input: 'default' };
@@ -291,7 +309,7 @@ async function probeDevices(ffmpeg: string): Promise<DeviceCatalog> {
       defaults.camera = choices.camera[0]?.route;
     }
   }
-  return { choices, defaults };
+  return { choices, defaults, echoPairs };
 }
 
 function findDevices(ffmpeg: string, refresh = false): Promise<DeviceCatalog> {
@@ -331,7 +349,7 @@ export async function resolveCallDevice(kind: CallDeviceKind, id: string | null)
     if (!route && kind !== 'speaker') throw new Error(`No ${kind} was found for calls.`);
     return route;
   }
-  const device = deviceEntry(catalog, kind, id);
+  const device = deviceEntry(catalog, kind, id) ?? deviceEntry(await findDevices(ffmpeg, true), kind, id);
   if (!device) throw new Error(`The selected ${kind} is no longer available for calls.`);
   return device.route;
 }
@@ -351,8 +369,26 @@ export function planWithCatalog(tools: ToolPaths, catalog: DeviceCatalog, wantsV
     devices.selected[kind] = found?.id ?? null;
     return found?.route ?? catalog.defaults[kind];
   };
-  const audio = choose('microphone');
-  const speaker = choose('speaker');
+  let audio = choose('microphone');
+  let speaker = choose('speaker');
+  // The echo filter needs the matching playback reference. A selected
+  // echo-cancel source or sink can bring along its other half, but never
+  // override a user's explicitly chosen endpoint.
+  if (preferred?.speaker == null && audio?.format === 'pulse') {
+    const pair = catalog.echoPairs?.find(pair => pair.source === audio?.input);
+    const paired = pair && catalog.choices.speaker.find(device => device.route.input === pair.sink);
+    if (paired) {
+      speaker = paired.route;
+      devices.selected.speaker = paired.id;
+    }
+  } else if (preferred?.microphone == null && speaker?.format === 'pulse') {
+    const pair = catalog.echoPairs?.find(pair => pair.sink === speaker?.input);
+    const paired = pair && catalog.choices.microphone.find(device => device.route.input === pair.source);
+    if (paired) {
+      audio = paired.route;
+      devices.selected.microphone = paired.id;
+    }
+  }
   const video = choose('camera');
   if (!audio) throw new Error('No microphone was found for calls.');
   if (wantsVideo && !video) throw new Error('No camera was found for video calls.');
@@ -456,10 +492,20 @@ export function remoteVideoArgs(plan: MediaPlan, orientation = 0): string[] {
 
 export type FrameSource = 'remote' | 'local';
 
+interface RemoteDecoder {
+  process: ChildProcess;
+  stream: Readable;
+  orientation: number;
+  device?: string;
+  touched: number;
+}
+
 interface MediaSessionOptions {
   call: VoipCall;
   plan: MediaPlan;
-  onFrame?: (jpeg: Buffer, source: FrameSource) => void;
+  onFrame?: (jpeg: Buffer, source: FrameSource, sender?: string) => void;
+  onRemoteStopped?: (sender?: string) => void;
+  canWatch?: (sender: string) => boolean;
   onProblem?: (what: string, error?: unknown) => void;
   spawn?: (cmd: string, args: string[], stdio: ('ignore' | 'pipe')[]) => ChildProcess;
 }
@@ -468,7 +514,9 @@ interface MediaSessionOptions {
 export class MediaSession {
   #call: VoipCall;
   #plan: MediaPlan;
-  #onFrame?: (jpeg: Buffer, source: FrameSource) => void;
+  #onFrame?: (jpeg: Buffer, source: FrameSource, sender?: string) => void;
+  #onRemoteStopped?: (sender?: string) => void;
+  #canWatch?: (sender: string) => boolean;
   #onProblem: (what: string, error?: unknown) => void;
   #spawnProcess: NonNullable<MediaSessionOptions['spawn']>;
   #destroyed = false;
@@ -486,13 +534,10 @@ export class MediaSession {
   #videoPlayer?: VideoPlayer;
   #videoResource?: VideoResource;
   #videoSub?: { unsubscribe(): void };
-  #h264?: Readable;
-  #decoder?: ChildProcess;
   #remote = false;
-  /** Rotation the remote decoder was built with (0, 90, 180 or 270 degrees). */
-  #remoteOrientation: number | undefined;
+  #remoteDecoders = new Map<string, RemoteDecoder>();
   #remoteListener?: (frame: ReceivedVideoFrame) => void;
-  #lastFrame = 0;
+  #remoteSweep?: ReturnType<typeof setInterval>;
   #preview?: ChildProcess;
   #previewPending: Buffer = Buffer.alloc(0);
   #previewFrames = 0;
@@ -503,6 +548,8 @@ export class MediaSession {
     this.#call = options.call;
     this.#plan = { ...options.plan };
     this.#onFrame = options.onFrame;
+    this.#onRemoteStopped = options.onRemoteStopped;
+    this.#canWatch = options.canWatch;
     this.#onProblem = options.onProblem ?? ((what, error) => log('warn', `call ${what}`, error));
     this.#spawnProcess = options.spawn ?? ((cmd, args, stdio) =>
       spawn(cmd, args, { stdio: stdio as never, shell: false, windowsHide: true }));
@@ -768,43 +815,63 @@ export class MediaSession {
     this.#camStream = undefined;
   }
 
-  /** Starts a fresh remote subscription and decoder with the given rotation. */
-  #startRemoteDecoder(orientation: number) {
-    if (this.#destroyed || !this.#remote) return;
-    this.#remoteOrientation = orientation;
-    const oldStream = this.#h264;
-    this.#h264 = undefined;
-    try { oldStream?.unpipe(); } catch {}
-    try { oldStream?.destroy(); } catch {}
-    const oldDecoder = this.#decoder;
-    this.#decoder = undefined;
-    if (oldDecoder) {
-      try { oldDecoder.stdin?.destroy(); } catch {}
-      this.#kill(oldDecoder);
+  #dropRemoteDecoder(sender: string, notify: boolean) {
+    const decoder = this.#remoteDecoders.get(sender);
+    if (!decoder) return;
+    this.#remoteDecoders.delete(sender);
+    decoder.stream.unpipe();
+    decoder.stream.destroy();
+    decoder.process.stdin?.destroy();
+    this.#kill(decoder.process);
+    if (notify) this.#onRemoteStopped?.(sender || undefined);
+  }
+
+  stopRemoteVideo(jid?: string) {
+    for (const [sender, decoder] of this.#remoteDecoders) {
+      if ((!sender && !this.#call.isGroup) || (jid && (sender === jid || decoder.device === jid))) {
+        this.#dropRemoteDecoder(sender, true);
+      }
     }
-    // A fresh subscription waits for a keyframe and asks the sender for one, so
-    // a rotation never feeds the new decoder the tail of the old picture.
-    const stream = this.#call.receiver.video();
-    this.#h264 = stream;
-    const decoder = this.#spawn(this.#plan.ffmpeg, remoteVideoArgs(this.#plan, orientation), ['pipe', 'pipe', 'pipe']);
-    this.#decoder = decoder;
+  }
+
+  /** One keyframe-gated stream per sender. Never pass the group's mixed call id to the decoder. */
+  #startRemoteDecoder(sender: string, orientation: number, device?: string) {
+    const existing = this.#remoteDecoders.get(sender);
+    if (!existing && this.#remoteDecoders.size >= MAX_REMOTE_DECODERS) return;
+    this.#dropRemoteDecoder(sender, false);
+    const stream = this.#call.receiver.video(device || sender || undefined);
+    let decoder: ChildProcess;
+    try {
+      decoder = this.#spawn(this.#plan.ffmpeg, remoteVideoArgs(this.#plan, orientation), ['pipe', 'pipe', 'pipe']);
+    } catch (error) {
+      stream.destroy();
+      this.#onRemoteStopped?.(sender || undefined);
+      this.#problem('remote video', error);
+      return;
+    }
+    const live: RemoteDecoder = { process: decoder, stream, orientation, device, touched: performance.now() };
+    this.#remoteDecoders.set(sender, live);
     let err = '';
     decoder.stderr!.on('data', d => { err = (err + String(d)).slice(-2_000); });
     decoder.stdin!.on('error', () => {});
-    decoder.once('error', error => { if (this.#decoder === decoder) this.#problem('remote video', error); });
-    decoder.once('close', code => {
-      if (this.#decoder === decoder && code && code !== 0) this.#problem('remote video', new Error(err.trim() || `FFmpeg exited with ${code}`));
-    });
-    stream.on('error', error => { if (this.#h264 === stream) this.#problem('remote video', error); });
+    const failed = (error?: unknown) => {
+      if (this.#remoteDecoders.get(sender) !== live) return;
+      this.#dropRemoteDecoder(sender, true);
+      if (error) this.#problem('remote video', error);
+    };
+    decoder.once('error', failed);
+    decoder.once('close', code => failed(code ? new Error(err.trim() || `FFmpeg exited with ${code}`) : undefined));
+    stream.on('error', failed);
     stream.pipe(decoder.stdin!);
     const splitter = new JpegSplitter();
+    let lastFrame = -Infinity;
     decoder.stdout!.on('data', (chunk: Buffer) => {
-      if (this.#decoder !== decoder) return;
+      if (this.#remoteDecoders.get(sender) !== live) return;
       for (const jpeg of splitter.push(chunk)) {
         const now = performance.now();
-        if (now - this.#lastFrame < REMOTE_FPS_GAP_MS) continue;
-        this.#lastFrame = now;
-        try { this.#onFrame?.(jpeg, 'remote'); } catch (error) { this.#problem('remote video', error); }
+        if (now - lastFrame < REMOTE_FPS_GAP_MS) continue;
+        lastFrame = now;
+        try { this.#onFrame?.(jpeg, 'remote', sender || undefined); } catch (error) { this.#problem('remote video', error); }
       }
     });
   }
@@ -815,17 +882,32 @@ export class MediaSession {
    * the rotated aspect ratio, so a portrait phone arrives as a portrait picture.
    */
   watchRemoteVideo() {
-    if (this.#destroyed || this.#remote || this.#call.isGroup) return;
+    if (this.#destroyed || this.#remote) return;
     this.#remote = true;
     const receiver = this.#call.videoReceiver;
     if (receiver && typeof receiver.on === 'function') {
       this.#remoteListener = (frame: ReceivedVideoFrame) => {
+        const sender = this.#call.isGroup ? frame.sender : '';
+        if (this.#call.isGroup && (!sender || this.#canWatch?.(sender) === false)) return;
+        if (sender && this.#remoteDecoders.has('')) this.#dropRemoteDecoder('', true);
+        const device = sender ? frame.device || sender : undefined;
         const orientation = orientationDegrees(frame.orientation);
-        if (orientation !== this.#remoteOrientation) this.#startRemoteDecoder(orientation);
+        const active = this.#remoteDecoders.get(sender);
+        if (!active || active.orientation !== orientation || active.device !== device) {
+          this.#startRemoteDecoder(sender, orientation, device);
+        } else {
+          active.touched = performance.now();
+        }
       };
       receiver.on('frame', this.#remoteListener);
     }
-    this.#startRemoteDecoder(0);
+    this.#remoteSweep = setInterval(() => {
+      const time = performance.now();
+      for (const [sender, decoder] of this.#remoteDecoders) {
+        if (time - decoder.touched > REMOTE_IDLE_MS) this.#dropRemoteDecoder(sender, true);
+      }
+    }, REMOTE_IDLE_MS / 2);
+    if (!this.#call.isGroup) this.#startRemoteDecoder('', 0);
   }
 
   destroy() {
@@ -842,13 +924,8 @@ export class MediaSession {
       this.#remoteListener = undefined;
     }
     this.#remote = false;
-    this.#remoteOrientation = undefined;
-    try { this.#h264?.destroy(); } catch {}
-    this.#h264 = undefined;
-    const decoder = this.#decoder;
-    this.#decoder = undefined;
-    try { decoder?.stdin?.destroy(); } catch {}
-    this.#kill(decoder);
+    clearInterval(this.#remoteSweep);
+    for (const sender of this.#remoteDecoders.keys()) this.#dropRemoteDecoder(sender, false);
 
     for (const proc of this.#procs) this.#kill(proc);
   }

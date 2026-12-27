@@ -1,6 +1,6 @@
 # whats-rs desktop preview (experimental, isolated, not published)
 
-**Status:** Experimental local Windows x64 preview at commit `587f006` (2026-12-27). It is **not a release**: there is no public asset, tag, CI job, or installer for it. Existing published `whats-rs.exe` releases and CI packaging remain the default iced client in `crates/dak` with the Baileys bridge; they do not include this preview.
+**Status:** Experimental Windows x64 preview. Offline fixture CI is separate from release packaging. The published executable still uses the iced client in `crates/dak`. There is no public preview asset or installer.
 
 `desktop/` is the partial [ZapFast](../../UPSTREAM.md) import extended with a Baileys backend and separately built/packaged by `packaging/package-desktop.ps1`. It is excluded from the root Cargo workspace and `.github/workflows/windows.yml`, uses a separate `whats-rs-preview` profile, and has no migration from the default client. Packaging produces a local ZIP with `whats-rs.exe`, `runtime/node.exe` (Node.js 26.3.1 x64), `bridge/`, and notice files; extract it and keep the sibling directories together.
 
@@ -10,8 +10,11 @@ Coverage and remaining gaps: [desktop Baileys port matrix](../desktop-port-matri
 
 All checks are local and synthetic; none contacted WhatsApp.
 
-- **Bridge:** `npm test` in `bridge/` passed **197** synthetic tests.
-- **Desktop:** `cargo test --locked --lib` in `desktop/` with isolated `DAK_DATA` passed **3,602** tests with **0 failures and 27 ignored** after the Communities test cleanup fix. This run used synthetic fixtures and did not verify paired devices.
+- **Bridge:** `npm test` in `bridge/` passed **215** synthetic tests. See the [separate upstream experiment](../BAILEYS.md#isolated-upstream-experiment).
+- **Desktop:** `cargo test --locked --lib` in `desktop/` with isolated `DAK_DATA` passed **3,621** tests with **0 failures and 27 ignored**.
+- **Legacy client:** `cargo test --locked -p dak` passed 260 tests with 6 ignored.
+- **Reliability:** The packaged offline reconnect smoke passed. The two-hour run exited early with code 0, so sustained reliability remains unverified.
+- **Scope:** Local Clear Chat keeps stars and checks the confirmed message range. The experimental MCP transport denies reads without authoritative unlock evidence. Migration routines have synthetic coverage only; there is no user-facing import or login transfer.
 - **Production check:** production `cargo check` passed.
 - **Local-only smoke ZIP:** the `-LocalSmokeOnly` smoke ZIP under `target/desktop-proof/` (SHA-256 `a5ae0a1c113d9542435f160eb452063c6a6c9aafff47811d9dbcf01829a42430`) passed `packaging/smoke-desktop.ps1` against the offline simulated bridge: it completed the simulated `hello`/`connect` handshake, opened a responsive window, and shut down gracefully. It is a non-distributable local smoke artifact, not a release. The optimized build used for this smoke was started before the final subgroup UX and translation edits, so it is **not exact `587f006`**.
 - **Not verified live:** WhatsApp pairing (QR or phone code), real messages, history sync, media, calls, communities, Status, migration, or MCP. Desktop test totals are not stated here.

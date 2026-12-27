@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -340,6 +340,46 @@ test('sendFile sends picker MP4s with GIF playback without changing legacy video
     path: join(dir, 'still.jpg'), gifPlayback: true,
   } }), /requires an MP4/);
   assert.equal(sock.calls.length, 2);
+});
+
+test('force-document paths keep inline extensions, original bytes and document names', async () => {
+  for (const [name, mimetype] of [
+    ['photo.png', 'image/png'],
+    ['photo.JPG', 'image/jpeg'],
+    ['animation.gif', 'image/gif'],
+    ['sticker.webp', 'image/webp'],
+    ['video.mp4', 'video/mp4'],
+    ['unknown.blob', 'application/octet-stream'],
+  ]) {
+    const path = join(dir, name);
+    // Deliberately make the bytes inconsistent with the extension. A forced
+    // document must not sniff, re-encode, convert a GIF, or extract a preview.
+    const bytes = Buffer.from([0, 1, 2, 255]);
+    writeFileSync(path, bytes);
+    await wa.sendFile({ chat: PEER, id: name, caption: 'fixture', media: { path: { document: path } } });
+    assert.deepEqual(sock.calls.at(-1), ['send', PEER, {
+      document: { url: path }, mimetype, fileName: name, caption: 'fixture',
+    }, { messageId: name }]);
+    assert.deepEqual(readFileSync(path), bytes);
+  }
+});
+
+test('force-document paths cannot downgrade view-once, GIF or voice options', async () => {
+  const path = join(dir, 'fixture.png');
+  writeFileSync(path, 'synthetic');
+  const options = { chat: PEER, id: 'F1', media: { path: { document: path } } };
+  for (const send of [
+    { ...options, media: { ...options.media, viewOnce: true } },
+    { ...options, media: { ...options.media, gifPlayback: true } },
+    { ...options, voice: true },
+  ]) {
+    await assert.rejects(wa.sendFile(send), /invalid document options/);
+  }
+  await assert.rejects(wa.sendFile({ ...options, caption: 'hello', media: { ...options.media, mentions: [PEER] } }),
+    /media mentions require an image or video caption/);
+  receive({ message: { viewOnceMessageV2: { message: { imageMessage: { caption: 'private' } } } } });
+  await assert.rejects(wa.sendFile({ ...options, media: { ...options.media, quote: 'M1' } }), /quote not found/);
+  assert.equal(sock.calls.length, 0);
 });
 
 test('automatic downloads bound both declared and actual bytes and never leave partial files', async () => {

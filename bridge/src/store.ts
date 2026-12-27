@@ -9,6 +9,17 @@ interface PollVote {
   selected: number[];
 }
 
+export interface SendAttempt {
+  account: string;
+  chat: string;
+  clientId: string;
+  id: string;
+  fingerprint: string;
+  ts: number;
+  state: 'pending' | 'confirmed' | 'refused';
+  error: string | null;
+}
+
 /**
  * Bridge-side state: events the app has not confirmed yet, and the original
  * encoded messages, which replies, downloads and WhatsApp's retry requests need.
@@ -21,8 +32,9 @@ export class Store {
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path);
+    // The reservation must reach disk before a send can leave the process.
     this.#db.exec(`
-      PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024;
+      PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024;
       CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS raw (chat TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS raw_id ON raw (id);
@@ -37,10 +49,21 @@ export class Store {
       CREATE TABLE IF NOT EXISTS alias (lid TEXT PRIMARY KEY, pn TEXT NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS blocked_quotes (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS chat_locks (chat TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS motion_children (
+        chat TEXT NOT NULL, child TEXT NOT NULL, parent TEXT NOT NULL, body BLOB NOT NULL,
+        PRIMARY KEY (chat, child)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS motion_parent ON motion_children(chat, parent);
+      CREATE TABLE IF NOT EXISTS motion_removed (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chat,id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS poll_votes (
         chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL,
         ts INTEGER NOT NULL, vote_id TEXT NOT NULL, selected TEXT NOT NULL,
         PRIMARY KEY (chat, id, sender)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS send_attempts (
+        account TEXT NOT NULL, chat TEXT NOT NULL, client_id TEXT NOT NULL, wire_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, ts INTEGER NOT NULL, state TEXT NOT NULL, error TEXT,
+        PRIMARY KEY (account, chat, client_id), UNIQUE (account, chat, wire_id)
       ) WITHOUT ROWID;`);
     if (!this.#db.prepare('SELECT id FROM identity').get()) this.#db.prepare('INSERT INTO identity VALUES (?)').run(randomUUID());
     this.id = (this.#db.prepare('SELECT id FROM identity').get() as { id: string }).id;
@@ -95,6 +118,42 @@ export class Store {
 
   push(event: DurableEvent): number { return Number(this.#push.run(JSON.stringify(event)).lastInsertRowid) }
   ack(seq: number) { this.#ack.run(seq) }
+
+  /** Keep only the identity, request digest and delivery evidence, never a resendable payload. */
+  sendAttempt(account: string, chat: string, value: string, key: 'client_id' | 'wire_id' = 'client_id'): SendAttempt | undefined {
+    const query = this.#db.prepare(`SELECT account, chat, client_id AS clientId, wire_id AS id, fingerprint, ts, state, error
+      FROM send_attempts WHERE (account = ? OR account IN (SELECT lid FROM alias WHERE pn = ?))
+      AND (chat = ? OR chat IN (SELECT lid FROM alias WHERE pn = ?)) AND ${key} = ?
+      ORDER BY (account = ?) DESC, (chat = ?) DESC LIMIT 1`);
+    return query.get(account, account, chat, chat, value, account, chat) as SendAttempt | undefined;
+  }
+
+  /** Commit before the socket can write. An interrupted pending attempt is never sent again. */
+  beginSend(account: string, chat: string, clientId: string, id: string, fingerprint: string, ts: number): { attempt: SendAttempt; started: boolean } {
+    return this.transaction(() => {
+      const existing = this.sendAttempt(account, chat, clientId) ?? this.sendAttempt(account, chat, id, 'wire_id');
+      if (existing) {
+        if (existing.clientId !== clientId || existing.fingerprint !== fingerprint) throw new Error('Client message ID already used');
+        return { attempt: existing, started: false };
+      }
+      this.#db.prepare(`INSERT INTO send_attempts VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL)`)
+        .run(account, chat, clientId, id, fingerprint, ts);
+      return { attempt: { account, chat, clientId, id, fingerprint, ts, state: 'pending', error: null }, started: true };
+    });
+  }
+
+  decideSend(attempt: SendAttempt, error?: string, ts?: number): boolean {
+    // Positive evidence wins over a late negative update.
+    return !!this.#db.prepare(`UPDATE send_attempts SET state = ?, error = ?, ts = COALESCE(?, ts)
+      WHERE account = ? AND chat = ? AND client_id = ? AND (state = 'pending' OR (state = 'refused' AND ? IS NULL))`)
+      .run(error === undefined ? 'confirmed' : 'refused', error ?? null, ts ?? null,
+        attempt.account, attempt.chat, attempt.clientId, error ?? null).changes;
+  }
+
+  setSendTimestamp(attempt: SendAttempt, ts: number) {
+    this.#db.prepare('UPDATE send_attempts SET ts = ? WHERE account = ? AND chat = ? AND client_id = ?')
+      .run(ts, attempt.account, attempt.chat, attempt.clientId);
+  }
 
   /** Keep lock evidence independently of the outbox acknowledgement. */
   rememberChatLock(chat: string): boolean {
@@ -178,6 +237,32 @@ export class Store {
   isQuoteBlocked(chat: string, id: string): boolean {
     return !!this.#db.prepare('SELECT 1 FROM blocked_quotes WHERE chat = ? AND id = ?').get(chat, id);
   }
+  isMotionRemoved(chat: string, id: string): boolean {
+    return !!this.#db.prepare('SELECT 1 FROM motion_removed WHERE chat=? AND id=?').get(chat, id);
+  }
+  /** Hidden children never enter the ordinary raw store. Replays cannot
+   * replace an association or undo a known removal. */
+  putMotionChild(chat: string, parent: string, child: string, body: Uint8Array): boolean {
+    if (this.isMotionRemoved(chat, parent) || this.isMotionRemoved(chat, child)) return false;
+    return !!this.#db.prepare('INSERT OR IGNORE INTO motion_children VALUES (?,?,?,?)').run(chat, child, parent, body).changes;
+  }
+  motionChildren(chat: string, parent: string): { child: string; body: Uint8Array }[] {
+    return this.#db.prepare('SELECT child, body FROM motion_children WHERE chat=? AND parent=? ORDER BY child LIMIT 17')
+      .all(chat, parent) as { child: string; body: Uint8Array }[];
+  }
+  /** Migration only: hide a previously exposed child without discarding its deadline. */
+  hideMotionRaw(chat: string, child: string) {
+    this.#db.prepare('DELETE FROM raw WHERE chat=? AND id=?').run(chat, child);
+  }
+  dropMotion(chat: string, id: string) {
+    const tombstone = this.#db.prepare('INSERT OR IGNORE INTO motion_removed VALUES (?,?)');
+    tombstone.run(chat, id);
+    const rows = this.#db.prepare('SELECT child,parent FROM motion_children WHERE chat=? AND (child=? OR parent=?)')
+      .all(chat, id, id) as { child: string; parent: string }[];
+    this.#db.prepare('DELETE FROM motion_children WHERE chat=? AND (child=? OR parent=?)').run(chat, id, id);
+    for (const row of rows) tombstone.run(chat, row.child);
+    for (const parent of new Set(rows.map(row => row.parent))) this.push({ event: 'motionChanged', chat, id: parent });
+  }
   putPollVote(chat: string, id: string, { sender, ts, voteId, selected }: PollVote): boolean {
     return !!this.#putVote.run(chat, id, sender, ts, voteId, JSON.stringify(selected)).changes;
   }
@@ -187,6 +272,7 @@ export class Store {
     return rows.map(({ sender, selected }) => ({ sender, selected: JSON.parse(selected) as number[] }));
   }
   dropMessage(chat: string, id: string) {
+    this.dropMotion(chat, id);
     this.#db.prepare('DELETE FROM poll_votes WHERE chat=? AND id=?').run(chat, id);
     this.#db.prepare('DELETE FROM deadlines WHERE chat=? AND id=?').run(chat, id);
     this.#db.prepare('DELETE FROM raw WHERE chat=? AND id=?').run(chat, id);
@@ -207,6 +293,12 @@ export class Store {
     return this.#db.prepare('SELECT chat, id, ts, body FROM raw WHERE (chat, id) > (?, ?) ORDER BY chat, id LIMIT ?').all(chat, id, limit) as { chat: string; id: string; ts: number; body: Uint8Array }[];
   }
   dropRaw(chat: string) {
+    this.#db.prepare('INSERT OR IGNORE INTO motion_removed SELECT chat,id FROM raw WHERE chat=?').run(chat);
+    this.#db.prepare('INSERT OR IGNORE INTO motion_removed SELECT chat,child FROM motion_children WHERE chat=?').run(chat);
+    this.#db.prepare('INSERT OR IGNORE INTO motion_removed SELECT chat,parent FROM motion_children WHERE chat=?').run(chat);
+    const parents = this.#db.prepare('SELECT DISTINCT parent FROM motion_children WHERE chat=?').all(chat) as { parent: string }[];
+    this.#db.prepare('DELETE FROM motion_children WHERE chat=?').run(chat);
+    for (const { parent } of parents) this.push({ event: 'motionChanged', chat, id: parent });
     this.#db.prepare('DELETE FROM blocked_quotes WHERE chat = ?').run(chat);
     this.#db.prepare('DELETE FROM poll_votes WHERE chat = ?').run(chat);
     this.#db.prepare('DELETE FROM deadlines WHERE chat = ?').run(chat);
@@ -239,6 +331,12 @@ export class Store {
         this.#db.prepare('DELETE FROM deadlines WHERE chat=?').run(lid);
         this.#db.prepare('INSERT OR IGNORE INTO expired_messages SELECT ?, id FROM expired_messages WHERE chat=?').run(pn, lid);
         this.#db.prepare('DELETE FROM expired_messages WHERE chat=?').run(lid);
+        this.#db.prepare('INSERT OR IGNORE INTO motion_removed SELECT ?,id FROM motion_removed WHERE chat=?').run(pn, lid);
+        this.#db.prepare('DELETE FROM motion_removed WHERE chat=?').run(lid);
+        this.#db.prepare('INSERT OR IGNORE INTO motion_children SELECT ?,child,parent,body FROM motion_children WHERE chat=?').run(pn, lid);
+        this.#db.prepare('DELETE FROM motion_children WHERE chat=?').run(lid);
+        this.#db.prepare(`DELETE FROM motion_children WHERE chat=? AND EXISTS
+          (SELECT 1 FROM motion_removed WHERE chat=motion_children.chat AND id IN (motion_children.child,motion_children.parent))`).run(pn);
         // A fresh alias may connect old raw rows to a tombstone filed under
         // the other identity. Remove those rows as well as blocking delivery.
         this.#db.prepare('DELETE FROM raw WHERE chat=? AND id IN (SELECT id FROM expired_messages WHERE chat=?)').run(pn, pn);
@@ -252,6 +350,6 @@ export class Store {
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM expired_messages; DELETE FROM blocked_quotes; DELETE FROM poll_votes; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done; DELETE FROM chat_locks;') }
+  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM expired_messages; DELETE FROM blocked_quotes; DELETE FROM poll_votes; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done; DELETE FROM chat_locks; DELETE FROM send_attempts; DELETE FROM motion_children; DELETE FROM motion_removed;') }
   close() { this.#db.close() }
 }

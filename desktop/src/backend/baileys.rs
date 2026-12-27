@@ -1,6 +1,8 @@
 //! Supervises one bridge process per desktop account.
 
+pub(super) mod access;
 mod actions;
+mod migration;
 mod calling;
 mod chats;
 mod contacts;
@@ -123,6 +125,14 @@ enum Request {
     Send(Value, Option<ReplyTarget>),
     Logout { remove: bool },
     Quiet,
+}
+
+impl Request {
+    fn keep_pending(&self, deadline: Instant, now: Instant) -> bool {
+        // A stale typing/presence/receipt reply is disposable. Heartbeats
+        // independently detect a hung bridge without interrupting active sends.
+        deadline > now || !matches!(self, Self::Quiet)
+    }
 }
 
 impl Bridge {
@@ -322,8 +332,8 @@ pub(super) async fn run(
                 }
                 Some(Command::SetLocale(value)) => locale = value,
                 Some(Command::RemoveAccount) => {
-                    ui.emit(Event::AccountRemoved);
-                    return;
+                    ui.emit(Event::Error(gettext(locale,
+                        "The bridge is unavailable. Reconnect before unlinking.").into_owned()));
                 }
                 None | Some(Command::Shutdown) => return,
                 Some(command) => {
@@ -341,6 +351,7 @@ struct Worker<'a> {
     local: local::State,
     utilities: utilities::State,
     previews: previews::State,
+    preview_access: Option<std::sync::Arc<access::Lease>>,
     calling: calling::State,
     extended: extended::State,
     statuses: statuses::State,
@@ -364,6 +375,7 @@ impl<'a> Worker<'a> {
             local: local::State::default(),
             utilities: utilities::State::default(),
             previews: previews::State::default(),
+            preview_access: None,
             calling: calling::State::default(),
             extended: extended::State::default(),
             statuses: statuses::State::default(),
@@ -381,6 +393,9 @@ impl<'a> Worker<'a> {
 
     fn link(&mut self, link: LinkStatus) {
         if self.link != link {
+            if let Some(lease) = self.preview_access.take() {
+                lease.close();
+            }
             // Never carry a delayed send across a logout or reconnection.
             if link.is_connected() {
                 let (tx, rx) = mpsc::unbounded_channel();
@@ -423,12 +438,8 @@ impl<'a> Worker<'a> {
             } else if let Ok(mut bridge) = Bridge::spawn(config) {
                 let started = Instant::now();
                 let action = self.serve(&mut bridge, commands, &mut archive_ready).await;
-                let remove_pending = bridge
-                    .pending
-                    .values()
-                    .any(|(request, _)| matches!(request, Request::Logout { remove: true }));
                 let sends = match &action {
-                    Ok(Action::Restart | Action::Retry | Action::Stop) if !remove_pending => {
+                    Ok(Action::Restart | Action::Retry | Action::Stop) => {
                         self.finish_interrupted_sends(&mut bridge)
                     }
                     _ => Ok(()),
@@ -439,14 +450,7 @@ impl<'a> Worker<'a> {
                 calling::reset(self);
                 extended::reset(self);
                 sends?;
-                (
-                    if remove_pending {
-                        Action::Remove
-                    } else {
-                        action?
-                    },
-                    started.elapsed(),
-                )
+                (action?, started.elapsed())
             } else {
                 self.link(LinkStatus::Failed("Could not start the Baileys bridge. Check that Node is installed or set DAK_NODE.".into()));
                 (Action::Wait, Duration::ZERO)
@@ -486,9 +490,9 @@ impl<'a> Worker<'a> {
                     } => break,
                     command = commands.recv() => match command {
                         None | Some(Command::Shutdown) => return Ok(Action::Stop),
-                        Some(Command::RemoveAccount) => return Ok(Action::Remove),
+                        Some(Command::RemoveAccount) if matches!(self.link, LinkStatus::LoggedOut) => return Ok(Action::Remove),
                         Some(Command::Reconnect | Command::Relink | Command::Resumed) => break,
-                        Some(Command::Unlink) => {
+                        Some(Command::Unlink | Command::RemoveAccount) => {
                             self.ui.emit(Event::Error(gettext(
                                 self.locale,
                                 "The bridge is unavailable. Reconnect before unlinking.",
@@ -684,6 +688,7 @@ impl<'a> Worker<'a> {
                         extended::pump_prefetch(self, bridge)?;
                     }
                     let now = Instant::now();
+                    bridge.pending.retain(|_, (request, deadline)| request.keep_pending(*deadline, now));
                     if bridge.writer_task.is_finished() || bridge.pending.values().any(|(_, deadline)| *deadline <= now) {
                         Action::Retry
                     } else {
@@ -738,6 +743,9 @@ impl<'a> Worker<'a> {
     }
 
     fn event(&mut self, bridge: &mut Bridge, value: Value) -> crate::archive::Result<Action> {
+        if let Some(lease) = &self.preview_access {
+            lease.restrict(&value);
+        }
         let sequence = value["seq"].as_u64();
         if let Some(seq) = sequence {
             if self.me.is_none() {
@@ -941,15 +949,16 @@ impl<'a> Worker<'a> {
                 }
                 self.finish_send(message, ok.is_some())?;
             }
-            Request::Logout { remove: true } => return Ok(Action::Remove),
-            Request::Logout { remove: false } => {
-                if ok.is_some() && !matches!(self.link, LinkStatus::LoggedOut) {
-                    self.logged_out()?;
-                } else if ok.is_none() {
+            Request::Logout { remove } => {
+                if ok != Some(&Value::Null) || value.get("error").is_some() {
                     self.ui.emit(Event::Error(
                         gettext(self.locale, "Could not unlink this device from WhatsApp.")
                             .into_owned(),
                     ));
+                } else if remove {
+                    return Ok(Action::Remove);
+                } else if !matches!(self.link, LinkStatus::LoggedOut) {
+                    self.logged_out()?;
                 }
             }
             _ => {}
@@ -962,7 +971,8 @@ impl<'a> Worker<'a> {
             for (_, (request, _)) in bridge.pending.drain() {
                 match request {
                     Request::Send(message, _) => self.finish_send(message, false)?,
-                    Request::StickerPacks(_)
+                    Request::Logout { .. }
+                    | Request::StickerPacks(_)
                     | Request::Privacy(_)
                     | Request::Contacts(_)
                     | Request::Extended(_)
@@ -1107,6 +1117,7 @@ impl<'a> Worker<'a> {
         match command {
             Command::Shutdown => return Ok(Action::Stop),
             Command::SetLocale(locale) => self.locale = locale,
+            Command::PreviewAccess(request) => access::command(self, request.0),
             Command::Reconnect | Command::Relink | Command::Resumed => {
                 if matches!(self.link, LinkStatus::LoggedOut)
                     && let Some(bridge) = bridge
@@ -1134,10 +1145,14 @@ impl<'a> Worker<'a> {
             }
             Command::Unlink | Command::RemoveAccount => {
                 let remove = matches!(command, Command::RemoveAccount);
-                if let Some(bridge) = bridge {
-                    bridge.ask("logout", json!({}), Request::Logout { remove });
-                } else if remove {
+                if remove && matches!(self.link, LinkStatus::LoggedOut | LinkStatus::Unlinked { .. })
+                    && self.me.is_none() && self.archive.meta(ACCOUNT_KEY)?.is_none()
+                {
                     return Ok(Action::Remove);
+                } else if let Some(bridge) = bridge.filter(|_| self.link.is_connected()) {
+                    if !bridge.pending.values().any(|(req, _)| matches!(req, Request::Logout { .. })) {
+                        bridge.ask("logout", json!({}), Request::Logout { remove });
+                    }
                 } else {
                     self.ui.emit(Event::Error(
                         gettext(
@@ -1711,6 +1726,8 @@ fn reject_command(
         | DeleteLocal { .. }
         | SetArchived(..)
         | DeleteChat(_)
+        | ClearChatLocal { .. }
+        | PrepareLocalClear { .. }
         | ClearChat(_)
         | SetStar { .. }
         | SetMessagePinned { .. }
@@ -1798,6 +1815,7 @@ fn reject_command(
         | Reconnect
         | Relink
         | Resumed
+        | PreviewAccess(_)
         | SetLocale(_)
         | SetOnline(_)
         | Shutdown => {}
@@ -1934,6 +1952,9 @@ fn message_id() -> String {
 }
 
 fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event>> {
+    if let Some(events) = calling::persist(archive, value)? {
+        return Ok(events);
+    }
     if let Some(events) = privacy::persist(archive, value)? {
         return Ok(events);
     }
@@ -2252,6 +2273,15 @@ mod tests {
     }
 
     #[test]
+    fn quiet_timeouts_do_not_interrupt_the_bridge_or_hide_expired_heartbeats() {
+        let now = Instant::now();
+        assert!(!Request::Quiet.keep_pending(now, now));
+        assert!(Request::Quiet.keep_pending(now + REQUEST_TIMEOUT, now));
+        assert!(Request::Ack.keep_pending(now, now));
+        assert!(Request::Logout { remove: true }.keep_pending(now, now));
+    }
+
+    #[test]
     fn transfer_deadlines_do_not_extend_control_requests() {
         for method in ["sendFile", "download", "postStatus", "statusMedia"] {
             assert!(request_timeout(method) > REQUEST_TIMEOUT);
@@ -2319,6 +2349,29 @@ mod tests {
         worker.archive.set_meta(SEQUENCE_KEY, "42").unwrap();
         assert_eq!(worker.resume_sequence("first").unwrap(), 42);
         assert_eq!(worker.resume_sequence("replacement").unwrap(), 0);
+    }
+
+    #[test]
+    fn removal_requires_a_successful_logout_for_a_bound_account() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        worker.archive.set_meta(ACCOUNT_KEY, CHAT).unwrap();
+        worker.archive.ensure_chat(CHAT, "Fixture").unwrap();
+        assert!(matches!(worker.command(Command::RemoveAccount, None).unwrap(), Action::Continue));
+        assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
+        for reply in [json!({}), json!({"error":"interrupted"}), json!({"ok":false}),
+                      json!({"ok":null,"error":"refused"})] {
+            let action = worker.response(Request::Logout { remove: true }, &reply).unwrap();
+            assert!(matches!(action, Action::Continue));
+            assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
+            assert!(worker.archive.chat(CHAT).unwrap().is_some());
+            assert_eq!(worker.archive.meta(ACCOUNT_KEY).unwrap().as_deref(), Some(CHAT));
+        }
+        assert!(matches!(
+            worker.response(Request::Logout { remove: true }, &json!({"ok":null})).unwrap(),
+            Action::Remove
+        ));
     }
 
     #[test]

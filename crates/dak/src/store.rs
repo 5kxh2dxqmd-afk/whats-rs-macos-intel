@@ -1260,7 +1260,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             out.merged.push((from.clone(), to.clone()));
             out.touch(to);
         }
-        Event::Connection { .. } | Event::LinkPreviewsDisabled { .. } | Event::History { .. } | Event::PhotoChanged { .. } | Event::Presence { .. } | Event::Call { .. } | Event::CallVideo { .. } | Event::ChatLock { .. } | Event::Unknown => {}
+        Event::Connection { .. } | Event::LinkPreviewsDisabled { .. } | Event::History { .. } | Event::PhotoChanged { .. } | Event::Presence { .. } | Event::Call { .. } | Event::CallVideo { .. } | Event::CallHistory { .. } | Event::ChatLock { .. } | Event::MotionChanged { .. } | Event::Unknown => {}
     }
     Ok(())
 }

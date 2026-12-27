@@ -1,7 +1,9 @@
 /** Pure conversions from Baileys shapes to the contract in protocol.ts. */
 import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType, getEphemeralExpiration } from 'baileys';
 import type { WAMessage, WAMessageContent } from 'baileys';
+import { isMotionPhoto, motionChild } from './motion.ts';
 import type { Kind, Link, Media, Mention, Message, MessageEphemeral, Poll, Quote, Status } from './protocol.ts';
+import { EVERYONE_MENTION_ID } from './protocol.ts';
 import { interactiveButtons } from './interactive.ts';
 import { inviteExpiration, privateGroupInvite } from './groups.ts';
 
@@ -409,16 +411,19 @@ export function preview(content: WAMessageContent | null | undefined): { thumb?:
 /** How often a message was passed on. The flag can come without a count. */
 export const forwarded = (c: Context): number => Math.max(c?.forwardingScore ?? 0, c?.isForwarded ? 1 : 0);
 
-/**
- * People mentioned in a message, keeping WhatsApp's raw @user placeholder
- * alongside the canonical person id so clients can replace @3393… with a name.
- */
-export function mentions(context: Context, id: (jid: string) => string): Mention[] | undefined {
-  const jids = context?.mentionedJid;
-  if (!jids?.length) return undefined;
+export function hasEveryoneToken(text: string): boolean {
+  // An address containing @all isn't a visible group mention. The token
+  // alone never authorizes sending an everyone flag.
+  return typeof text === 'string' && text.split(/\s+/u).some(word =>
+    !/[/:=?#]|\.[\p{L}\p{N}]/u.test(word)
+    && /(?<![0-9A-Za-z_@.+-])@all(?![\p{L}\p{N}_])/u.test(word));
+}
+
+/** Keep WhatsApp's visible @user placeholders alongside their canonical IDs. */
+export function mentions(context: Context, id: (jid: string) => string, chat?: string, text = ''): Mention[] | undefined {
   const out: Mention[] = [];
   const seen = new Set<string>();
-  for (const raw of jids) {
+  for (const raw of context?.mentionedJid ?? []) {
     if (!raw) continue;
     const jid = jidNormalizedUser(raw);
     const user = jid.split('@')[0];
@@ -426,11 +431,14 @@ export function mentions(context: Context, id: (jid: string) => string): Mention
     seen.add(user);
     out.push({ id: id(jid), user });
   }
+  if (isJidGroup(chat) && ((context?.nonJidMentions ?? 0) & 1) !== 0 && hasEveryoneToken(text)) {
+    out.push({ id: EVERYONE_MENTION_ID, user: 'all' });
+  }
   return out.length ? out : undefined;
 }
 
 export function message(m: WAMessage, chat: string, id: (jid: string) => string, me: string | undefined): Message | undefined {
-  if (!m.key.id) return undefined;
+  if (!m.key.id || motionChild(m.message)) return undefined;
   let b = body(m.message);
   if (!b) {
     if (m.key.isViewOnce) b = { kind: 'viewOnce', text: '' };
@@ -448,7 +456,9 @@ export function message(m: WAMessage, chat: string, id: (jid: string) => string,
   if (m.pushName && !fromMe) out.senderName = m.pushName;
   if (b.media) {
     out.media = b.kind === 'sticker' && !m.key.isViewOnce && stickerSound(m.message)
-      ? { ...b.media, stickerAudio: true } : b.media;
+      ? { ...b.media, stickerAudio: true }
+      : b.kind === 'image' && !m.key.isViewOnce && isMotionPhoto(m.message)
+        ? { ...b.media, motionPhoto: true } : b.media;
   }
   if (b.groupInvite) {
     out.groupInvite = {
@@ -462,7 +472,7 @@ export function message(m: WAMessage, chat: string, id: (jid: string) => string,
     if (buttons.length) out.interactive = buttons.map(button => button.display);
   }
   const c = b.context;
-  const people = mentions(c, id);
+  const people = mentions(c, id, chat, b.text);
   if (people) out.mentions = people;
   const count = forwarded(c);
   if (count) out.forwarded = count;

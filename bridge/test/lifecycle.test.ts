@@ -227,6 +227,23 @@ test('logout deletes once even if the socket emits its local 401 afterwards', as
   assert.deepEqual(sessionFiles(), []);
 });
 
+test('preview unlink preserves the session on offline and rejected requests', async () => {
+  const s = attach();
+  seedStore();
+  seedSession();
+  const files = sessionFiles();
+  const pending = store.pending(0);
+  s.status = 'closed';
+  await assert.rejects(wa.logout(true), /Reconnect/);
+  s.status = 'open';
+  s.logout = async () => { throw new Error('refused'); };
+  await assert.rejects(wa.logout(true), /refused/);
+  assert.equal(s.destroyCalls, 0);
+  assert.deepEqual(sessionFiles(), files);
+  assert.deepEqual(store.pending(0), pending);
+  assert.deepEqual(live, []);
+});
+
 test('logout on a closed socket still clears the local session once', async () => {
   const s = attach();
   s.status = 'closed';

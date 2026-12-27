@@ -9,8 +9,21 @@ pub struct Hello {
     pub protocol: u32,
     pub store: String,
     pub baileys: String,
+    pub proxy: Option<PreviewProxyMode>,
     #[serde(rename = "lockedChats")]
     pub locked_chats: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PreviewProxyMode {
+    #[serde(rename = "http-connect-v1")]
+    HttpConnectV1,
+}
+
+#[derive(Serialize)]
+pub struct PreviewProxy<'a> {
+    pub mode: PreviewProxyMode,
+    pub endpoint: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -19,6 +32,21 @@ pub enum ChatLockState {
     Unknown,
     Locked,
     Unlocked,
+}
+
+/// The advanced sendFile form for a document, including files that could
+/// otherwise be sent inline. A bridge that accepts only string paths rejects
+/// this form before it opens the file.
+#[derive(Debug, Serialize)]
+pub struct SendDocumentMedia<'a> {
+    pub path: DocumentUploadPath<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DocumentUploadPath<'a> {
+    pub document: &'a str,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -34,6 +62,8 @@ pub struct Media {
     /// The sticker contains playable audio linked to the same message.
     #[serde(rename = "stickerAudio")]
     pub sticker_audio: Option<bool>,
+    #[serde(rename = "motionPhoto")]
+    pub motion_photo: Option<bool>,
     #[serde(rename = "stickerPack")]
     pub sticker_pack: Option<StickerPackInfo>,
 }
@@ -65,6 +95,15 @@ pub struct DownloadedStickerPack {
 pub struct DownloadedSticker {
     pub file_name: String,
     pub emojis: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StickerFavorite {
+    pub chat: String,
+    pub id: String,
+    /// SHA-256 of the local WebP, verified against the bridge's stored source.
+    pub hash: String,
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -495,6 +534,29 @@ pub struct CallDeviceList {
     pub cameras: Vec<CallDevice>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CallParticipant {
+    pub id: String,
+    pub joined: bool,
+    pub video: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallHistoryEntry {
+    pub id: String,
+    pub chat: Option<String>,
+    pub sender: Option<String>,
+    pub from_me: bool,
+    pub ts: i64,
+    pub video: bool,
+    pub group: bool,
+    pub participants: Option<u32>,
+    pub duration: u64,
+    pub outcome: String,
+    pub source: String,
+}
+
 /// A WhatsApp call. Live event; never stored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,6 +574,9 @@ pub struct CallInfo {
     pub muted: bool,
     /// Whether playback is muted locally.
     pub speaker_muted: Option<bool>,
+    pub remote_video: Option<bool>,
+    pub caller: Option<String>,
+    pub participants: Option<Vec<CallParticipant>>,
     pub devices: Option<CallDeviceState>,
     pub phase: CallPhase,
     pub name: Option<String>,
@@ -533,6 +598,7 @@ pub enum DeleteReason {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 pub enum Event {
+    CallHistory { entries: Vec<CallHistoryEntry>, backfill: bool },
     Chats { chats: Vec<Chat> },
     Contacts { contacts: Vec<Contact> },
     Messages { messages: Vec<Message>, origin: Origin },
@@ -545,6 +611,7 @@ pub enum Event {
     ChatCleared { chat: String },
     Blocklist { chats: Vec<String> },
     ChatLock { chat: String },
+    MotionChanged { chat: String, id: String },
     Forwarded {
         messages: Vec<Forwarded>,
         #[serde(default, rename = "viewOnce")]
@@ -580,7 +647,7 @@ pub enum Event {
     },
     Call { call: CallInfo },
     /// `stream` is "local" for our camera's self-view, otherwise the other side's video.
-    CallVideo { id: String, jpeg: String, #[serde(default)] stream: String },
+    CallVideo { id: String, jpeg: String, #[serde(default)] stream: String, from: Option<String> },
     #[serde(other)]
     Unknown,
 }
@@ -616,6 +683,19 @@ pub fn parse(line: &str) -> Result<Line, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_document_contract_has_no_legacy_string_path() {
+        let media = SendDocumentMedia {
+            path: DocumentUploadPath { document: "fixture.gif" },
+            quote: Some("quote-id"),
+        };
+        let value = serde_json::to_value(media).unwrap();
+        assert_eq!(value, serde_json::json!({
+            "path": {"document": "fixture.gif"}, "quote": "quote-id"
+        }));
+        assert!(value["path"].as_str().is_none());
+    }
 
     #[test]
     fn link_preview_permission_is_live_and_requires_a_boolean() {
@@ -718,7 +798,7 @@ mod tests {
     #[test]
     fn call_video_events_and_unknown_events_are_separated() {
         let frame = r#"{"event":"callVideo","id":"C1","jpeg":"AQID"}"#;
-        let Ok(Line::Event { event: Event::CallVideo { id, jpeg, stream }, .. }) = parse(frame) else { panic!("frame must parse") };
+        let Ok(Line::Event { event: Event::CallVideo { id, jpeg, stream, from: None }, .. }) = parse(frame) else { panic!("frame must parse") };
         assert_eq!((id.as_str(), jpeg.as_str(), stream.as_str()), ("C1", "AQID", ""));
         let local = r#"{"event":"callVideo","id":"C1","stream":"local","jpeg":"AQID"}"#;
         assert!(matches!(parse(local), Ok(Line::Event { event: Event::CallVideo { stream, .. }, .. }) if stream == "local"));

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::backend::ArchiveFailure;
+use crate::backend::{ArchiveFailure, LocalClearBoundary};
 use crate::blocking::{self, Blocklist, Failure};
 
 const BLOCKLIST_KEY: &str = "baileys_blocklist";
@@ -129,9 +129,156 @@ pub(super) fn local_command(
         Command::SetArchived(chat, archived) if !connected => {
             refuse_archive(w, &chat, archived, ArchiveFailure::Offline)?;
         }
+        Command::PrepareLocalClear { chat, request } => {
+            let boundary = local_clear_boundary(&w.archive, &chat, None)?;
+            w.ui.emit(Event::LocalClearPrepared {
+                chat,
+                request,
+                boundary,
+            });
+        }
+        Command::ClearChatLocal { chat, boundary } => {
+            clear_chat_local(w, &chat, boundary)?;
+        }
         cmd => return Ok(Some(cmd)),
     }
     Ok(None)
+}
+
+fn local_clear_boundary(
+    archive: &Archive,
+    chat: &str,
+    through: Option<i64>,
+) -> crate::archive::Result<Option<LocalClearBoundary>> {
+    if archive.chat(chat)?.is_none_or(|row| row.locked) {
+        return Ok(None);
+    }
+    let mut messages = Vec::new();
+    let mut page = archive.messages(chat, None, PAGE_SIZE)?;
+    let Some(through) = through.or_else(|| page.last().map(|row| row.timestamp)) else {
+        return Ok(None);
+    };
+    if !(1..=now()).contains(&through) {
+        return Ok(None);
+    }
+    loop {
+        for row in page.iter().rev().filter(|row| row.timestamp <= through) {
+            if row.status == Delivery::Pending {
+                return Ok(None);
+            }
+            messages.push((row.id.clone(), row.timestamp));
+        }
+        if page.len() < PAGE_SIZE {
+            break;
+        }
+        let oldest = &page[0];
+        page = archive.messages(chat, Some((oldest.timestamp, &oldest.id)), PAGE_SIZE)?;
+    }
+    let stars = archive.starred_ids(chat)?;
+    Ok(messages
+        .iter()
+        .any(|(id, _)| !stars.contains(id))
+        .then_some(LocalClearBoundary { through, messages }))
+}
+
+fn clear_chat_local(
+    w: &Worker<'_>,
+    chat: &str,
+    boundary: LocalClearBoundary,
+) -> crate::archive::Result<()> {
+    let archive = &w.archive;
+    // A range of whole seconds cannot distinguish two arrivals in the same
+    // second. Refuse a changed range instead of expanding what was approved.
+    if local_clear_boundary(archive, chat, Some(boundary.through))?.as_ref() != Some(&boundary) {
+        w.ui.emit(Event::Error(
+            gettext(w.locale, "The saved messages changed. Open Clear Chat and try again.")
+                .into_owned(),
+        ));
+        return Ok(());
+    }
+
+    let stars = archive.starred_ids(chat)?;
+    archive.begin_batch()?;
+    let removed = archive.clear_chat_through(chat, boundary.through, false)?;
+    for (id, _) in boundary.messages {
+        if !stars.contains(&id) {
+            // The exact local tombstone also covers a bridge replay of this ID.
+            archive.delete_message(chat, &id)?;
+        }
+    }
+    archive.end_batch()?;
+    if let Some(dirs) = &w.dirs {
+        drop_local_clear_media(archive, &dirs.media_cache_dir(), &removed.media);
+    }
+    w.ui.emit(Event::ChatCleared {
+        chat: chat.to_owned(),
+        through: boundary.through,
+        delete_starred: false,
+        kept_starred: removed.kept_starred,
+    });
+    w.emit_chat(chat)?;
+    w.ui.emit(Event::Pins {
+        chat: chat.to_owned(),
+        items: archive.chat_pins(chat, now())?,
+    });
+    w.ui.emit(Event::ChatSharedChanged(chat.to_owned()));
+    Ok(())
+}
+
+fn drop_local_clear_media(archive: &Archive, cache: &Path, paths: &[PathBuf]) {
+    use std::fs;
+    use std::path::Component;
+
+    fn plain(path: &Path) -> Option<fs::Metadata> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+        (!meta.file_type().is_symlink()).then_some(meta)
+    }
+
+    let root = cache.join("baileys");
+    if ![cache.parent(), Some(cache), Some(root.as_path())]
+        .into_iter()
+        .all(|dir| dir.and_then(plain).is_some_and(|meta| meta.is_dir()))
+    {
+        return;
+    }
+    let Ok(canonical) = root.canonicalize() else {
+        return;
+    };
+    for path in paths {
+        let Ok(relative) = path.strip_prefix(&root).or_else(|_| path.strip_prefix(&canonical))
+        else {
+            continue;
+        };
+        let mut components = relative.components();
+        let (Some(Component::Normal(dir)), Some(Component::Normal(file)), None) =
+            (components.next(), components.next(), components.next())
+        else {
+            continue;
+        };
+        if !dir.to_string_lossy().starts_with("download-")
+            || file.to_string_lossy().starts_with('.')
+            || !matches!(archive.file_in_use(path), Ok(false))
+            || !matches!(archive.file_in_use(&root.join(relative)), Ok(false))
+            || !matches!(archive.file_in_use(&canonical.join(relative)), Ok(false))
+        {
+            continue;
+        }
+        let dir = canonical.join(dir);
+        let file = dir.join(file);
+        if plain(&dir).is_some_and(|meta| meta.is_dir())
+            && plain(&file).is_some_and(|meta| meta.is_file())
+            && fs::remove_file(file).is_ok()
+        {
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 /// Called for a newly filed live or offline message before publishing its chat.
@@ -777,6 +924,86 @@ mod tests {
                 persist_chat_gone(&worker.archive, CHAT).unwrap(),
                 Some(Event::ChatRemoved { chat }) if chat == CHAT
             ));
+        });
+    }
+
+    #[test]
+    fn local_clear_preserves_stars_newer_messages_and_shared_or_external_media() {
+        with_worker(|worker, _| {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = crate::paths::AppDirs::under(root.path()).as_account();
+            dirs.ensure().unwrap();
+            let media = dirs.media_cache_dir().join("baileys").join("download-fixture");
+            std::fs::create_dir_all(&media).unwrap();
+            let discarded = media.join("discarded.jpg");
+            let shared = media.join("shared.jpg");
+            let external = root.path().join("saved.jpg");
+            for path in [&discarded, &shared, &external] {
+                std::fs::write(path, b"fixture").unwrap();
+            }
+            worker.dirs = Some(dirs);
+            let rows = |rows| {
+                json!({ "event": "messages", "origin": "history", "messages": rows })
+            };
+            persist(
+                &worker.archive,
+                &rows(json!([
+                    { "chat": CHAT, "id": "discarded", "ts": 1, "kind": "image", "fromMe": false, "text": "" },
+                    { "chat": CHAT, "id": "also-shared", "ts": 2, "kind": "image", "fromMe": false, "text": "" },
+                    { "chat": CHAT, "id": "external", "ts": 3, "kind": "image", "fromMe": false, "text": "" },
+                    { "chat": CHAT, "id": "star", "ts": 4, "kind": "image", "fromMe": false, "text": "" },
+                ])),
+            )
+            .unwrap();
+            for (id, path) in [
+                ("discarded", &discarded),
+                ("also-shared", &shared),
+                ("external", &external),
+                ("star", &shared),
+            ] {
+                assert!(worker.archive.set_media_path(CHAT, id, path).unwrap().is_some());
+            }
+            worker.archive.star(CHAT, "star", 4).unwrap();
+            let boundary = local_clear_boundary(&worker.archive, CHAT, None).unwrap().unwrap();
+            persist(
+                &worker.archive,
+                &rows(json!([{ "chat": CHAT, "id": "later", "ts": 5, "kind": "text", "fromMe": false, "text": "later" }])),
+            )
+            .unwrap();
+            clear_chat_local(worker, CHAT, boundary).unwrap();
+            let ids: Vec<_> = worker.archive.messages(CHAT, None, 10).unwrap()
+                .into_iter().map(|row| row.id).collect();
+            assert_eq!(ids, ["star", "later"]);
+            assert!(worker.archive.message_removed(CHAT, "discarded").unwrap());
+            assert!(!discarded.exists());
+            assert!(shared.exists() && external.exists());
+        });
+    }
+
+    #[test]
+    fn local_clear_refuses_an_arrival_in_the_confirmed_second() {
+        with_worker(|worker, received| {
+            for id in ["confirmed", "later"] {
+                persist(
+                    &worker.archive,
+                    &json!({
+                        "event": "messages", "origin": "live",
+                        "messages": [{"chat": CHAT, "id": id, "kind": "text", "ts": 100, "text": id, "fromMe": false}]
+                    }),
+                )
+                .unwrap();
+                if id == "confirmed" {
+                    continue;
+                }
+                let stale = LocalClearBoundary {
+                    through: 100,
+                    messages: vec![("confirmed".into(), 100)],
+                };
+                clear_chat_local(worker, CHAT, stale).unwrap();
+            }
+            assert_eq!(worker.archive.messages(CHAT, None, 10).unwrap().len(), 2);
+            assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
+            assert!(worker.archive.removal_point(CHAT).unwrap().is_none());
         });
     }
 }

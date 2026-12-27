@@ -795,7 +795,8 @@ fn a_notification_waits_for_its_photo_but_not_for_long() {
 fn call_info(id: &str, chat: &str, direction: crate::protocol::CallDirection, phase: crate::protocol::CallPhase) -> crate::protocol::CallInfo {
     crate::protocol::CallInfo {
         id: id.into(), chat: Some(chat.into()), direction, group: false,
-        video: false, video_on: false, muted: false, speaker_muted: None, devices: None, phase, name: Some("Meera".into()),
+        video: false, video_on: false, muted: false, speaker_muted: None, remote_video: None, caller: None,
+        participants: None, devices: None, phase, name: Some("Meera".into()),
         since: None, upgrade: false, reason: None, detail: None,
     }
 }
@@ -992,7 +993,8 @@ fn a_waiting_call_link_says_it_is_waiting_and_a_video_link_can_be_joined_with_or
     assert!(h.app().menu.is_none());
 
     let link = CallInfo {
-        id: "L1".into(), chat: None, direction: CallDirection::Outgoing, group: true, video: true, video_on: false, muted: false, speaker_muted: None, devices: None,
+        id: "L1".into(), chat: None, direction: CallDirection::Outgoing, group: true, video: true, video_on: false, muted: false,
+        speaker_muted: None, remote_video: None, caller: None, participants: None, devices: None,
         phase: CallPhase::Waiting, name: Some("Call link".into()), since: None, upgrade: false, reason: None, detail: None,
     };
     h.system(Message::Engine(Update::Call(link)));

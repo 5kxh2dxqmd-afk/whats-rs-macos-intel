@@ -5,6 +5,10 @@
  * such a change. The Rust mirror is crates/dak/src/protocol.rs.
  */
 export const PROTOCOL_VERSION = 1;
+/** Reserved entry in `mentions`: the composer explicitly selected Everyone. Never a JID. */
+export const EVERYONE_MENTION_ID = 'mention-all';
+/** Safe pre-send refusal; the desktop can keep the draft and its attachments. */
+export const EVERYONE_MENTION_UNAVAILABLE = 'mention everyone unavailable';
 
 export type Kind =
   | 'text' | 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker'
@@ -24,6 +28,8 @@ export interface Media { mime?: string; name?: string; size?: number; width?: nu
   waveform?: string;
   /** The stored sticker embeds a supported sound; no media keys leave the bridge. */
   stickerAudio?: true;
+  /** The photo has an explicit motion-parent marker. The clip is verified separately. */
+  motionPhoto?: true;
   stickerPack?: { name: string; publisher: string; count: number } }
 /** What a link leads to, as its sender saw it. */
 export interface Link { url: string; title: string; text?: string }
@@ -146,6 +152,22 @@ export interface CallDeviceState {
   unavailable: CallDeviceKind[];
 }
 
+export type CallHistoryOutcome = 'answered' | 'answered_elsewhere' | 'missed' | 'declined' | 'failed' | 'no_answer';
+export interface CallHistoryEntry {
+  id: string;
+  /** A call link isn't filed in any WhatsApp chat. */
+  chat: string | null;
+  sender?: string;
+  fromMe: boolean;
+  ts: number;
+  video: boolean;
+  group: boolean;
+  participants?: number;
+  duration: number;
+  outcome: CallHistoryOutcome;
+  source: 'missed' | 'message' | 'record';
+}
+
 /** A call, as the app shows it. Live only: a bridge restart cannot resume a call. */
 export interface CallInfo {
   id: string;
@@ -158,6 +180,9 @@ export interface CallInfo {
   /** True while we send video. */
   videoOn: boolean;
   muted: boolean;
+  remoteVideo?: boolean;
+  caller?: string;
+  participants?: { id: string; joined: boolean; video: boolean }[];
   /** Local playback only. */
   speakerMuted?: boolean;
   devices?: CallDeviceState;
@@ -178,6 +203,7 @@ export interface CallInfo {
 export type PinDuration = 86400 | 604800 | 2592000;
 
 export type DurableEvent =
+  | { event: 'callHistory'; entries: CallHistoryEntry[]; backfill: boolean }
   | { event: 'chats'; chats: Chat[] }
   | { event: 'contacts'; contacts: Contact[] }
   /** `origin` history is old news; offline and live messages count as unread, only live ones notify. */
@@ -199,6 +225,7 @@ export type DurableEvent =
   | { event: 'blocklist'; chats: string[] }
   /** Positive lock evidence only. An absent or ambiguous unlock never reveals a chat. */
   | { event: 'chatLock'; chat: string }
+  | { event: 'motionChanged'; chat: string; id: string }
   /** Counts for messages the app stored before it knew about them. */
   | { event: 'forwarded'; messages: { chat: string; id: string; count: number }[]; viewOnce: { chat: string; id: string }[];
       /** Members name their album; an entry without one is an album itself. */
@@ -283,7 +310,7 @@ export type LiveEvent =
   /** A call appeared, changed phase, or ended. */
   | { event: 'call'; call: CallInfo }
   /** One JPEG picture: the other side's video, or our camera for the self-view. */
-  | { event: 'callVideo'; id: string; stream: 'remote' | 'local'; jpeg: string };
+  | { event: 'callVideo'; id: string; stream: 'remote' | 'local'; jpeg: string; from?: string };
 
 export type Outgoing =
   | (DurableEvent & { seq: number })
@@ -294,6 +321,8 @@ export type Outgoing =
 /** `store` changes when event numbering starts over. */
 export interface Hello {
   protocol: number; store: string; bridge: string; baileys: string; node: string;
+  /** The selected proxy mode, only sent after its configuration was accepted. */
+  proxy?: 'http-connect-v1';
   /** Present for account-proof callers: IDs from local registered auth, or null when unpaired. */
   account?: string[] | null;
   /** Locks this bridge has observed, including those waiting in the outbox. Not a full server snapshot. */
@@ -306,7 +335,9 @@ export type SendFile = {
   chat: string; id: string; voice?: boolean; caption?: string; fresh?: boolean;
 } & (
   | { path: string; media?: never; stickerPack?: never }
-  | { path?: never; media: { path: string; quote?: string; mentions?: string[]; viewOnce?: boolean; gifPlayback?: boolean }; stickerPack?: never }
+  // A tagged document path also fails closed on older bridges that already
+  // support media.path but would otherwise ignore a document-mode flag.
+  | { path?: never; media: { path: string | { document: string }; quote?: string; mentions?: string[]; viewOnce?: boolean; gifPlayback?: boolean }; stickerPack?: never }
   | { path?: never; media?: never; stickerPack: { dir: string; name: string; emojis: string[][] } }
 );
 
@@ -318,7 +349,7 @@ export type Download = { chat: string; id: string } & (
   // Omit both older forms so a bridge that lacks motion cannot download the
   // main sticker instead of its audio.
   | { dir?: never; bounded?: never; motion: { dir: string; maxBytes: number;
-      kind: 'stickerAudio'; sender: string; timestamp: number; fromMe: boolean } }
+      kind: 'stickerAudio' | 'motionPhoto'; sender: string; timestamp: number; fromMe: boolean } }
 );
 
 export interface DownloadedStickerPack {
@@ -327,17 +358,22 @@ export interface DownloadedStickerPack {
 }
 
 export interface Methods {
-  hello: { params: { protocol: number; accountProof?: { owner: string | null; store: string | null } }; result: Hello };
+  hello: { params: { protocol: number; accountProof?: { owner: string | null; store: string | null };
+    /** Preview only. Client must wait for the matching Hello.proxy before connecting. */
+    proxy?: { mode: 'http-connect-v1'; endpoint: string } }; result: Hello };
   ack: { params: { seq: number }; result: null };
   connect: { params: Record<string, never>; result: null };
   pair: { params: { phone: string }; result: { code: string } };
   checkContact: { params: { phone: string; save?: SaveContact }; result: ContactCheck };
   saveContact: { params: { id: string } & SaveContact; result: { id: string } };
   sendContact: { params: { chat: string; id: string; name: string; vcard: string; fresh?: boolean }; result: { ts: number } };
-  /** `fresh`: nothing was said in this chat before, so our default message timer applies. */
+  /** `fresh`: nothing was said in this chat before, so our default message timer applies.
+   * Text and supported media captions carry explicit Everyone intent through `mentions`. */
   send: { params: { chat: string; id: string; text: string; mentions?: string[]; quote?: string; at?: number; fresh?: boolean; preview?: SendLinkPreview | null }; result: { ts: number; link?: Link; thumb?: string } };
   edit: { params: { chat: string; id: string; text: string; mentions?: string[] }; result: null };
   sendFile: { params: SendFile; result: { ts: number } };
+  /** A local favorite with a verified, already-received sticker source. */
+  stickerFavorite: { params: { chat: string; id: string; hash: string; favorite: boolean }; result: null };
   /** Use the oldest loaded message's id. The reply only confirms the request was sent. */
   fetchHistory: { params: { chat: string; id: string; count?: number }; result: { requestId: string } };
   sendPoll: { params: { chat: string; id: string; fresh?: boolean } & Poll; result: { ts: number } };
@@ -363,7 +399,7 @@ export interface Methods {
   presence: { params: { online: boolean }; result: null };
   /** Starts presence and typing updates for these chats. Repeats are ignored until reconnect. */
   watch: { params: { chats: string[] }; result: null };
-  download: { params: Download; result: { path: string; stickerPack?: DownloadedStickerPack } };
+  download: { params: Download; result: { path: string; stickerPack?: DownloadedStickerPack; motionExpiresAt?: number } };
   profilePhoto: { params: { chat: string }; result: { path: string | null } };
   /** The large version, for looking at. */
   fullPhoto: { params: { chat: string }; result: { path: string | null } };
