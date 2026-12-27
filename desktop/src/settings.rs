@@ -534,8 +534,9 @@ pub struct Settings {
     /// with the phone's "Keep chats archived". Off, a new message brings the
     /// chat back to the list.
     pub keep_chats_archived: bool,
-    /// Proxy for WhatsApp, media, and updates, such as
-    /// `socks5h://127.0.0.1:9050`. Empty follows `ALL_PROXY` / `HTTPS_PROXY`.
+    /// Explicit `http://` HTTP CONNECT proxy without credentials, such as
+    /// `http://127.0.0.1:8080`. Empty connects directly; an environment proxy
+    /// blocks the preview rather than falling back to a direct connection.
     pub proxy: String,
     /// The current proxy endpoint the reader agreed calls may bypass.
     #[serde(skip_serializing_if = "Option::is_none")]

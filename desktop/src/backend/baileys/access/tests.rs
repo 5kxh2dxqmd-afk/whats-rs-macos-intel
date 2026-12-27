@@ -71,6 +71,15 @@ fn denied(reply: Option<Value>) -> bool {
     reply.unwrap()["result"]["isError"] == true
 }
 
+fn denied_text(reply: Option<Value>) -> String {
+    let reply = reply.expect("expected a reply");
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("denial text")
+        .to_owned()
+}
+
 #[test]
 fn preview_always_denies_and_audits_explicit_intent_without_identifiers() {
     let dir = tempfile::tempdir().unwrap();
@@ -246,6 +255,143 @@ fn malformed_scope_overrides_and_newly_restricted_chats_are_denied() {
     archive.set_meta("baileys_blocklist", "[]").unwrap();
     archive.set_locked(CHAT, true).unwrap();
     assert!(denied(read(&mut access, &recent())));
+}
+
+#[test]
+fn clear_denials_cover_uninitialized_unapproved_locked_and_unavailable_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = fixture();
+    archive
+        .insert_message(&text(CHAT, "private fixture", 1), None)
+        .unwrap();
+    let mut fresh = Access::new(dir.path().join("fresh-audit"));
+    let not_ready = denied_text(fresh.respond(&archive, &recent()));
+    assert!(not_ready.contains("initialization"), "{not_ready}");
+
+    let mut access = connect(dir.path().join("audit"), &archive);
+    let unapproved = denied_text(access.respond(&archive, &recent()));
+    assert!(unapproved.contains("Approve"), "{unapproved}");
+
+    assert!(access.approve(&archive, CHAT));
+    let unavailable = denied_text(access.respond(&archive, &recent()));
+    assert!(unavailable.contains("cannot verify"), "{unavailable}");
+    assert!(!unavailable.contains("private fixture"));
+
+    let locked = denied_text(access.respond_with(
+        &archive,
+        &recent(),
+        LockState::Locked,
+        |_| Expiry::Permanent,
+    ));
+    assert!(locked.contains("locked"), "{locked}");
+
+    let invalid = denied_text(access.respond_with(
+        &archive,
+        &json!({
+            "jsonrpc":"2.0", "id":9, "method":"tools/call",
+            "params":{"name":"send_message"}
+        }),
+        LockState::Unlocked,
+        |_| Expiry::Permanent,
+    ));
+    assert!(invalid.contains("read_recent"), "{invalid}");
+}
+
+#[test]
+fn revocation_is_immediate_for_lock_disconnect_connection_and_chat_restrictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let archive = fixture();
+    let mut access = connect(path.clone(), &archive);
+
+    assert!(access.approve(&archive, CHAT));
+    access.chat_restricted(OTHER);
+    assert_eq!(access.approved_chat(), Some(CHAT));
+    access.chat_restricted(CHAT);
+    assert!(access.approved_chat().is_none());
+
+    assert!(access.approve(&archive, CHAT));
+    access.app_unlocked(false);
+    assert!(access.approved_chat().is_none());
+    access.app_unlocked(true);
+    assert!(access.approve(&archive, CHAT));
+
+    access.connection(Some(ACCOUNT));
+    assert!(access.approved_chat().is_none(), "reconnect revokes");
+    assert!(access.approve(&archive, CHAT));
+    access.connection(None);
+    assert!(access.approved_chat().is_none());
+    access.connection(Some(ACCOUNT));
+    assert!(access.approve(&archive, CHAT));
+
+    access.revoke().unwrap();
+    assert!(access.approved_chat().is_none());
+
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.contains("revocation recorded"));
+    assert!(!log.contains(ACCOUNT) && !log.contains(CHAT) && !log.contains(OTHER));
+}
+
+#[test]
+fn ineligible_chat_shapes_and_account_mismatch_cannot_be_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = fixture();
+    let mut access = connect(dir.path().join("audit"), &archive);
+    let left = "15550000003@s.whatsapp.net";
+    let timed = "15550000004@s.whatsapp.net";
+    let unknown_timer = "15550000005@s.whatsapp.net";
+    for (chat, name) in [(left, "Left"), (timed, "Timed"), (unknown_timer, "Unknown timer")] {
+        archive.ensure_chat(chat, name).unwrap();
+    }
+    archive.set_ephemeral(left, 0, 1).unwrap();
+    archive.set_left(left, true).unwrap();
+    archive.set_ephemeral(timed, 86_400, 1).unwrap();
+    for chat in [
+        left,
+        timed,
+        unknown_timer,
+        "15550000009@s.whatsapp.net",
+        "broadcast@broadcast",
+        "not-a-chat",
+    ] {
+        assert!(!access.approve(&archive, chat), "{chat}");
+        assert!(access.approved_chat().is_none());
+    }
+    archive.set_meta(super::super::ACCOUNT_KEY, OTHER).unwrap();
+    assert!(!access.approve(&archive, CHAT), "another archive account");
+    assert!(access.approved_chat().is_none());
+}
+
+#[test]
+fn a_revoked_request_never_discloses_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let archive = fixture();
+    archive
+        .insert_message(&text(CHAT, "private fixture", 1), None)
+        .unwrap();
+    let mut access = connect(path.clone(), &archive);
+    assert!(access.approve(&archive, CHAT));
+    let params = json!({"name":"read_recent"});
+    let reply = access.tool(
+        &archive,
+        &json!(5),
+        &params,
+        true,
+        LockState::Unlocked,
+        |_| Expiry::Permanent,
+        || true,
+    );
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(!reply.to_string().contains("private fixture"));
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("revoked")
+    );
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.contains("read denied") && !log.contains("read allowed"));
 }
 
 #[test]

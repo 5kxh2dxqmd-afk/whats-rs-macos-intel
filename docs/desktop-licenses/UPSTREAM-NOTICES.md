@@ -1,6 +1,6 @@
 # Upstream notice resolution and crate-notice packaging support
 
-This directory now includes supporting files for the standalone
+This directory includes supporting files for the standalone
 [`packaging/desktop-crate-notices.ps1`](../../packaging/desktop-crate-notices.ps1)
 assembler. The script consumes these files offline; it performs no network
 access and executes no package code.
@@ -9,48 +9,65 @@ This is an engineering/notice-assembly record, **not legal clearance**.
 
 ## What is stored here
 
-- `upstream-sources.json` — pinned provenance for every upstream notice file
-  and supplemental notice: repository, exact commit, source URL, original path,
-  SHA-256, byte size, role, and version-check result.
-- `upstream/` — byte-for-byte copies of the verified files referenced by that
-  manifest (20 sources covering 37 previously-license-text-missing active
-  packages, plus 2 supplemental notices).
+- `upstream-sources.json` — pinned provenance for every upstream notice file,
+  standard license-text file and supplemental notice: repository, exact
+  commit, source URL, original path, SHA-256, byte size, role, version-check
+  result, and remaining legal-review items.
+- `upstream/` — byte-for-byte copies of the 44 source files across 20 pinned
+  sources covering all 37 previously-license-text-missing active packages
+  (including pinned SPDX standard license texts and derived metadata records),
+  plus 2 supplemental notices.
 
 The baseline cache-only gap list remains
 [`license-text-gaps.csv`](license-text-gaps.csv) (37 active packages). The
 resolution status is:
 
-- **34 of 37** previously missing packages resolved from verified pinned
-  upstream sources or pinned source-file headers.
-- **3 packages remain blocked**: `crc32c 0.6.8` now has supplemental
-  upstream notices to review, and `oncemutex 0.1.1` and `openh264 0.9.10`
-  still lack crate-specific notice texts (see below).
-- **2 supplemental notices added** from already-verified cached payloads for
-  known metadata/notice gaps: full Apache-2.0 text for `fastframe-ui 0.20.0`
-  (its NOTICE names gpui-kit Apache-2.0 but ships no full text) and the SQLite
-  public-domain blessing for `sqlcipher-src 420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2`.
+- **37 of 37** previously missing packages are now resolved for notice/source
+  assembly from verified pinned upstream sources, pinned source-file
+  metadata/headers, or pinned SPDX standard license texts.
+- **0 explicit notice/source gaps** remain for the locked graph. Three
+  packages previously listed as gaps are closed with the caveats recorded
+  below and in `upstream-sources.json`:
+  - `crc32c 0.6.8` includes the maintainer's later same-version
+    `LICENSE-APACHE`/`LICENSE-MIT` texts and pinned zlib notices.
+  - `oncemutex 0.1.1` includes a verbatim metadata/README attribution record
+    plus pinned SPDX MIT (template placeholder retained) and Apache-2.0 texts;
+    upstream published no copyright line.
+  - `openh264 0.9.10` includes a verbatim metadata/README attribution record
+    plus the pinned SPDX BSD-2-Clause template (placeholder retained);
+    Cisco's core notice remains cached in `openh264-sys2`.
+  No copyright claims were invented for `oncemutex` or `openh264`.
+- **2 supplemental notices** from already-verified cached payloads for known
+  metadata/notice gaps: full Apache-2.0 text for `fastframe-ui 0.20.0` (its
+  NOTICE names gpui-kit Apache-2.0 but ships no full text) and the SQLite
+  public-domain blessing for
+  `sqlcipher-src 420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2`.
+- **Remaining legal-review items** are recorded per package and globally in
+  `upstream-sources.json`; they are not notice/source assembly gaps and are
+  not resolved by this bundle.
 
 ## Provenance and verification method
 
 The upstream files were retrieved with public HTTPS GET requests to
 `raw.githubusercontent.com`, normally at the commit recorded in the package's
 `.cargo_vcs_info.json` (`git.sha1`). The `oncemutex` release commit was matched
-from its archive contents; separately pinned supplemental sources are
+from its archive contents; separately pinned supplemental and SPDX sources are
 identified below. No credentials, tokens, secrets, cloning, or
 downloaded-code execution were used.
 
 - For each package, the pinned commit's `Cargo.toml` was checked against the
   package name/version (37/37 matched; older workspace crates use their
   package subdirectory or workspace version).
-- For the three remaining packages, the exact crates.io download and cached
-  `.crate` matched the sparse registry index checksum and `desktop/Cargo.lock`.
-  GitHub commit snapshots were compared byte-for-byte with the archive
-  members. For modern crates, compare `Cargo.toml.orig` to upstream
-  `Cargo.toml` and exclude the normalized `Cargo.toml`, `.cargo_vcs_info.json`
-  and packaged `Cargo.lock`. For `oncemutex`, all archive members, including
-  `Cargo.toml`, were compared directly. Reproduction inputs and counts are
-  below; the offline assembler checks the recorded SHA-256 against both the
-  lockfile and cached archive before using the package's notice evidence.
+- For the three previously blocked packages, the exact crates.io download and
+  cached `.crate` matched the sparse registry index checksum and
+  `desktop/Cargo.lock`. GitHub commit snapshots were compared byte-for-byte
+  with the archive members. For modern crates, compare `Cargo.toml.orig` to
+  upstream `Cargo.toml` and exclude the normalized `Cargo.toml`,
+  `.cargo_vcs_info.json` and packaged `Cargo.lock`. For `oncemutex`, all
+  archive members, including `Cargo.toml`, were compared directly.
+  Reproduction inputs and counts are below; the offline assembler checks the
+  recorded SHA-256 against both the lockfile and cached archive before using
+  each package's notice evidence.
 - License/notice files fetched were limited to text files (no HTML/binary,
   <=1 MiB), and each is stored with the exact SHA-256 recorded in
   `upstream-sources.json`. `packaging/desktop-crate-notices.ps1` re-verifies
@@ -62,7 +79,8 @@ downloaded-code execution were used.
   retained as evidence.
 - `audio-core 0.2.1` has `dirty: true` in `.cargo_vcs_info.json`; the license
   files were fetched at its pinned commit, but the local dirty difference was
-  not audited. This is recorded in its resolution notes.
+  not audited. This is recorded in its resolution notes and legal-review
+  items.
 - `AccessKit` repositories include additional root `LICENSE.chromium` (BSD-3
   style) and `AUTHORS`; both are included as additional notices for all four
   AccessKit packages.
@@ -72,6 +90,19 @@ downloaded-code execution were used.
   `openssl-src 300.6.1+3.6.3/LICENSE-APACHE`; the SQLite blessing was extracted
   from the opening C comment of cached `sqlcipher-src`'s `sqlcipher/sqlite3.h`.
   Their exact source hashes are recorded in `upstream-sources.json`.
+- Standard license texts for `oncemutex 0.1.1`, `openh264 0.9.10` and
+  `crc32c 0.6.8` are pinned from `spdx/license-list-data` commit
+  `c4a7237ec8f4654e867546f9f409749300f1bf4c` (`Apache-2.0.txt`, `MIT.txt`,
+  `BSD-2-Clause.txt`). The MIT and BSD-2-Clause templates retain their SPDX
+  copyright placeholders verbatim because those upstream projects published no
+  copyright notice; no holder or year was invented.
+- The `oncemutex` and `openh264` `METADATA-NOTICE.txt` files are derived
+  records quoting verbatim fields from pinned upstream `Cargo.toml`/workspace
+  metadata and `README.md` (source SHA-256 values recorded inline), with
+  upstream source links and an explicit statement that they are not copyright
+  notices. They have the `attribution` role; only `license`, `notice`,
+  `supplemental-license` and `supplemental-notice` roles count toward the
+  assembler's license-text requirement.
 
 ## Resolved sources by repository
 
@@ -94,11 +125,11 @@ downloaded-code execution were used.
 | `l1npengtul/nokhwa@2ea08831...` | `nokhwa-core 0.1.9` | `LICENSE` (Apache-2.0) |
 | `rust-bakery/nom@2cec1b3e...` | `nom-language 0.1.0` | `LICENSE` (MIT) |
 | `woboq/tr@0070206f...` | `tr 0.1.11` | extracted MIT headers for Olivier Goffart and SixtyFPS GmbH; `README.md` evidence |
+| `zowens/crc32c@254a861f...` | `crc32c 0.6.8` | `README.md` evidence; later-maintainer-commit `LICENSE-APACHE`, `LICENSE-MIT`; zlib v1.2.11 `LICENSE-zlib.txt`, `NOTICE-crc32.c.txt` |
+| `reem/rust-once-mutex@5d3d5641...` | `oncemutex 0.1.1` | `METADATA-NOTICE.txt` attribution; SPDX `LICENSE-Apache-2.0-SPDX.txt`, `LICENSE-MIT-SPDX-template.txt`; `README.md` evidence |
+| `ralfbiedert/openh264-rs@8c6f1ccd...` | `openh264 0.9.10` | `METADATA-NOTICE.txt` attribution; SPDX `LICENSE-BSD-2-Clause-SPDX-template.txt`; `README.md` evidence |
 
-## Explicit unresolved gaps
-
-The three package entries remain `gap` in `upstream-sources.json` and the
-assembled manifest. The notice data records what was found and where.
+## Previously blocked packages: closure record and legal review items
 
 | Package | Locked archive SHA-256 | Matching upstream commit | Files matched |
 | --- | --- | --- | ---: |
@@ -112,27 +143,67 @@ assembled manifest. The notice data records what was found and where.
    still declares version `0.6.8` and supplies full `LICENSE-APACHE` and
    `LICENSE-MIT` (copyright Zack Owens); both are bundled byte-for-byte.
    The locked `src/combine.rs` identifies itself as a Rust translation of
-   zlib's `crc32.c` and reproduces its Mark Adler attribution. Bundle the
-   matching `crc32.c` attribution and referenced `zlib.h` license from pinned
-   zlib `v1.2.11` (`cacf7f1d4e3d44d871b605da3b647f07d718623f`). Both are
-   the exact leading C comment plus its following LF, with full-source hashes
-   in `upstream-sources.json`. The crate does not identify a zlib revision.
-   Review application of the later crate notices and zlib provenance before
-   clearing the block.
+   zlib's `crc32.c` and reproduces its Mark Adler attribution. The matching
+   `crc32.c` attribution and referenced `zlib.h` license are bundled from
+   pinned zlib `v1.2.11` (`cacf7f1d4e3d44d871b605da3b647f07d718623f`), both
+   as exact leading C comments plus LF with full-source hashes in
+   `upstream-sources.json`. The crate does not pin a zlib revision.
+   **Legal-review items:** confirm the later commit applies to the locked
+   `0.6.8` release and confirm zlib revision/applicability for the translated
+   code. Explicit notice/source gap is closed.
 2. **`oncemutex 0.1.1`** — all five archive members match the release commit
    despite the absence of `.cargo_vcs_info.json`. Its
    [relicensing commit](https://github.com/reem/rust-once-mutex/commit/5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821)
    changed only the manifest and README declarations to `MIT/Apache-2.0`.
    The boilerplate proposed in [upstream issue #5](https://github.com/reem/rust-once-mutex/issues/5)
-   was not added to the release. Crate-specific texts/attribution still need
-   upstream clarification or review.
+   was not added to the release. The bundle now includes `METADATA-NOTICE.txt`
+   (exact author/license fields and README quote, link to relicensing record,
+   explicitly not a copyright notice), the pinned SPDX Apache-2.0 text, and
+   the pinned SPDX MIT template with its placeholder copyright line retained.
+   **Legal-review item:** confirm whether this attribution is sufficient
+   without an upstream-published copyright line, or seek maintainer
+   clarification. Explicit notice/source gap is closed without inventing a
+   copyright claim.
 3. **`openh264 0.9.10`** — the release tag and the archive's VCS metadata
    identify the same commit. Its README names Ralf Biedert and links the
    BSD-2-Clause license. A pinned SPDX BSD-2-Clause template is bundled as
-   evidence; it has copyright placeholders, and there is no wrapper notice
-   at the release commit. Cisco's core notice is separately cached as
-   `openh264-sys2/upstream/LICENSE`. Wrapper attribution and the separate
-   H.264 patent review remain open.
+   license text (placeholder retained), alongside `METADATA-NOTICE.txt`
+   quoting the exact pinned Cargo/workspace metadata and README license
+   statement (explicitly not a copyright notice); there is no standalone
+   wrapper license file at the release commit. Cisco's core notice remains
+   cached as `openh264-sys2/upstream/LICENSE` and is included in the
+   `openh264-sys2` package notice directory.
+   **Legal-review items:** confirm whether the wrapper attribution is
+   sufficient or seek upstream clarification, and resolve the separate H.264
+   patent/licensing review (cached `BINARY_LICENSE.txt` describes
+   Cisco-provided-binary terms, not a source-build patent grant). Explicit
+   notice/source gap is closed.
+
+## Dependency substitution/removal assessment
+
+No dependency versions or manifests were changed for this record; this is a
+read-only practicality assessment from `desktop/Cargo.lock` and cached package
+sources:
+
+- **`crc32c 0.6.8`** — only `rtc-sctp 0.21.1` depends on it (reached through
+  `rtc-datachannel 0.21.1` and `whatsapp-rust 0.8.0`). `rtc-sctp` uses
+  `crc32c`/`crc32c_append` for SCTP CRC-32C checksums; `crc32fast` is a
+  different polynomial and not a drop-in substitute. Removal would require
+  patching or forking `rtc-sctp` (or replacing the checksum implementation),
+  so it is not practical as a notice-only change.
+- **`oncemutex 0.1.1`** — only `regex-cache 0.2.1` depends on it, and
+  `regex-cache` is reached only through `phonenumber 0.3.10+9.0.33` (a direct
+  desktop dependency used in `desktop/src/util.rs`/`app.rs`). `regex-cache`
+  uses `OnceMutex` for lazy regex initialization. Removal/substitution would
+  require patching/replacing `regex-cache` or `phonenumber` (for example with
+  standard-library synchronization) and changing the dependency graph, so it
+  is not practical as a notice-only change.
+- **`openh264 0.9.10` / `openh264-sys2 0.9.10`** — direct desktop dependencies
+  used by video/animation/call/camera H.264 decoding and encoding
+  (`desktop/src/video.rs`, `animation.rs`, `calls.rs`, `camera.rs`). Removing
+  them would remove H.264 functionality or require a larger codec replacement;
+  substitution is not practical here and would not by itself resolve the
+  separate H.264 patent question.
 
 ## Assembler usage
 
@@ -143,57 +214,84 @@ pwsh -NoProfile -File packaging/desktop-crate-notices.ps1
 # Explicit new/empty output directory:
 pwsh -NoProfile -File packaging/desktop-crate-notices.ps1 -OutputDirectory <dir>
 
-# Optional gate: still writes the manifest, then fails because gaps remain:
+# Optional gates: writes the manifest, then fails on explicit gaps and/or
+# unresolved legal-review items:
 pwsh -NoProfile -File packaging/desktop-crate-notices.ps1 -FailOnGaps
+pwsh -NoProfile -File packaging/desktop-crate-notices.ps1 -FailOnLegalReview
+pwsh -NoProfile -File packaging/desktop-crate-notices.ps1 -FailOnGaps -FailOnLegalReview
 ```
 
-The script runs `$HOME/.cargo/bin/cargo.exe metadata --locked --offline
---format-version 1 --filter-platform x86_64-pc-windows-msvc` and `cargo tree
---locked --offline --target x86_64-pc-windows-msvc --edges normal,build
---prefix none --format "{p}"` from `desktop/`. It writes:
+With the current support corpus, `-FailOnGaps` completes because the explicit
+gap count is 0, while `-FailOnLegalReview` fails because 15 legal-review items
+remain; this does **not** mean legal clearance. The script runs
+`$HOME/.cargo/bin/cargo.exe metadata --locked --offline --format-version 1
+--filter-platform x86_64-pc-windows-msvc` and `cargo tree --locked --offline
+--target x86_64-pc-windows-msvc --edges normal,build --prefix none --format
+"{p}"` from `desktop/`. It writes:
 
-- `CRATE-NOTICES.md` — package index and explicit gaps
+- `CRATE-NOTICES.md` — package index, explicit gaps and legal-review items
 - `SOURCE-AVAILABILITY.md` — MPL-2.0 source availability notice
-- `manifest.json` / `manifest.csv` — structured manifest including `gaps[]`
+- `manifest.json` / `manifest.csv` — structured manifest including `gaps[]`,
+  per-package `legalReviewItems[]` and top-level `legalReviewItems[]`
 - `licenses/crates/<name>-<version>/` — copied cached/upstream/supplemental notices
 - `MPL-SOURCES/` — exact `.crate` archives and extracted sources for all 12
   active MPL-2.0 packages, with `.sha256` sidecars and `LICENSE-MPL-2.0.txt`
 
 ### Packaging integration
 
-[`packaging/package-desktop.ps1`](../../packaging/package-desktop.ps1) now
-calls `packaging/desktop-crate-notices.ps1` into `desktop-crates/` inside the
+[`packaging/package-desktop.ps1`](../../packaging/package-desktop.ps1) calls
+`packaging/desktop-crate-notices.ps1` into `desktop-crates/` inside the
 staged preview before any artifact publication:
 
-- Default packaging passes `-FailOnGaps`: explicit gaps reject packaging before
-  the ZIP is created or an existing artifact is replaced.
-- `-LocalSmokeOnly` permits gaps and produces a distinctly named
+- Default packaging passes `-FailOnGaps -FailOnLegalReview`: explicit gaps or
+  unresolved legal-review items reject packaging before the ZIP is created or
+  an existing artifact is replaced. With the current corpus explicit gaps are
+  0, so the gap gate passes, but the separate legal-review gate still blocks
+  default distribution until those 15 items are cleared.
+- `-LocalSmokeOnly` permits pending gaps/legal-review items and produces a
+  distinctly named
   `whats-rs-desktop-preview-windows-x64-local-smoke-only.zip[.sha256]`, with
-  `LOCAL-SMOKE-ONLY.txt`, the gap manifest at `desktop-crates/manifest.json`,
-  notices, and MPL sources included. It is explicitly non-distributable.
-- [`packaging/package-desktop-test.ps1`](../../packaging/package-desktop-test.ps1)
-  validates strict rejection with an existing artifact preserved and synthetic
-  `-LocalSmokeOnly` packaging success (included gap manifest, notices, MPL
-  archives, bridge hello, and missing-native rejection).
+  `LOCAL-SMOKE-ONLY.txt` (including gap and legal-review counts and item list),
+  the manifest at `desktop-crates/manifest.json`, notices, and MPL sources
+  included. It is explicitly non-distributable.
+- `packaging/package-desktop-test.ps1` asserts default rejection on unresolved
+  legal-review items, zero explicit gaps, pending per-package and general
+  legal-review items in the smoke manifest/marker, and the new crate notice
+  files in the smoke ZIP.
 
 The verified upstream corpus is protected from Windows Git CRLF conversion by
 the scoped [`docs/desktop-licenses/.gitattributes`](.gitattributes)
 (`upstream/** -text` and `upstream-sources.json -text`), so the recorded SHA-256
 values continue to match after checkouts.
 
-## Outstanding issues beyond the three packages
+## Outstanding issues beyond the closed notice gaps
 
-- Default desktop packaging now correctly blocks on the 3 explicit crate
-  notice/source gaps; only the non-distributable `-LocalSmokeOnly` path can
-  succeed until those gaps and legal reviews are resolved.
-- OpenH264/H.264 and Symphonia AAC patent/licensing review remains unresolved.
+- All explicit notice/source gaps are closed, but this is **not legal
+  clearance**; the assembled bundle and source-availability mechanism still
+  require qualified counsel review before distribution. Default packaging's
+  explicit-gap gate passes, but its legal-review gate remains fail-closed with
+  15 pending items, so only the non-distributable `-LocalSmokeOnly` path can
+  produce an archive until counsel clears them.
+- Codec patents: OpenH264/H.264 source-build patent/licensing review and
+  Symphonia AAC patent/licensing review remain unresolved.
 - `sqlcipher-src`'s non-SPDX `blessing` metadata and SQLCipher/libtomcrypt
-  terms still need counsel review (their texts are now assembled).
+  terms (including BSD-3-Clause binary notice obligations) still need counsel
+  review (their texts are assembled).
+- Bundled OpenSSL 3.6.3 attribution/NOTICE/trademark requirements still need
+  review in addition to crate notices.
 - Fonts (`epaint_default_fonts`, `fastframe-fonts`) still need review of
   copyright lines, Reserved Font Name/modification terms, and Bitstream
   Vera conditions; `enum-map`'s unexplained CC0-1.0 file and `self_cell`'s
   Apache-2.0/GPL-2.0-only election remain review items.
+- `fastframe-ui` notice/change-notice obligations, undeclared/embedded
+  `regex-syntax` Unicode notices, `clipboard-win` BSL-1.0 object-code
+  exception, `webpki-roots` CDLA-Permissive-2.0, and
+  `waproto`/`wacore-libsignal`/`ring` bundled notices remain review items.
 - `libwebp-sys2` can link vcpkg/system libwebp instead of bundled `c_src`;
   record/control release linkage. This remains a build-provenance issue.
+- `audio-core 0.2.1` dirty VCS flag was not audited.
+- `crc32c 0.6.8` later-license-commit applicability and zlib revision review;
+  `oncemutex 0.1.1` and `openh264 0.9.10` wrapper attribution sufficiency
+  remain legal-review items.
 - 39 metadata-only locked packages are not active in the current Windows
   feature graph; rerun inventory and notice assembly if features change.

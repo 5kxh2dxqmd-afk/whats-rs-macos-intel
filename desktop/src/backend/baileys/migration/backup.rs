@@ -12,10 +12,63 @@ pub(super) struct Pair {
     pub directory: PathBuf,
 }
 
+enum Cleanup {
+    Keyring(keyring_core::Entry),
+    #[cfg(test)]
+    Hook(Box<dyn FnOnce()>),
+}
+
+pub(super) struct RecoveryKey {
+    secret: Zeroizing<[u8; 32]>,
+    cleanup: Option<Cleanup>,
+}
+
+impl RecoveryKey {
+    pub(super) fn new(directory: &Path) -> Result<Self> {
+        let (entry, secret) = crate::archive::history_backup_key(directory)?;
+        Ok(Self {
+            secret,
+            cleanup: Some(Cleanup::Keyring(entry)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(secret: &[u8; 32]) -> Self {
+        Self {
+            secret: Zeroizing::new(*secret),
+            cleanup: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_with_cleanup(
+        secret: &[u8; 32],
+        cleanup: impl FnOnce() + 'static,
+    ) -> Self {
+        Self {
+            secret: Zeroizing::new(*secret),
+            cleanup: Some(Cleanup::Hook(Box::new(cleanup))),
+        }
+    }
+}
+
+impl Drop for RecoveryKey {
+    fn drop(&mut self) {
+        match self.cleanup.take() {
+            Some(Cleanup::Keyring(entry)) => {
+                let _ = entry.delete_credential();
+            }
+            #[cfg(test)]
+            Some(Cleanup::Hook(hook)) => hook(),
+            None => {}
+        }
+    }
+}
+
 pub(super) fn copy(
     source: &Path,
     backup_parent: &Path,
-    key: &Zeroizing<[u8; 32]>,
+    recovery_key: impl FnOnce(&Path) -> Result<RecoveryKey>,
     verify: impl Fn(&Connection, &Connection) -> Result<()>,
 ) -> Result<Pair> {
     ensure!(
@@ -48,6 +101,8 @@ pub(super) fn copy(
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let source_dak = Connection::open_with_flags(&dak, flags)?;
     let source_bridge = Connection::open_with_flags(&bridge, flags)?;
+    source_dak.pragma_update(None, "trusted_schema", "OFF")?;
+    source_bridge.pragma_update(None, "trusted_schema", "OFF")?;
     verify(&source_dak, &source_bridge)?;
     drop((source_dak, source_bridge));
 
@@ -56,12 +111,13 @@ pub(super) fn copy(
     let staging = tempfile::Builder::new()
         .prefix("dak-history-")
         .tempdir_in(backup_parent)?;
+    let mut key = recovery_key(staging.path())?;
     let dak_backup = staging.path().join("dak.db");
     let bridge_backup = staging.path().join("bridge.db");
-    encrypted_copy(&dak, &dak_backup, key)?;
-    encrypted_copy(&bridge, &bridge_backup, key)?;
-    let dak = open_backup(&dak_backup, key)?;
-    let bridge = open_backup(&bridge_backup, key)?;
+    encrypted_copy(&dak, &dak_backup, &key.secret)?;
+    encrypted_copy(&bridge, &bridge_backup, &key.secret)?;
+    let dak = open_backup(&dak_backup, &key.secret)?;
+    let bridge = open_backup(&bridge_backup, &key.secret)?;
     verify(&dak, &bridge)?;
     #[cfg(unix)]
     {
@@ -75,6 +131,7 @@ pub(super) fn copy(
         .sync_all()?;
     }
     let directory = staging.keep();
+    key.cleanup = None;
     drop(lock);
     Ok(Pair {
         dak,

@@ -28,6 +28,13 @@ impl Session {
     }
 }
 
+pub(in crate::backend::baileys) fn event(
+    w: &mut Worker<'_>,
+    value: &Value,
+) -> crate::archive::Result<()> {
+    favorites::event(w, value)
+}
+
 pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Result<Option<Command>> {
     if matches!(cmd, Command::RecentStickers) {
         refresh(w);

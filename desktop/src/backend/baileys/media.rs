@@ -111,6 +111,7 @@ pub(super) struct Cleanup {
     files: BTreeSet<PathBuf>,
     observations: BTreeMap<Target, Observation>,
     cleared_chats: BTreeSet<String>,
+    cleared_targets: BTreeSet<Target>,
     locked_chats: BTreeSet<String>,
     changed_motion: BTreeSet<Target>,
     view_once: BTreeSet<Target>,
@@ -170,6 +171,28 @@ pub(super) fn before_event(w: &Worker<'_>, value: &Value) -> Result<Cleanup> {
                             .map(|(_, _, path)| path),
                     );
                 }
+            }
+        }
+        Some("chatClearRange") => {
+            if let Some((chat, ids)) = super::chats::clear_targets(&w.archive, value)? {
+                let targets: BTreeSet<_> =
+                    ids.into_iter().map(|id| (chat.clone(), id)).collect();
+                if let Some(root) = &root {
+                    cleanup.files.extend(
+                        w.archive
+                            .media_paths()?
+                            .into_iter()
+                            .chain(w.archive.motion_paths()?)
+                            .filter(|(owner, id, path)| {
+                                targets.contains(&(
+                                    owner.as_str().to_owned(),
+                                    id.as_str().to_owned(),
+                                )) && owned_cache_file(root, path).is_some()
+                            })
+                            .map(|(_, _, path)| path),
+                    );
+                }
+                cleanup.cleared_targets = targets;
             }
         }
         Some("chatLock") => {
@@ -278,6 +301,17 @@ pub(super) fn after_commit(w: &Worker<'_>, cleanup: Cleanup) {
             && (!cleanup.cleared_chats.contains(chat)
                 || w.archive.message(chat, id).is_ok_and(|row| row.is_some()))
     });
+    if !cleanup.cleared_targets.is_empty() {
+        facts
+            .motion
+            .retain(|target, _| !cleanup.cleared_targets.contains(target));
+        facts
+            .expiry
+            .retain(|target, _| !cleanup.cleared_targets.contains(target));
+        facts
+            .view_once
+            .retain(|target| !cleanup.cleared_targets.contains(target));
+    }
     if !cleanup.cleared_chats.is_empty() {
         facts
             .expiry
@@ -335,6 +369,20 @@ pub(super) fn after_commit(w: &Worker<'_>, cleanup: Cleanup) {
             let _ = fs::remove_dir(dir);
         }
     }
+}
+
+/// Drop runtime media facts for rows a local clear removed, keeping the
+/// file cleanup itself with the archive's exact path list.
+pub(super) fn forget_removed(w: &Worker<'_>, chat: &str, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let targets: BTreeSet<Target> =
+        ids.iter().map(|id| (chat.to_owned(), id.as_str().to_owned())).collect();
+    let mut facts = w.utilities.media_facts.borrow_mut();
+    facts.motion.retain(|target, _| !targets.contains(target));
+    facts.expiry.retain(|target, _| !targets.contains(target));
+    facts.view_once.retain(|target| !targets.contains(target));
 }
 
 pub(super) fn reset(w: &Worker<'_>) {
@@ -703,10 +751,10 @@ fn unsupported_options(
         return Some(Refusal::QuoteUnavailable);
     }
     let group = ChatKind::from_id(chat) == ChatKind::Group;
-    // The wire has individual mentions only. Baileys also cannot encode
-    // quote/mention context inside its view-once wrapper.
-    ((group && caption.is_some_and(crate::mentions::has_everyone_token))
-        || (!mentions.is_empty() && (!group || caption.is_none_or(str::is_empty)))
+    let everyone = mentions.iter().any(|id| id == crate::mentions::ALL_ID);
+    // Baileys cannot encode quote/mention context inside its view-once wrapper.
+    ((!mentions.is_empty() && (!group || caption.is_none_or(str::is_empty)))
+        || (everyone && !caption.is_some_and(crate::mentions::has_everyone_token))
         || (view_once
             && (ChatKind::from_id(chat) == ChatKind::Broadcast
                 || !mentions.is_empty()
@@ -1011,7 +1059,7 @@ fn send(
         "text": if view_once { "" } else { caption.unwrap_or_default() },
         "kind": if view_once { "viewOnce" } else { file.kind },
         "media": (!view_once).then_some(file.metadata), "quote": quote,
-        "mentions": mentions.iter().filter_map(|id| id.split_once('@').map(|(user, _)| json!({ "id": id, "user": user }))).collect::<Vec<_>>(),
+        "mentions": mentions.iter().filter_map(|id| crate::mentions::outgoing_user(id).map(|user| json!({ "id": id, "user": user }))).collect::<Vec<_>>(),
     });
     let mut params = json!({
         "chat": chat, "id": id, "fresh": fresh, "voice": file.kind == "voice",
@@ -1475,6 +1523,7 @@ fn preflight_rejection(value: &Value) -> Option<Refusal> {
     match value["error"].as_str()? {
         "media quote not found" => Some(Refusal::QuoteUnavailable),
         "media mentions require an image or video caption"
+        | "mention everyone unavailable"
         | "invalid group mention"
         | "mentions require a group"
         | "invalid document options"
@@ -1769,6 +1818,7 @@ mod tests {
     fn private_send_options_are_not_downgraded() {
         let group = "12345@g.us";
         let mentions = [CHAT.to_owned()];
+        let everyone = [crate::mentions::ALL_ID.to_owned()];
         let quote = Some("fixture".into());
         let resolved = Some(json!({"id":"fixture"}));
         assert_eq!(
@@ -1793,6 +1843,18 @@ mod tests {
         );
         assert_eq!(
             unsupported_options(group, Some("Hi @all"), &[], false, &None, &None),
+            None
+        );
+        assert_eq!(
+            unsupported_options(group, Some("Hi @all"), &everyone, false, &None, &None),
+            None
+        );
+        assert_eq!(
+            unsupported_options(group, Some("Hi @all"), &everyone, true, &None, &None),
+            Some(Refusal::Unavailable)
+        );
+        assert_eq!(
+            unsupported_options(group, Some("Hi @alligator"), &everyone, false, &None, &None),
             Some(Refusal::Unavailable)
         );
         assert_eq!(
@@ -2415,5 +2477,68 @@ mod tests {
         reset(&w);
         assert!(!root.exists());
         assert!(foreign.is_file());
+    }
+
+    #[test]
+    fn synced_clear_removes_only_the_cleared_cached_media() {
+        let account = tempfile::tempdir().unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        w.dirs = Some(AccountDirs {
+            id: crate::model::AccountId::first(),
+            cache: account.path().to_owned(),
+            state: account.path().to_owned(),
+        });
+        let root = cache_path(&w).unwrap();
+        let folder = staging(&root, "download-").unwrap();
+        let old_path = folder.path().join("old.png");
+        let shared_path = folder.path().join("shared.png");
+        let kept_path = folder.path().join("kept.png");
+        for path in [&old_path, &shared_path, &kept_path] {
+            fs::write(path, b"fixture").unwrap();
+        }
+        let _ = folder.keep();
+        let frame = json!({
+            "event": "messages", "origin": "history", "messages": [
+                { "chat": CHAT, "id": "old", "ts": 1, "kind": "image", "text": "", "fromMe": false, "media": { "mime": "image/png" } },
+                { "chat": CHAT, "id": "shared-old", "ts": 1, "kind": "image", "text": "", "fromMe": false, "media": { "mime": "image/png" } },
+                { "chat": CHAT, "id": "star", "ts": 2, "kind": "image", "text": "", "fromMe": false, "media": { "mime": "image/png" } },
+                { "chat": CHAT, "id": "newer", "ts": 3, "kind": "image", "text": "", "fromMe": false, "media": { "mime": "image/png" } },
+            ],
+        });
+        persist(&w.archive, &frame).unwrap();
+        for (id, path) in [
+            ("old", &old_path),
+            ("shared-old", &shared_path),
+            ("star", &shared_path),
+            ("newer", &kept_path),
+        ] {
+            assert!(w.archive.set_media_path(CHAT, id, path).unwrap().is_some());
+        }
+        w.archive.star(CHAT, "star", 2).unwrap();
+        let clear = json!({
+            "event": "chatClearRange", "chat": CHAT, "through": 2,
+            "keepStarred": true, "scope": ["old", "shared-old", "star"]
+        });
+        let cleanup = before_event(&w, &clear).unwrap();
+        assert_eq!(cleanup.files, BTreeSet::from([old_path.clone(), shared_path.clone()]));
+        let events = persist(&w.archive, &clear).unwrap();
+        let Some(Event::SyncedChatCleared { chat, ids }) = events.first() else {
+            panic!("expected a synced clear event: {events:?}");
+        };
+        assert_eq!(chat.as_str(), CHAT);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().any(|id| id.as_str() == "old"));
+        assert!(ids.iter().any(|id| id.as_str() == "shared-old"));
+        after_commit(&w, cleanup);
+        assert!(!old_path.exists());
+        assert!(shared_path.is_file());
+        assert!(kept_path.is_file());
+        assert!(w.archive.message(CHAT, "star").unwrap().is_some());
+        assert!(w.archive.message(CHAT, "newer").unwrap().is_some());
     }
 }

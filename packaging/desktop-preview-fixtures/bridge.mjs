@@ -1,5 +1,5 @@
 // Offline line-delimited bridge. All IDs and message content are synthetic.
-import { existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -28,14 +28,34 @@ function mark(name, value = 'ok') {
   writeFileSync(`${path}.tmp`, value);
   renameSync(`${path}.tmp`, path);
 }
+const tracePath = join(run, 'trace.log');
+function trace(line) {
+  try { appendFileSync(tracePath, `${new Date().toISOString()} ${line}\n`); } catch {}
+}
 
 const owner = '10000002@s.whatsapp.net';
 const chat = '10000001@s.whatsapp.net';
 const store = 'desktop-preview-fixture-v1';
+const PREVIEW_PROXY_MODE = 'http-connect-v1';
+function validProxyEndpoint(endpoint) {
+  if (typeof endpoint !== 'string' || /[\u0000-\u001f\u007f]/.test(endpoint) ||
+      !/^http:\/\/[^\s/@?#\\]+\/?$/.test(endpoint)) return false;
+  try {
+    const url = new URL(endpoint);
+    return url.protocol === 'http:' && !!url.hostname && !url.username && !url.password &&
+      url.port !== '0' && url.pathname === '/' && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
 const freshSeq = generation + 1;
 const pending = new Set(generation === 1 ? [1, freshSeq] : [generation, freshSeq]);
 let phase = 'hello';
 let online = false;
+trace(`start pid=${process.pid} generation=${generation} pending=${[...pending].join(',')}`);
+process.on('exit', (code) => {
+  trace(`exit code=${code} phase=${phase} online=${online} pending=${[...pending].join(',')}`);
+});
 function send(frame, done) {
   process.stdout.write(`${JSON.stringify(frame)}\n`, done);
 }
@@ -46,9 +66,13 @@ function message(seq) {
   }] });
 }
 function ready() {
-  if (online && pending.size === 0 && !existsSync(join(run, 'ready'))) mark('ready');
+  if (online && pending.size === 0 && !existsSync(join(run, 'ready'))) {
+    trace('ready');
+    mark('ready');
+  }
 }
 function fail(reason) {
+  trace(`FAIL ${reason}`);
   mark('error', reason);
   process.exit(2);
 }
@@ -60,34 +84,78 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line)
   try {
     request = JSON.parse(line);
   } catch {
+    trace('invalid-json');
     return fail('Invalid JSON');
   }
   const { id, method, params } = request ?? {};
-  if (!Number.isSafeInteger(id)) return fail('Invalid request ID');
+  if (!Number.isSafeInteger(id)) {
+    trace(`invalid-id method=${String(method)}`);
+    return fail(`Invalid request ID (method=${String(method)})`);
+  }
+  const summary = method === 'ack'
+    ? `method=ack seq=${String(params?.seq)}`
+    : `method=${String(method)}`;
+  trace(`request id=${id} phase=${phase} ${summary}`);
   const reply = (ok = null, done) => send({ id, ok }, done);
+  const refuse = (error) => send({ id, error });
 
   if (phase === 'hello' && method === 'hello') {
     const first = generation === 1;
     if (params?.protocol !== 1 || params.accountProof?.owner !== (first ? null : owner) ||
         params.accountProof?.store !== (first ? null : store)) {
-      return fail('Account or store proof did not match the synthetic archive');
+      return fail(`Account or store proof did not match the synthetic archive (generation=${generation}, ` +
+        `protocolMatches=${params?.protocol === 1}, ownerMatches=${params.accountProof?.owner === (first ? null : owner)}, ` +
+        `storeMatches=${params.accountProof?.store === (first ? null : store)})`);
+    }
+    const proxy = params?.proxy;
+    if (proxy !== undefined) {
+      if (!params.accountProof || proxy?.mode !== PREVIEW_PROXY_MODE) {
+        return refuse('Invalid preview proxy configuration.');
+      }
+      if (!validProxyEndpoint(proxy?.endpoint)) {
+        return refuse('Use an HTTP CONNECT proxy address without credentials.');
+      }
     }
     phase = 'connect';
+    trace(`hello accepted generation=${generation} first=${first} proxy=${proxy ? PREVIEW_PROXY_MODE : 'none'}`);
     if (!first) message(generation); // Replay the last committed event before hello.
-    return reply({ protocol: 1, store, lockedChats: [], account: first ? null : [owner] });
+    return reply({
+      protocol: 1, store, lockedChats: [], account: first ? null : [owner],
+      ...(proxy !== undefined ? { proxy: PREVIEW_PROXY_MODE } : {}),
+    });
   }
   if (phase === 'connect' && method === 'connect') {
     phase = 'connected';
+    trace('connect accepted');
     reply();
     send({ event: 'connection', state: 'open', user: { id: owner, name: 'Preview Fixture' } });
     if (generation === 1) send({ event: 'chats', seq: 1, chats: [{ id: chat, name: 'Fixture Chat' }] });
     return message(freshSeq);
   }
   if (method === 'ack' && phase !== 'hello') {
-    if (params?.seq === 0) mark('heartbeat');
-    else if (!pending.delete(params?.seq)) return fail('Unexpected event acknowledgement');
+    if (params?.seq === 0) {
+      trace('heartbeat');
+      mark('heartbeat');
+    } else if (!pending.delete(params?.seq)) {
+      return fail(`Unexpected event acknowledgement seq=${String(params?.seq)} pending=${[...pending].join(',')}`);
+    }
     reply();
     return ready();
+  }
+  // The bridge contract accepts shutdown at any phase: the desktop supervisor
+  // sends it when it stops a bridge during startup, retry or exit.
+  if (method === 'shutdown') {
+    const wasReady = online && pending.size === 0 && existsSync(join(run, 'ready'));
+    if (!wasReady) {
+      trace(`shutdown before ready (phase=${phase}, online=${online}, pending=${[...pending].join(',')})`);
+      mark('shutdown-before-ready');
+    }
+    phase = 'stopping';
+    trace('shutdown acknowledged');
+    return reply(null, () => {
+      mark('shutdown');
+      process.exit(0);
+    });
   }
   if (phase === 'connected') {
     switch (method) {
@@ -97,16 +165,11 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line)
       case 'watch': return reply();
       case 'presence':
         online = true;
+        trace('presence online');
         reply();
         return ready();
-      case 'shutdown':
-        if (!online || pending.size !== 0) return fail('Shutdown before fixture was ready');
-        phase = 'stopping';
-        return reply(null, () => {
-          mark('shutdown');
-          process.exit(0);
-        });
     }
   }
-  fail('Unexpected request for the current fixture phase');
+  fail(`Unexpected request for the current fixture phase (method=${String(method)}, id=${id}, ` +
+    `phase=${phase}, online=${online}, pending=${[...pending].join(',')})`);
 });

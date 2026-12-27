@@ -5,23 +5,30 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
-use whatsapp_rust::waproto::protobuf::Message as _;
-use whatsapp_rust::waproto::whatsapp as wa;
-use zeroize::Zeroizing;
-
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crate::archive::Archive;
 use crate::model::{Content, Delivery, Message};
+use anyhow::{Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use whatsapp_rust::waproto::protobuf::Message as _;
+use whatsapp_rust::waproto::whatsapp as wa;
 
 #[path = "migration/backup.rs"]
 mod backup;
+#[path = "migration/workflow.rs"]
+mod workflow;
+pub(in crate::backend) use workflow::Step;
+pub(super) use workflow::{SeedPending, command, reject, seed_interrupted, seed_response};
 
 const ACCOUNT_KEY: &str = "baileys_account";
 const STORE_KEY: &str = "baileys_store";
 const CHAT_LOCK_PREFIX: &str = "baileys_chat_lock:";
 const MAX_TEXT_BYTES: usize = 128 * 1024;
 const MAX_RAW_BYTES: usize = 256 * 1024;
+// Keep both bounds aligned with bridge/src/protocol.ts.
+const MAX_SEED_ROWS: usize = 64;
+const MAX_SEED_BYTES: usize = 1024 * 1024;
 
 /// Populate from a live, verified preview connection and settings, never
 /// from user-supplied IDs, a local hello alone, or the legacy profile.
@@ -29,7 +36,7 @@ pub(super) struct DestinationProof<'a> {
     pub owner: &'a str,
     pub bridge_store: &'a str,
     pub locked_chats: &'a HashSet<String>,
-    pub has_chat_lock_code: bool,
+    pub chat_lock_proof: Option<&'a str>,
 }
 
 pub(super) struct Snapshot {
@@ -38,6 +45,7 @@ pub(super) struct Snapshot {
     pub directory: PathBuf,
     owner: String,
     store: String,
+    chat_lock_proof: String,
 }
 
 #[derive(Default)]
@@ -45,19 +53,58 @@ pub(super) struct Counts {
     pub imported: u64,
     pub already_present: u64,
     pub withheld: u64,
+    pub raw: Vec<ImportedRaw>,
+}
+
+#[derive(Clone)]
+pub(super) struct ImportedRaw {
+    pub chat: String,
+    pub id: String,
+    pub timestamp: i64,
+    pub body: Vec<u8>,
+}
+
+/// One bounded batch of verified raw rows, starting at `start`.
+fn next_seed_batch(rows: &[ImportedRaw], start: usize) -> usize {
+    let mut end = start;
+    let mut bytes = 0usize;
+    while end < rows.len() && end - start < MAX_SEED_ROWS {
+        let len = rows[end].body.len();
+        if end > start && bytes.saturating_add(len) > MAX_SEED_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(len);
+        end += 1;
+    }
+    end
+}
+
+fn seed_params(account: &str, store: &str, rows: &[ImportedRaw]) -> Value {
+    json!({
+        "account": account,
+        "store": store,
+        "rows": rows.iter().map(|row| json!({
+            "chat": &row.chat,
+            "id": &row.id,
+            "ts": row.timestamp,
+            "body": STANDARD.encode(&row.body),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// Save a verified, encrypted pair of SQLite snapshots under an explicitly
-/// chosen backup parent outside the source. The caller owns key persistence;
-/// use a fresh, OS-kept recovery key and retain it separately from the files.
-/// No plaintext copy or key is written. The legacy directory stays authoritative.
-pub(super) fn prepare(
+/// chosen backup parent outside the source. No plaintext copy or key is
+/// written. The legacy directory stays authoritative.
+fn prepare(
     source: &Path,
     backup_parent: &Path,
-    recovery_key: &Zeroizing<[u8; 32]>,
+    recovery_key: impl FnOnce(&Path) -> Result<backup::RecoveryKey>,
     proof: &DestinationProof<'_>,
 ) -> Result<Snapshot> {
     check_destination_proof(proof)?;
+    let chat_lock_proof = proof
+        .chat_lock_proof
+        .ok_or_else(|| anyhow::anyhow!("A preview chat-lock proof is required"))?;
     let prepared = backup::copy(source, backup_parent, recovery_key, |dak, bridge| {
         verify_source(dak, bridge, proof.owner)
     })?;
@@ -67,18 +114,34 @@ pub(super) fn prepare(
         directory: prepared.directory,
         owner: proof.owner.into(),
         store: proof.bridge_store.into(),
+        chat_lock_proof: chat_lock_proof.into(),
     })
 }
 
 /// Import only into already-protected chats, without re-emitting history,
-/// re-sending anything or filling the preview outbox. On error the handle
-/// drops, rolling back uncommitted writes; the caller must reopen its archive.
-pub(super) fn import(
+/// re-sending anything or filling the preview outbox. All archive writes
+/// roll back on error or revoked consent, retaining the verified backup.
+fn import(
     snapshot: &Snapshot,
-    archive: Archive,
+    archive: &Archive,
     proof: &DestinationProof<'_>,
-) -> Result<(Archive, Counts)> {
+    consent: &crate::backend::DakImportRequest,
+) -> Result<Counts> {
     check_destination_proof(proof)?;
+    ensure!(!consent.is_cancelled(), "Dak history import was cancelled");
+    let Some(chat_lock_proof) = proof.chat_lock_proof else {
+        bail!("A preview chat-lock proof is required");
+    };
+    ensure!(
+        consent
+            .chat_lock_proof()
+            .is_some_and(|proof| proof.as_str() == chat_lock_proof),
+        "The preview chat-lock proof does not match the import consent"
+    );
+    ensure!(
+        snapshot.chat_lock_proof == chat_lock_proof,
+        "The preview chat-lock proof changed while preparing the import"
+    );
     ensure!(
         snapshot.owner == proof.owner
             && snapshot.store == proof.bridge_store
@@ -102,7 +165,11 @@ pub(super) fn import(
         Ok(LegacyText {
             chat: row.get(0)?,
             id: row.get(1)?,
-            from_me: row.get(2)?,
+            from_me: match row.get::<_, i64>(2)? {
+                0 => false,
+                1 => true,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            },
             timestamp: row.get(3)?,
             text: row.get(4)?,
             status: row.get(5)?,
@@ -119,7 +186,7 @@ pub(super) fn import(
         .into_iter()
         .collect();
 
-    archive.begin_batch()?;
+    let batch = archive.batch()?;
     for row in selected {
         let row = row?;
         if !direct_phone(&row.chat)
@@ -129,10 +196,9 @@ pub(super) fn import(
                 .as_deref()
                 != Some("1")
             || !archive.chat(&row.chat)?.is_some_and(|chat| chat.locked)
-            || row
-                .chat
-                .strip_suffix("@s.whatsapp.net")
-                .is_some_and(|pn| destination_aliases.contains(pn))
+            || row.chat.strip_suffix("@s.whatsapp.net").is_some_and(|pn| {
+                destination_aliases.contains(pn) || destination_aliases.contains(&row.chat)
+            })
         {
             continue;
         }
@@ -146,14 +212,28 @@ pub(super) fn import(
             counts.already_present += 1;
             continue;
         }
-        if evidence.permits(&row)? {
+        if let Some(raw) = evidence.permitted_raw(&row)? {
+            let seed = ImportedRaw {
+                chat: row.chat.clone(),
+                id: row.id.clone(),
+                timestamp: row.timestamp,
+                body: raw,
+            };
             archive.insert_message(&row.into_message(proof.owner), None)?;
             counts.imported += 1;
+            counts.raw.push(seed);
         }
     }
-    archive.end_batch()?;
-    counts.withheld = u64::try_from(total)? - counts.imported - counts.already_present;
-    Ok((archive, counts))
+    counts.withheld = u64::try_from(total)?
+        .checked_sub(counts.imported + counts.already_present)
+        .ok_or_else(|| anyhow::anyhow!("The Dak archive changed during import"))?;
+    let import_state = consent.guard();
+    ensure!(
+        !import_state.cancelled(),
+        "Dak history import was cancelled"
+    );
+    batch.commit()?;
+    Ok(counts)
 }
 
 fn check_destination_proof(proof: &DestinationProof<'_>) -> Result<()> {
@@ -162,7 +242,9 @@ fn check_destination_proof(proof: &DestinationProof<'_>) -> Result<()> {
         "A verified preview account and bridge store are required"
     );
     ensure!(
-        proof.has_chat_lock_code,
+        proof
+            .chat_lock_proof
+            .is_some_and(crate::backend::valid_chat_lock_proof),
         "Set up the preview's Locked chats code before importing"
     );
     Ok(())
@@ -300,20 +382,24 @@ impl<'a> Evidence<'a> {
         })
     }
 
-    fn permits(&self, message: &LegacyText) -> Result<bool> {
-        let key = params![message.chat, message.id];
+    fn permitted_raw(&self, message: &LegacyText) -> Result<Option<Vec<u8>>> {
         let raw: Option<Vec<u8>> = self
             .bridge
             .query_row(
                 "SELECT body FROM raw
-             WHERE chat=?1 AND id=?2 AND length(body)<=?3
-             AND NOT EXISTS(SELECT 1 FROM alias WHERE pn=?1 OR lid=?1)
+             WHERE chat=?1 AND id=?2 AND length(body) BETWEEN 1 AND ?3
+             AND NOT EXISTS(SELECT 1 FROM alias WHERE pn IN (?1,?4) OR lid IN (?1,?4))
              AND NOT EXISTS(SELECT 1 FROM deadlines WHERE chat=?1 AND id=?2)",
-                params![message.chat, message.id, MAX_RAW_BYTES as i64],
+                params![
+                    message.chat,
+                    message.id,
+                    MAX_RAW_BYTES as i64,
+                    message.chat.strip_suffix("@s.whatsapp.net"),
+                ],
                 |row| row.get(0),
             )
             .optional()?;
-        let Some(raw) = raw else { return Ok(false) };
+        let Some(raw) = raw else { return Ok(None) };
         for (present, sql) in [
             (
                 self.expired,
@@ -327,12 +413,14 @@ impl<'a> Evidence<'a> {
             if present
                 && self
                     .bridge
-                    .query_row(sql, key, |row| row.get::<_, bool>(0))?
+                    .query_row(sql, params![message.chat, message.id], |row| {
+                        row.get::<_, bool>(0)
+                    })?
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(permanent_text(&raw, message))
+        Ok(permanent_text(&raw, message).then_some(raw))
     }
 }
 

@@ -172,6 +172,12 @@ fn sticker_failure(locale: crate::i18n::Locale, failure: &str) -> String {
         "Unexpected encoding in the signal.art response" => crate::i18n::gettext(locale, "Unexpected encoding in the signal.art response"),
         "The signal.art response was incomplete" => crate::i18n::gettext(locale, "The signal.art response was incomplete"),
         "Could not read the signal.art response" => crate::i18n::gettext(locale, "Could not read the signal.art response"),
+        "Signal sticker imports are disabled while using a preview proxy." => {
+            crate::i18n::gettext(
+                locale,
+                "Signal sticker imports are disabled while using a preview proxy.",
+            )
+        }
         "Could not create the sticker pack folder" => crate::i18n::gettext(locale, "Could not create the sticker pack folder"),
         "Could not inspect the sticker pack folder" => crate::i18n::gettext(locale, "Could not inspect the sticker pack folder"),
         "Could not stage the sticker pack" => crate::i18n::gettext(locale, "Could not stage the sticker pack"),
@@ -8757,6 +8763,15 @@ impl Worker {
                 }
             }
             Command::LoadChat { chat, before } => self.load_chat(chat, before),
+            Command::ImportDakHistory(request) => self.emit(Event::DakImportFinished {
+                request,
+                result: Err(crate::backend::DakImportFailure {
+                    message: crate::i18n::gettext(self.locale, "Dak history import is available only in the preview.")
+                        .into_owned(),
+                    backup: None,
+                }),
+            }),
+            Command::DakImportStep(_) => {}
             Command::SetChatExportAllowed(allowed) => {
                 self.chat_export.allowed = allowed;
                 if !allowed {
@@ -10771,6 +10786,20 @@ impl Worker {
                 community,
                 subgroup,
             } => self.join_community_subgroup(community, subgroup),
+            Command::CommunitySubgroup {
+                community,
+                subgroup,
+                request,
+                approval,
+            } => self.emit(Event::CommunitySubgroupResult {
+                community,
+                subgroup,
+                request,
+                joining: approval.is_some(),
+                result: Err(
+                    crate::i18n::gettext(self.locale, "Open WhatsApp on your phone").into_owned(),
+                ),
+            }),
             Command::JoinSubgroupResult {
                 session,
                 community,
@@ -11396,8 +11425,8 @@ impl Worker {
             return;
         };
         let mut mentions = mentions;
-        if self.wants_mention_all(&chat, &text) {
-            crate::mentions::push_everyone_id(&mut mentions);
+        if !self.wants_mention_all(&chat, &text) {
+            mentions.retain(|id| id != crate::mentions::ALL_ID);
         }
         let (mut message, content, thumbnail) =
             self.compose_text(text, context, &mentions, preview);
@@ -13434,6 +13463,8 @@ impl Worker {
             .is_some_and(|message| message.mentions.iter().any(crate::mentions::is_everyone));
         if self.wants_mention_all(chat, &text) {
             crate::mentions::push_everyone_id(&mut mentions);
+        } else {
+            mentions.retain(|id| id != crate::mentions::ALL_ID);
         }
         let content = Content::text(text.clone());
         let mention_rows = self.mentions_of(&mentions);
@@ -13963,11 +13994,11 @@ impl Worker {
             return;
         };
         let mut mentions = mentions;
-        if caption
+        if !caption
             .as_deref()
             .is_some_and(|text| self.wants_mention_all(&chat, text))
         {
-            crate::mentions::push_everyone_id(&mut mentions);
+            mentions.retain(|id| id != crate::mentions::ALL_ID);
         }
         for (index, path) in paths.into_iter().enumerate() {
             let client = client.clone();
@@ -14106,11 +14137,11 @@ impl Worker {
             return;
         };
         let mut mentions = mentions;
-        if caption
+        if !caption
             .as_deref()
             .is_some_and(|text| self.wants_mention_all(&chat, text))
         {
-            crate::mentions::push_everyone_id(&mut mentions);
+            mentions.retain(|id| id != crate::mentions::ALL_ID);
         }
         let (previous, turn) = self.send_turn(&chat);
         let commands = self.commands.clone();
@@ -16308,6 +16339,9 @@ where
 }
 
 async fn download_avatar(url: String, limit: Duration) -> Result<Vec<u8>, String> {
+    if crate::proxy::preview_proxy_blocks_direct() {
+        return Err("Profile photo downloads are disabled while using a preview proxy.".to_owned());
+    }
     tokio::task::spawn_blocking(move || picture_bytes(&crate::proxy::agent(), &url, limit))
         .await
         .map_err(|error| error.to_string())?

@@ -1970,7 +1970,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                 } else {
                                     crate::i18n::gettext(app.locale, "Add a caption")
                                 };
-                                let mut output = egui::TextEdit::multiline(&mut app.composer)
+                                let mut output = egui::TextEdit::multiline(&mut app.composer_buffer())
                                     .id(id)
                                     .frame(Frame::NONE.inner_margin(margin))
                                     .bidi_hint_text(ui, egui::RichText::new(&*hint)

@@ -4,9 +4,9 @@
 # execute package code, call the network, modify the repository, commit or publish.
 #
 # The output contains:
-#   CRATE-NOTICES.md          generated index of crate notices and explicit gaps
+#   CRATE-NOTICES.md          generated index of crate notices, explicit gaps and legal-review items
 #   SOURCE-AVAILABILITY.md    MPL-2.0 source availability notice
-#   manifest.json             structured manifest with per-package notices and gaps
+#   manifest.json             structured manifest with per-package notices, gaps and legal-review items
 #   manifest.csv              one-row-per-package manifest summary
 #   licenses/                 cached/upstream/supplemental license texts per crate
 #   MPL-SOURCES/              exact locked MPL-2.0 .crate archives + extracted sources
@@ -16,14 +16,15 @@
 #
 # Usage:
 #   pwsh -NoProfile -File packaging/desktop-crate-notices.ps1 [-OutputDirectory <dir>]
-#   pwsh -NoProfile -File packaging/desktop-crate-notices.ps1 [-FailOnGaps]
+#   pwsh -NoProfile -File packaging/desktop-crate-notices.ps1 [-FailOnGaps] [-FailOnLegalReview]
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
     [string]$RepositoryRoot,
     [string]$CargoPath,
-    [switch]$FailOnGaps
+    [switch]$FailOnGaps,
+    [switch]$FailOnLegalReview
 )
 
 $ErrorActionPreference = 'Stop'
@@ -397,6 +398,16 @@ while ($queue.Count -gt 0) {
 # ---------------------------------------------------------------------------
 $support = [System.IO.File]::ReadAllText($script:SupportManifestPath) | ConvertFrom-Json
 if ([int]$support.schemaVersion -ne 1) { throw "Unsupported upstream support manifest schemaVersion: $($support.schemaVersion)" }
+$allowedSourceNoticeRoles = @('license', 'notice', 'attribution', 'evidence')
+$allowedSupplementRoles = @('supplemental-license', 'supplemental-notice', 'license', 'notice', 'attribution')
+$supportLegalReviewItems = [System.Collections.Generic.List[string]]::new()
+if ($null -ne $support.legalReviewItems) {
+    foreach ($item in @($support.legalReviewItems)) {
+        $itemText = ([string]$item).Trim()
+        if (-not $itemText) { throw 'Support manifest legalReviewItems contains an empty item.' }
+        $supportLegalReviewItems.Add($itemText)
+    }
+}
 $supportSources = @{}
 $verifiedSupportFiles = @{}
 foreach ($source in @($support.sources)) {
@@ -407,6 +418,8 @@ foreach ($source in @($support.sources)) {
     foreach ($file in @($source.files)) {
         $noticePath = Get-SafeRelativePath -RelativePath $file.noticePath -Label 'support noticePath'
         if (-not $noticePaths.Add($noticePath)) { throw "Duplicate noticePath $noticePath in support source $($source.id)" }
+        $role = if ($file.role) { [string]$file.role } else { 'notice' }
+        if ($allowedSourceNoticeRoles -notcontains $role) { throw "Unsupported role '$role' in support source $($source.id) file $noticePath." }
         $storedFull = Resolve-UnderRoot -Root $script:SupportDir -RelativePath $file.storedPath -Label "support storedPath for $($source.id)"
         if (-not (Test-Path -LiteralPath $storedFull -PathType Leaf)) { throw "Support file missing: $($file.storedPath)" }
         $bytes = [System.IO.File]::ReadAllBytes($storedFull)
@@ -419,7 +432,7 @@ foreach ($source in @($support.sources)) {
             StoredRelativePath = ($file.storedPath -replace '\\', '/')
             Sha256 = $actualSha
             Bytes = $bytes.Length
-            Role = if ($file.role) { [string]$file.role } else { 'notice' }
+            Role = $role
             Url = if ($file.url) { [string]$file.url } else { '' }
             Derivation = if ($file.derivation) { [string]$file.derivation } else { '' }
         })
@@ -441,6 +454,15 @@ foreach ($resolution in @($support.packageResolutions)) {
     if ($supportResolutions.ContainsKey($key)) { throw "Duplicate support package resolution: $key" }
     if (-not $supportSources.ContainsKey([string]$resolution.sourceId)) { throw "Support resolution $key references unknown sourceId $($resolution.sourceId)" }
     if ([string]$resolution.versionCheck -notmatch '(?i)match') { throw "Support resolution $key lacks a matched pinned Cargo.toml version check: $($resolution.versionCheck)" }
+    $resolutionStatus = [string]$resolution.status
+    if ($resolutionStatus -notin @('resolved', 'gap')) { throw "Support resolution $key has unsupported status '$resolutionStatus'." }
+    $resolutionGapEntries = @($resolution.gaps)
+    if ($resolutionStatus -eq 'resolved' -and $resolutionGapEntries.Count -gt 0) { throw "Support resolution $key is marked resolved but still lists gaps." }
+    if ($null -ne $resolution.legalReviewItems) {
+        foreach ($item in @($resolution.legalReviewItems)) {
+            if (-not ([string]$item).Trim()) { throw "Support resolution $key contains an empty legalReviewItems entry." }
+        }
+    }
     $supportResolutions[$key] = $resolution
 }
 
@@ -454,6 +476,8 @@ foreach ($supplement in @($support.supplements)) {
     if ($actualSha -ne $supplement.sha256) { throw "Supplement file SHA-256 mismatch: $($supplement.storedPath)" }
     if ([long]$supplement.bytes -ne $bytes.Length) { throw "Supplement file size mismatch: $($supplement.storedPath)" }
     $noticePath = Get-SafeRelativePath -RelativePath $supplement.noticePath -Label "supplement noticePath for $key"
+    $supplementRole = if ($supplement.role) { [string]$supplement.role } else { 'supplemental-license' }
+    if ($allowedSupplementRoles -notcontains $supplementRole) { throw "Unsupported supplement role '$supplementRole' for $key." }
     if (-not $supportSupplements.ContainsKey($key)) { $supportSupplements[$key] = [System.Collections.Generic.List[object]]::new() }
     $supportSupplements[$key].Add([pscustomobject]@{
         NoticePath = $noticePath
@@ -461,7 +485,7 @@ foreach ($supplement in @($support.supplements)) {
         StoredRelativePath = ($supplement.storedPath -replace '\\', '/')
         Sha256 = $actualSha
         Bytes = $bytes.Length
-        Role = if ($supplement.role) { [string]$supplement.role } else { 'supplemental-license' }
+        Role = $supplementRole
         Provenance = if ($supplement.provenance) { [string]$supplement.provenance } else { '' }
         Reason = if ($supplement.reason) { [string]$supplement.reason } else { '' }
     })
@@ -477,10 +501,11 @@ New-Item -ItemType Directory -Force -Path $crateDirRoot, $mplArchiveDir, $mplSou
 
 $packageManifests = [System.Collections.Generic.List[object]]::new()
 $allGaps = [System.Collections.Generic.List[object]]::new()
+$allLegalReviewItems = [System.Collections.Generic.List[object]]::new()
 $mplEntries = [System.Collections.Generic.List[object]]::new()
 $metadataOnly = [System.Collections.Generic.List[object]]::new()
 $usedBundleDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$licenseTextRoles = @('license', 'notice', 'attribution', 'supplemental-license', 'supplemental-notice')
+$licenseTextRoles = @('license', 'notice', 'supplemental-license', 'supplemental-notice')
 
 function Add-PackageGap {
     param(
@@ -579,6 +604,7 @@ foreach ($package in $activePackages) {
     $notices = [System.Collections.Generic.List[object]]::new()
     $gaps = [System.Collections.Generic.List[object]]::new()
     $reviewNotes = [System.Collections.Generic.List[string]]::new()
+    $packageLegalReviewItems = [System.Collections.Generic.List[string]]::new()
     $licenseTextCount = 0
 
     # Cached package-local license files.
@@ -629,6 +655,17 @@ foreach ($package in $activePackages) {
             $upstreamProvenance.crateArchiveSha256 = $resolution.crateArchiveSha256
         }
         if ($resolution.notes) { $reviewNotes.Add([string]$resolution.notes) }
+        if ($null -ne $resolution.legalReviewItems) {
+            foreach ($reviewItem in @($resolution.legalReviewItems)) {
+                $reviewText = ([string]$reviewItem).Trim()
+                $packageLegalReviewItems.Add($reviewText)
+                $allLegalReviewItems.Add([ordered]@{
+                    package = $package.name
+                    version = $package.version
+                    item = $reviewText
+                })
+            }
+        }
         if ([string]$resolution.status -eq 'gap') {
             $resolutionGaps = @($resolution.gaps)
             if ($resolutionGaps.Count -eq 0) {
@@ -647,7 +684,7 @@ foreach ($package in $activePackages) {
     if ($supportSupplements.ContainsKey($key)) {
         foreach ($supplement in $supportSupplements[$key]) {
             Add-ManifestNotice -Notices $notices -OutputRoot $OutputDirectory -SourcePath $supplement.StoredPath -BundleRelativePath "$packageBundleRelative/supplemental/$($supplement.NoticePath)" -Kind 'supplemental' -OriginalPath $supplement.NoticePath -Role $supplement.Role -Provenance $supplement.Provenance
-            $licenseTextCount++
+            if ($licenseTextRoles -contains $supplement.Role) { $licenseTextCount++ }
             $reviewNotes.Add($supplement.Reason)
         }
     }
@@ -765,6 +802,7 @@ foreach ($package in $activePackages) {
         mplSource = $mplSource
         upstreamProvenance = $upstreamProvenance
         reviewNotes = $reviewNotes.ToArray()
+        legalReviewItems = $packageLegalReviewItems.ToArray()
     }
     $packageManifests.Add($packageManifest)
     foreach ($gap in $gaps) {
@@ -779,6 +817,13 @@ foreach ($package in $activePackages) {
 
 foreach ($package in ($packages | Where-Object { -not $activeIds.Contains($_.id) } | Sort-Object name, version)) {
     $metadataOnly.Add([ordered]@{ name = $package.name; version = $package.version })
+}
+foreach ($reviewText in $supportLegalReviewItems) {
+    $allLegalReviewItems.Add([ordered]@{
+        package = ''
+        version = ''
+        item = $reviewText
+    })
 }
 
 # Dedicated MPL-2.0 license text file for the source availability bundle.
@@ -876,7 +921,7 @@ if ($mplPackageGaps.Count -eq 0) {
     }
 }
 $mplSourceNoticeLines.Add('')
-$mplSourceNoticeLines.Add('This notice addresses source availability for MPL-2.0 packages only; see `manifest.json` for all notice and legal-review gaps. It is not legal clearance.')
+$mplSourceNoticeLines.Add('This notice addresses source availability for MPL-2.0 packages only; see `manifest.json` and `CRATE-NOTICES.md` for explicit notice/source gaps and remaining legal-review items. It is not legal clearance.')
 $mplSourceNoticeText = ($mplSourceNoticeLines -join "`n") + "`n"
 [System.IO.File]::WriteAllText((Join-Path $OutputDirectory 'SOURCE-AVAILABILITY.md'), $mplSourceNoticeText, [System.Text.UTF8Encoding]::new($false))
 
@@ -895,6 +940,7 @@ $noticeLines.Add("- ``desktop/Cargo.lock`` SHA-256: ``$cargoLockSha256``")
 $noticeLines.Add("- Active packages: $($packageManifests.Count)")
 $noticeLines.Add("- Explicit gap packages: $(@($packageManifests | Where-Object { $_.status -eq 'gap' }).Count)")
 $noticeLines.Add("- MPL-2.0 source packages: $($mplEntries.Count)")
+$noticeLines.Add("- Legal-review items recorded: $($allLegalReviewItems.Count) (not legal clearance)")
 $noticeLines.Add('')
 $noticeLines.Add('## Explicit gaps')
 $noticeLines.Add('')
@@ -912,7 +958,7 @@ if ($allGaps.Count -eq 0) {
 $noticeLines.Add('')
 $noticeLines.Add('## License texts by package')
 $noticeLines.Add('')
-$noticeLines.Add('Notice paths are relative to this output directory. `cached-*` entries come from the locked crate payload/checkout; `upstream` entries record their individual pinned sources in `manifest.json`; `supplemental` entries fill specific cached-payload gaps. Files with the `evidence` role do not satisfy a license-text gap.')
+$noticeLines.Add('Notice paths are relative to this output directory. `cached-*` entries come from the locked crate payload/checkout; `upstream` entries record their individual pinned sources in `manifest.json`; `supplemental` entries fill specific cached-payload gaps. Only `license`, `notice`, `supplemental-license` and `supplemental-notice` roles satisfy the license-text check; `attribution` and `evidence` files are recorded but do not by themselves satisfy a license-text gap.')
 $noticeLines.Add('')
 $noticeLines.Add('| Package | Version | Scope | Declared license (normalized) | Notice files | Status |')
 $noticeLines.Add('| --- | --- | --- | --- | --- | --- |')
@@ -939,6 +985,22 @@ foreach ($packageManifest in $packageManifests) {
     }
 }
 if ($notePackageCount -eq 0) { $noticeLines.Add('No additional review notes recorded.') }
+$noticeLines.Add('')
+$noticeLines.Add('## Legal review items (not legal clearance)')
+$noticeLines.Add('')
+if ($allLegalReviewItems.Count -eq 0) {
+    $noticeLines.Add('No legal-review items are recorded in the support manifest. This does not constitute legal clearance.')
+} else {
+    $noticeLines.Add('The following items require legal or build-provenance review; closing notice/source assembly gaps does not clear them:')
+    $noticeLines.Add('')
+    foreach ($review in $allLegalReviewItems) {
+        if ($review.package) {
+            $noticeLines.Add("- ``$($review.package) $($review.version)``: $($review.item)")
+        } else {
+            $noticeLines.Add("- General: $($review.item)")
+        }
+    }
+}
 $noticeLines.Add('')
 $noticeLines.Add('## Excluded from this bundle')
 $noticeLines.Add('')
@@ -980,10 +1042,13 @@ $manifest = [ordered]@{
         mplSourcePackages = $mplEntries.Count
         upstreamResolvedPackages = @($packageManifests | Where-Object { $_.upstreamProvenance -and $_.upstreamProvenance.status -eq 'resolved' }).Count
         packagesWithReviewNotes = @($packageManifests | Where-Object { @($_.reviewNotes).Count -gt 0 }).Count
+        legalReviewItemCount = $allLegalReviewItems.Count
+        packagesWithLegalReviewItems = @($packageManifests | Where-Object { @($_.legalReviewItems).Count -gt 0 }).Count
     }
     mplLicenseText = $mplLicenseSourceNotice
     mplSources = @($mplEntries | Sort-Object name, version)
     gaps = @($allGaps | Sort-Object package, version, code)
+    legalReviewItems = @($allLegalReviewItems)
     excludedMetadataOnly = @($metadataOnly | Sort-Object name, version)
     packages = @($packageManifests)
 }
@@ -1024,7 +1089,7 @@ foreach ($packageManifest in @($writtenManifest.packages)) {
 }
 
 Write-Output "Desktop crate notices assembled in $OutputDirectory"
-Write-Output "Active packages: $($packageManifests.Count); notice files: $verifiedNotices; MPL source packages: $($mplEntries.Count); explicit gap entries: $($allGaps.Count) across $gapPackageCount packages."
+Write-Output "Active packages: $($packageManifests.Count); notice files: $verifiedNotices; MPL source packages: $($mplEntries.Count); explicit gap entries: $($allGaps.Count) across $gapPackageCount packages; legal-review items: $($allLegalReviewItems.Count)."
 if ($allGaps.Count -gt 0) {
     foreach ($gap in ($allGaps | Sort-Object package, version, code)) {
         Write-Output "GAP $($gap.package) $($gap.version) [$($gap.code)] $($gap.message)"
@@ -1032,4 +1097,7 @@ if ($allGaps.Count -gt 0) {
 }
 if ($FailOnGaps -and $allGaps.Count -gt 0) {
     throw "Explicit notice/source gaps remain ($($allGaps.Count) entries); see $OutputDirectory\manifest.json"
+}
+if ($FailOnLegalReview -and $allLegalReviewItems.Count -gt 0) {
+    throw "Unresolved legal-review items remain ($($allLegalReviewItems.Count) entries); see $OutputDirectory\manifest.json and CRATE-NOTICES.md"
 }

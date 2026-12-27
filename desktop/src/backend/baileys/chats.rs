@@ -33,6 +33,14 @@ pub(super) enum Pending {
     Delete {
         chat: String,
     },
+    PrepareClear {
+        chat: String,
+        request: u64,
+        boundary: LocalClearBoundary,
+    },
+    Clear {
+        chat: String,
+    },
 }
 
 impl Pending {
@@ -129,20 +137,55 @@ pub(super) fn local_command(
         Command::SetArchived(chat, archived) if !connected => {
             refuse_archive(w, &chat, archived, ArchiveFailure::Offline)?;
         }
-        Command::PrepareLocalClear { chat, request } => {
+        Command::PrepareLocalClear { chat, request } if !connected => {
             let boundary = local_clear_boundary(&w.archive, &chat, None)?;
             w.ui.emit(Event::LocalClearPrepared {
                 chat,
                 request,
                 boundary,
+                synced: false,
             });
         }
-        Command::ClearChatLocal { chat, boundary } => {
+        Command::ClearChatLocal { chat, boundary, synced: false } => {
             clear_chat_local(w, &chat, boundary)?;
         }
+        Command::ClearChatLocal { synced: true, .. } if !connected => clear_failed(w),
         cmd => return Ok(Some(cmd)),
     }
     Ok(None)
+}
+
+fn clear_failed(w: &Worker<'_>) {
+    w.ui.emit(Event::Error(
+        gettext(w.locale, "Could not confirm that WhatsApp cleared this chat.").into_owned(),
+    ));
+}
+
+fn synced_clear_anchor(
+    archive: &Archive,
+    chat: &str,
+    boundary: &LocalClearBoundary,
+) -> crate::archive::Result<Option<Value>> {
+    if !is_clear_chat(chat) {
+        return Ok(None);
+    }
+    for (id, timestamp) in &boundary.messages {
+        if *timestamp != boundary.through {
+            break;
+        }
+        if archive.message(chat, id)?.is_some_and(|row| {
+            !matches!(row.status, Delivery::Pending | Delivery::Failed)
+        }) {
+            return Ok(Some(json!({ "chat": chat, "id": id, "ts": timestamp })));
+        }
+    }
+    Ok(None)
+}
+
+fn is_clear_chat(chat: &str) -> bool {
+    chat.split_once('@').is_some_and(|(user, server)| {
+        !user.is_empty() && matches!(server, "s.whatsapp.net" | "lid" | "g.us")
+    })
 }
 
 fn local_clear_boundary(
@@ -198,6 +241,11 @@ fn clear_chat_local(
     }
 
     let stars = archive.starred_ids(chat)?;
+    let cleared: Vec<String> = boundary
+        .messages
+        .iter()
+        .filter_map(|(id, _)| (!stars.contains(id)).then(|| id.as_str().to_owned()))
+        .collect();
     archive.begin_batch()?;
     let removed = archive.clear_chat_through(chat, boundary.through, false)?;
     for (id, _) in boundary.messages {
@@ -210,6 +258,7 @@ fn clear_chat_local(
     if let Some(dirs) = &w.dirs {
         drop_local_clear_media(archive, &dirs.media_cache_dir(), &removed.media);
     }
+    super::media::forget_removed(w, chat, &cleared);
     w.ui.emit(Event::ChatCleared {
         chat: chat.to_owned(),
         through: boundary.through,
@@ -314,6 +363,53 @@ pub(super) fn command(
 ) -> crate::archive::Result<Option<Command>> {
     let at = timestamp().as_millis() as i64;
     let (chat, change) = match cmd {
+        Command::PrepareLocalClear { chat, request } => {
+            let boundary = local_clear_boundary(&w.archive, &chat, None)?;
+            w.ui.emit(Event::LocalClearPrepared {
+                chat: chat.clone(),
+                request,
+                boundary: boundary.clone(),
+                synced: false,
+            });
+            if let Some(boundary) = boundary
+                && let Some(anchor) = synced_clear_anchor(&w.archive, &chat, &boundary)?
+            {
+                bridge.ask(
+                    "clearKeepStarredAvailable",
+                    anchor,
+                    Request::Chats(Box::new(Pending::PrepareClear { chat, request, boundary })),
+                );
+            }
+            return Ok(None);
+        }
+        Command::ClearChatLocal { chat, boundary, synced: true } => {
+            if local_clear_boundary(&w.archive, &chat, Some(boundary.through))?.as_ref()
+                != Some(&boundary)
+            {
+                w.ui.emit(Event::Error(
+                    gettext(w.locale, "The saved messages changed. Open Clear Chat and try again.")
+                        .into_owned(),
+                ));
+                return Ok(None);
+            }
+            let Some(anchor) = synced_clear_anchor(&w.archive, &chat, &boundary)? else {
+                clear_failed(w);
+                return Ok(None);
+            };
+            if !bridge.pending.values().any(|(request, _)| {
+                matches!(request, Request::Chats(pending)
+                    if matches!(pending.as_ref(), Pending::Clear { chat: active } if *active == chat))
+            }) {
+                let scope: Vec<_> = boundary.messages.into_iter().map(|(id, _)| id).collect();
+                let starred = w.archive.starred_ids(&chat)?;
+                bridge.ask(
+                    "clearKeepStarred",
+                    json!({ "boundary": anchor, "scope": scope, "starred": starred }),
+                    Request::Chats(Box::new(Pending::Clear { chat })),
+                );
+            }
+            return Ok(None);
+        }
         Command::SetMuted(chat, until) if ChatKind::from_id(&chat) != ChatKind::Broadcast => {
             (chat, Change::Mute(until))
         }
@@ -523,6 +619,26 @@ pub(super) fn response(
                 w.emit_chat(&chat)?;
             }
         }
+        Pending::PrepareClear { chat, request, boundary } => {
+            if value["ok"].as_bool() == Some(true)
+                && w.link.is_connected()
+                && local_clear_boundary(&w.archive, &chat, Some(boundary.through))?.as_ref()
+                    == Some(&boundary)
+            {
+                w.ui.emit(Event::LocalClearPrepared {
+                    chat,
+                    request,
+                    boundary: Some(boundary),
+                    synced: true,
+                });
+            }
+        }
+        Pending::Clear { .. } => {
+            // The durable bounded event applies the removal.
+            if !success {
+                clear_failed(w);
+            }
+        }
     }
     Ok(())
 }
@@ -530,6 +646,83 @@ pub(super) fn response(
 fn accepted(value: &Value) -> bool {
     // Each chat mutation returns an explicit JSON null on success.
     value.get("ok") == Some(&Value::Null)
+}
+
+/// Select only rows covered by the authenticated bridge event. A clear
+/// submitted from desktop carries its exact reviewed IDs, even if a message
+/// with the same timestamp arrived before the RPC completed.
+pub(super) fn clear_targets(
+    archive: &Archive,
+    value: &Value,
+) -> crate::archive::Result<Option<(String, Vec<String>)>> {
+    let (Some(chat), Some(through), Some(keep_starred)) = (
+        value["chat"].as_str(),
+        value["through"].as_i64(),
+        value["keepStarred"].as_bool(),
+    ) else {
+        return Ok(None);
+    };
+    if !is_clear_chat(chat) || !(1..=now()).contains(&through) {
+        return Ok(None);
+    }
+    let scope = if let Some(scope) = value.get("scope") {
+        let Some(scope) = scope.as_array().and_then(|ids| {
+            ids.iter().map(Value::as_str).collect::<Option<HashSet<_>>>()
+        }) else {
+            return Ok(None);
+        };
+        Some(scope)
+    } else {
+        None
+    };
+    let stars = if keep_starred { archive.starred_ids(chat)? } else { HashSet::new() };
+    let mut ids = Vec::new();
+    let mut page = archive.messages(chat, None, PAGE_SIZE)?;
+    loop {
+        ids.extend(page.iter().filter(|row| {
+            (1..=through).contains(&row.timestamp)
+                && !matches!(row.status, Delivery::Pending | Delivery::Failed)
+                && !stars.contains(&row.id)
+                && scope.as_ref().is_none_or(|scope| scope.contains(row.id.as_str()))
+        }).map(|row| row.id.clone()));
+        if page.len() < PAGE_SIZE {
+            break;
+        }
+        let oldest = &page[0];
+        page = archive.messages(chat, Some((oldest.timestamp, &oldest.id)), PAGE_SIZE)?;
+    }
+    Ok(Some((chat.to_owned(), ids)))
+}
+
+/// The caller commits these removals and the bridge sequence together.
+pub(super) fn persist_chat_clear(
+    archive: &Archive,
+    value: &Value,
+) -> crate::archive::Result<Vec<Event>> {
+    let Some((chat, ids)) = clear_targets(archive, value)? else {
+        return Ok(Vec::new());
+    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    for id in &ids {
+        archive.delete_message(&chat, id)?;
+    }
+    let mut output = vec![Event::SyncedChatCleared { chat: chat.clone(), ids }];
+    if let Some(mut row) = archive.chat(&chat)? {
+        let unread = archive.unread_incoming(&chat, row.unread)?.len() as u32;
+        if unread != row.unread {
+            archive.set_unread(&chat, unread)?;
+            row.unread = unread;
+        }
+        output.push(Event::ChatUpdated(Box::new(row)));
+    }
+    output.push(Event::Pins {
+        chat: chat.clone(),
+        items: archive.chat_pins(&chat, now())?,
+    });
+    output.push(Event::ChatSharedChanged(chat));
+    Ok(output)
 }
 
 /// The marker has no message range. Remove an empty conversation only;
@@ -1004,6 +1197,48 @@ mod tests {
             assert_eq!(worker.archive.messages(CHAT, None, 10).unwrap().len(), 2);
             assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
             assert!(worker.archive.removal_point(CHAT).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn synced_clear_preserves_a_star_and_arrivals_outside_the_reviewed_ids() {
+        with_worker(|worker, _| {
+            let archive = &worker.archive;
+            for (id, ts) in [("old", 1), ("star", 2), ("same-second", 2), ("new", 3)] {
+                persist(
+                    archive,
+                    &json!({
+                        "event": "messages", "origin": "live",
+                        "messages": [{"chat": CHAT, "id": id, "kind": "text", "ts": ts, "text": id, "fromMe": false}]
+                    }),
+                ).unwrap();
+            }
+            archive.star(CHAT, "star", 2).unwrap();
+            let clear = json!({
+                "event": "chatClearRange", "chat": CHAT, "through": 2,
+                "keepStarred": true, "scope": ["old", "star"]
+            });
+            let events = persist(archive, &clear).unwrap();
+            assert!(matches!(
+                events.first(),
+                Some(Event::SyncedChatCleared { chat, ids }) if chat == CHAT && ids == &["old"]
+            ));
+            assert!(archive.message_removed(CHAT, "old").unwrap());
+            for id in ["star", "same-second", "new"] {
+                assert!(archive.message(CHAT, id).unwrap().is_some());
+            }
+            let malformed = json!({
+                "event": "chatClearRange", "chat": CHAT, "through": 3,
+                "keepStarred": false, "scope": null
+            });
+            assert!(persist(archive, &malformed).unwrap().is_empty());
+            let remote = json!({
+                "event": "chatClearRange", "chat": CHAT, "through": 2, "keepStarred": false
+            });
+            persist(archive, &remote).unwrap();
+            assert!(archive.message(CHAT, "star").unwrap().is_none());
+            assert!(archive.message(CHAT, "same-second").unwrap().is_none());
+            assert!(archive.message(CHAT, "new").unwrap().is_some());
         });
     }
 }

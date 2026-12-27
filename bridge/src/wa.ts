@@ -14,38 +14,113 @@ import makeWASocket, {
   Browsers, DisconnectReason, areJidsSameUser, defaultReconnectPolicy, downloadMediaMessage, isJidBroadcast, isJidGroup, isJidNewsletter,
   isLidUser, isPnUser, jidNormalizedUser, normalizeMessageContent, proto, S_WHATSAPP_NET, useSqliteAuthState,
   getBinaryNodeChild, getMessageSecret, makeCacheableSignalKeyStore, USyncQuery, USyncUser, type BinaryNode,
-  generateWAMessage,
+  generateWAMessage, chatModificationToAppPatch,
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket, WAUrlInfo } from 'baileys';
 import { CallCenter, voipManager } from './calls.ts';
 import { callHistoryMessage, callHistoryRecord, inlineCallHistory } from './call-history.ts';
 import { checkNumber, contactContent, savePerson } from './contacts.ts';
-import { browseCommunities, editGroup, groupAccess, groupCall, GroupFailure, groupId, groupLink, groupSnapshot, inviteCode, invitePreview, memberIds, originalGroupInvite, privateGroupInvite, privateInviteAddress } from './groups.ts';
+import { browseCommunities, editGroup, groupAccess, groupCall, GroupFailure, groupId, groupLink, groupSnapshot, inspectCommunitySubgroup, inviteCode, invitePreview, memberIds, originalGroupInvite, privateGroupInvite, privateInviteAddress, supportsCommunityJoin } from './groups.ts';
 import { gifToMp4, listCallDevices, waveform } from './media.ts';
 import { actionableContent, interactiveButtons } from './interactive.ts';
 import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
 import { log, waLogger } from './log.ts';
 import { previewProxyAgent } from './preview-proxy.ts';
-import type { Receipt, Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods, Poll, PollResults } from './protocol.ts';
+import type { Receipt, Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods, Poll, PollResults, Story } from './protocol.ts';
 import type { PinDuration } from './protocol.ts';
-import { EVERYONE_MENTION_ID, EVERYONE_MENTION_UNAVAILABLE } from './protocol.ts';
+import { EVERYONE_MENTION_ID, EVERYONE_MENTION_UNAVAILABLE, MAX_RAW_BATCH_BYTES, MAX_RAW_BATCH_ROWS, MAX_RAW_BODY_BYTES } from './protocol.ts';
 import { reactionAuthor, reactionPairs, reactionText } from './reactions.ts';
 import type { ReactionKey } from './reactions.ts';
 import { STATUS_CHAT, statusAudience, statusHistory, statusSender, statusStory, storyExpiry } from './statuses.ts';
 import { stickerPackContent, stickerPackFiles } from './sticker-packs.ts';
-import { stickerFavoritePatch } from './sticker-favorites.ts';
+import { stickerFavoritePatch, stickerFavoriteSync, stickerRecentRemovedSync } from './sticker-favorites.ts';
 import { Store, type SendAttempt } from './store.ts';
 
 type Auth = Awaited<ReturnType<typeof useSqliteAuthState>>;
 type P<M extends keyof Methods> = Methods[M]['params'];
 type R<M extends keyof Methods> = Promise<Methods[M]['result']>;
-type ClientSend = { sock: WASocket; account: string; clientId: string; fingerprint: string };
+type ClientSend = {
+  sock: WASocket; account: string; clientId: string; fingerprint: string;
+  chat: string; id: string; secret?: string;
+};
+type PollDraft = { name: string; values: string[]; selectableCount: number; sentSelectableCount: number };
 type ClientSendParams<M extends 'send' | 'sendFile'> = P<M> & { clientId?: string };
+type ChatClearRange = Extract<DurableEvent, { event: 'chatClearRange' }>;
+type RemoteClear = { id: string; keepStarred: boolean; messageRange?: proto.SyncActionValue.ISyncActionMessageRange };
+type ClearEcho = { sock: WASocket; range: ChatClearRange; starred: Set<string>; applied: boolean };
+
+type ClearChange = {
+  clear: true;
+  lastMessages: { key: { remoteJid: string; id: string; fromMe: boolean }; messageTimestamp: number }[];
+  keepStarred: boolean;
+};
+type ClearPatch = {
+  index: string[];
+  syncAction?: {
+    clearChatAction?: {
+      messageRange?: {
+        lastMessageTimestamp?: number | { toNumber(): number } | null;
+        messages?: { key?: { id?: string; remoteJid?: string } }[];
+      };
+    };
+  } | null;
+};
+
+// Probe the loaded encoder, not its version or TypeScript declarations.
+export function supportsClearKeepStarredWith(encode: (change: ClearChange, chat: string) => ClearPatch): boolean {
+  const chat = '10000000@s.whatsapp.net';
+  const lastMessages = [{ key: { remoteJid: chat, id: 'fixture', fromMe: true }, messageTimestamp: 1 }];
+  try {
+    return [true, false].every(keepStarred => {
+      const change: ClearChange = { clear: true, lastMessages, keepStarred };
+      const { index, syncAction } = encode(change, chat);
+      const range = syncAction?.clearChatAction?.messageRange;
+      return index[0] === 'clearChat' && index[1] === chat
+        && index[2] === (keepStarred ? '0' : '1') && index[3] === '0'
+        && num(range?.lastMessageTimestamp) === 1 && range?.messages?.length === 1
+        && range.messages[0]?.key?.id === 'fixture' && range.messages[0]?.key?.remoteJid === chat;
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function supportsClearKeepStarred(): boolean {
+  return supportsClearKeepStarredWith(chatModificationToAppPatch as unknown as (change: ClearChange, chat: string) => ClearPatch);
+}
+
+// The pinned npm socket does not yet declare these two upstream APIs.
+type FavoritesSocket = {
+  setFavorites?: (ids: readonly string[]) => Promise<void>;
+  ev: { on(name: 'favorites.update', handle: (value: unknown) => void): void };
+};
+const favoriteJid = (id: unknown): id is string =>
+  typeof id === 'string' && /^\d+(?::\d+)?@(?:s\.whatsapp\.net|lid)$|^\d+(?:-\d+)?@g\.us$/.test(id);
+const MAX_CHAT_FAVORITES = 100;
+const DIRECT_PHONE_JID = /^\d+@s\.whatsapp\.net$/;
+const STANDARD_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const MAX_RAW_BODY_BASE64 = Math.ceil(MAX_RAW_BODY_BYTES / 3) * 4;
+function seedBody(value: unknown): Uint8Array | undefined {
+  if (typeof value !== 'string' || !value.length || value.length > MAX_RAW_BODY_BASE64 ||
+      value.length % 4 !== 0 || !STANDARD_BASE64.test(value)) return undefined;
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.length < 1 || bytes.length > MAX_RAW_BODY_BYTES || bytes.toString('base64') !== value) return undefined;
+  return bytes;
+}
 
 const UNCERTAIN_SEND = 'WhatsApp delivery is uncertain; this message was not retried';
 const sendRefused = (code: string) => new Error(`WhatsApp refused the message (${code})`);
 const attemptKey = (account: string, chat: string, id: string) => JSON.stringify([account, chat, id]);
+const validClientId = (value: unknown): value is string =>
+  typeof value === 'string' && !!value.trim() && value.length <= 128;
+function requireClientId(value: unknown): asserts value is string {
+  if (!validClientId(value)) throw new Error('Invalid client message ID');
+}
+// A Status post has no caller-supplied wire ID. Keep it stable for the same
+// client ID even if the first process dies before writing the journal row.
+const derivedStatusId = (storeId: string, clientId: string) =>
+  '3EB0' + createHash('sha256').update(JSON.stringify(['status-message', storeId, clientId])).digest('hex').toUpperCase().slice(0, 18);
 
 const DEFAULT_PIN_DURATION: PinDuration = 2592000;
 const isPinDuration = (duration: unknown): duration is PinDuration =>
@@ -119,6 +194,7 @@ export class WhatsApp {
   #flush: () => void;
   #auth?: Auth;
   #sock?: WASocket;
+  #clearEchoes = new Map<string, ClearEcho>();
   #opening?: Promise<void>;
   #forgetting?: Promise<void>;
   #closing = false;
@@ -127,6 +203,7 @@ export class WhatsApp {
   #linkPreviewsDisabled?: boolean;
   #groups = new Map<string, GroupMetadata>();
   #privateInviteJoins = new WeakMap<WASocket, Set<string>>();
+  #communitySubgroupJoins = new WeakMap<WASocket, Set<string>>();
   /** Last reaction state emitted per chat/message/sender, so buffered copies and own-send echoes do not repeat events. */
   #reactions = new Map<string, string>();
   #photoCache?: { entries: Record<string, PhotoCacheEntry> };
@@ -148,6 +225,7 @@ export class WhatsApp {
   #presenceSent = new Map<string, string>();
   #calls?: CallCenter;
   #proxyAgent?: ReturnType<typeof previewProxyAgent>;
+  #proxyBlocked = false;
   #photoAborts = new Set<AbortController>();
   #photoLock: Promise<void> = Promise.resolve();
 
@@ -160,11 +238,17 @@ export class WhatsApp {
   #chatLockAccount?: string;
   #provedAccount?: string[] | null;
   #rejectedSocket?: WASocket;
-  constructor(dir: string, store: Store, emit: (e: LiveEvent) => void, flush: () => void, canMaintain = () => true) {
+  #favoriteOwner?: string;
+  #provedStore?: string;
+  #favoriteWrite?: string;
+  #favoriteClosing?: { sock: WASocket; account: string };
+  #clearSupport: () => boolean;
+  constructor(dir: string, store: Store, emit: (e: LiveEvent) => void, flush: () => void, canMaintain = () => true, clearSupport = supportsClearKeepStarred) {
     this.#dir = dir;
     this.#store = store;
     this.#emit = emit;
     this.#flush = flush;
+    this.#clearSupport = clearSupport;
     if (canMaintain()) this.#expire();
     this.#expiryTimer = setInterval(() => { if (canMaintain()) this.#expire(); }, 5000).unref();
   }
@@ -309,13 +393,37 @@ export class WhatsApp {
         const revoke = normalizeMessageContent(m.message)?.protocolMessage;
         if (revoke?.type === proto.Message.ProtocolMessage.Type.REVOKE && revoke.key?.id) {
           this.#revokeStatus(revoke.key.id, m.key);
-        } else if (!(m.key.fromMe && m.key.id && this.#unconfirmed.has(m.key.id))) {
-          const post = this.#recordStatus(m);
-          if (post) posts.push(post);
+        } else {
+          const attempt = m.key.fromMe && m.key.id ? this.#statusAttempt(this.#sock, m.key.id) : undefined;
+          const delivered = !!m.message && ((m.status ?? 0) >= 2
+            || (origin === 'history' && !Object.hasOwn(m, 'status')));
+          if (attempt && delivered) this.#confirmClient(attempt, undefined, num(m.messageTimestamp) || undefined);
+          const pending = m.key.fromMe && m.key.id && (this.#unconfirmed.has(m.key.id)
+            || (attempt !== undefined && attempt.state !== 'confirmed' && !delivered));
+          if (!pending) {
+            const post = this.#recordStatus(m);
+            if (post) posts.push(post);
+          }
         }
         continue;
       }
       const chat = this.#chatOf(m.key);
+      if (chat && m.key.id && this.#store.isCleared(chat, m.key.id)) continue;
+      if (chat && m.key.id) {
+        const content = normalizeMessageContent(m.message);
+        const stub = m.messageStubType;
+        const callRelated = !!content?.callLogMesssage || !!content?.call
+          || stub === proto.WebMessageInfo.StubType.CALL_MISSED_VOICE
+          || stub === proto.WebMessageInfo.StubType.CALL_MISSED_VIDEO
+          || stub === proto.WebMessageInfo.StubType.CALL_MISSED_GROUP_VOICE
+          || stub === proto.WebMessageInfo.StubType.CALL_MISSED_GROUP_VIDEO;
+        if (callRelated) {
+          const now = Math.floor(Date.now() / 1000);
+          const ephemeral = messageEphemeral(m, this.#store.expiry(chat));
+          const expires = ephemeral?.kind === 'disappearing' ? ephemeral.expiresAt : undefined;
+          if (this.#store.isExpired(chat, m.key.id, now) || (expires !== undefined && expires <= now)) continue;
+        }
+      }
       if (chat) {
         const entry = callHistoryMessage(m, chat, this.id, id => own.has(this.id(id)), origin === 'history');
         if (entry !== undefined) {
@@ -389,7 +497,12 @@ export class WhatsApp {
           if (dto.status < 2) dto.status = 2;
         } else dto.status = attempt.state === 'refused' ? 0 : 1;
       } else if (dto.fromMe && dto.status === 1 && !this.#queued.has(dto.id)) dto.status = 2;
-      if (m.message) this.#store.putRaw(chat, dto.id, dto.ts, proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(m)).finish());
+      if (m.message) {
+        if (m.starred === true && this.#store.rawStar(chat, dto.id) === undefined) {
+          this.#store.setRawStar(chat, dto.id, true);
+        }
+        this.#store.putRaw(chat, dto.id, dto.ts, proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(m)).finish());
+      }
       out.push(dto);
       const receipts = seen ?? this.#receipts(chat, m);
       if (receipts.length) this.#store.push({ event: 'receipts', updates: receipts });
@@ -729,10 +842,16 @@ export class WhatsApp {
   // --- connection -----------------------------------------------------------
 
   configurePreviewProxy(endpoint: unknown) {
-    if (this.#proxyAgent || this.#sock || this.#opening || this.#closing) {
+    if (this.#proxyAgent || this.#proxyBlocked || this.#sock || this.#opening || this.#closing) {
       throw new Error('Start a new bridge to configure a preview proxy.');
     }
-    this.#proxyAgent = previewProxyAgent(endpoint);
+    try {
+      this.#proxyAgent = previewProxyAgent(endpoint);
+    } catch (error) {
+      // A failed configuration must never degrade into a direct connection.
+      this.#proxyBlocked = true;
+      throw error;
+    }
   }
 
   async accountProof(): Promise<string[] | null> {
@@ -750,6 +869,111 @@ export class WhatsApp {
       const id = jid && jidNormalizedUser(jid);
       return id && /^\d+@(s\.whatsapp\.net|lid)$/.test(id) ? [id] : [];
     }))];
+  }
+
+  /** Keep the same snapshot key as the desktop's archive, even if Baileys advertises two own IDs. */
+  setFavoriteOwner(owner: string, store?: string) {
+    if (!this.#provedAccount?.includes(owner) || (store !== undefined && store !== this.#store.id)) {
+      throw new Error('Could not verify the favorites account.');
+    }
+    this.#favoriteOwner = owner;
+    if (store !== undefined) this.#provedStore = store;
+  }
+
+  /** Seed verified imported text for quote/edit/react/forward/history operations. */
+  async seedRaw({ account, store, rows }: P<'seedRaw'>): R<'seedRaw'> {
+    if (typeof account !== 'string' || typeof store !== 'string' || store !== this.#store.id ||
+        store !== this.#provedStore || account !== this.#favoriteOwner ||
+        !this.#provedAccount?.includes(account)) {
+      throw new Error('Could not verify the import account.');
+    }
+    const sock = this.#live();
+    if (this.#sock !== sock || this.#rejectedSocket === sock) throw new Error('offline');
+    const ids = this.#accountIds(sock.user);
+    if (!ids.includes(account) || !ids.some(id => this.#provedAccount?.includes(id))) {
+      throw new Error('Could not verify the import account.');
+    }
+    if (!Array.isArray(rows) || rows.length > MAX_RAW_BATCH_ROWS) throw new Error('Invalid raw seed batch.');
+    let total = 0;
+    const decoded: { chat: string; id: string; ts: number; body: Uint8Array }[] = [];
+    for (const row of rows) {
+      if (typeof row !== 'object' || row === null) throw new Error('Invalid raw seed row.');
+      const { chat, id, ts, body } = row as { chat?: unknown; id?: unknown; ts?: unknown; body?: unknown };
+      if (typeof chat !== 'string' || chat.length > 128 || !DIRECT_PHONE_JID.test(chat) ||
+          typeof id !== 'string' || !id.length || id.length > 512 ||
+          typeof ts !== 'number' || !Number.isSafeInteger(ts) || ts <= 0) {
+        throw new Error('Invalid raw seed row.');
+      }
+      const bytes = seedBody(body);
+      if (!bytes) throw new Error('Invalid raw seed row.');
+      total += bytes.length;
+      if (total > MAX_RAW_BATCH_BYTES) throw new Error('Raw seed batch is too large.');
+      decoded.push({ chat, id, ts, body: bytes });
+    }
+    return this.#store.seedRaw(decoded);
+  }
+
+  #favoritesAccount(sock: WASocket): string | undefined {
+    if (this.#sock !== sock || this.#rejectedSocket === sock) return undefined;
+    const ids = this.#accountIds(sock.user ?? sock.authState?.creds?.me);
+    if (this.#provedAccount && !ids.some(id => this.#provedAccount?.includes(id))) return undefined;
+    return this.#favoriteOwner ?? ids[0];
+  }
+
+  #favoriteAvailability(sock: WASocket) {
+    const account = this.#favoritesAccount(sock);
+    if (!account || sock.getStatus() !== 'open' ||
+        typeof (sock as unknown as FavoritesSocket).setFavorites !== 'function') return;
+    const available = !this.#favoriteWrite && this.#store.chatFavorites(account) !== undefined;
+    this.#emit({ event: 'favoriteChatsAvailable', account, available });
+  }
+
+  #stickerSyncAccount(sock: WASocket): string | undefined {
+    if (this.#closing || this.#provedAccount === null) return undefined;
+    return this.#favoritesAccount(sock);
+  }
+
+  async setChatFavorite({ account, chat, favorite }: P<'setChatFavorite'>): R<'setChatFavorite'> {
+    if (!favoriteJid(chat) || typeof favorite !== 'boolean') throw new Error('Invalid favorite chat.');
+    const sock = this.#live();
+    const api = sock as unknown as FavoritesSocket;
+    if (typeof api.setFavorites !== 'function') throw new Error('Favorite chat sync is unavailable.');
+    if (!account || this.#favoritesAccount(sock) !== account) throw new Error('Could not verify the favorites account.');
+    if (this.#closing || this.#favoriteWrite) throw new Error('Favorite chat changes are temporarily unavailable.');
+    // Baileys can commit app-state before releasing its event buffer. A list
+    // held back there would not trip setFavorites' remote-change guard.
+    if (sock.ev.isBuffering?.()) throw new Error('Wait for WhatsApp to finish syncing before changing favorites.');
+    const current = this.#store.chatFavorites(account);
+    if (current === undefined) throw new Error('Change the favorite chats on your phone once to refresh the list.');
+    const key = this.id(chat);
+    const others = current.filter(id => this.id(id) !== key);
+    if ((others.length !== current.length) === favorite) return null;
+    const next = favorite ? [...current, key] : others;
+    if (next.length > MAX_CHAT_FAVORITES) throw new Error('At most 100 chats can be favorited.');
+
+    // Leave the old list readable on desktop, but never write from it again unless
+    // Baileys supplies another authoritative list, including after interruption.
+    this.#store.invalidateChatFavorites(account);
+    this.#favoriteWrite = account;
+    this.#favoriteAvailability(sock);
+    const connection = this.#statusConnection;
+    try {
+      await api.setFavorites(next);
+      this.#checkStatusSocket(sock, connection);
+      if (this.#favoritesAccount(sock) !== account) throw new Error('Could not verify the favorites account.');
+      // Upstream returns before its own favorites.update may be released.
+      // The unavailable state and unchanged desktop list last until that event.
+      return null;
+    } catch (error) {
+      if ((error as { output?: { statusCode?: number } } | null)?.output?.statusCode === 409) {
+        throw new Error('Favorite chats changed on your phone. Try again with the updated list.');
+      }
+      this.#store.invalidateChatFavorites(account);
+      throw error;
+    } finally {
+      this.#favoriteWrite = undefined;
+      if (this.#sock) this.#favoriteAvailability(this.#sock);
+    }
   }
 
   async connect(): R<'connect'> {
@@ -779,6 +1003,7 @@ export class WhatsApp {
     // A connect can follow an unlink while the previous session is still being deleted.
     await this.#forgetting;
     if (this.#sock) return;
+    if (this.#proxyBlocked) throw new Error('Preview proxy configuration failed.');
     mkdirSync(this.#dir, { recursive: true });
     this.#auth ??= await useSqliteAuthState({ dbPath: join(this.#dir, 'session.db'), driver: 'node:sqlite' });
     const auth = this.#auth;
@@ -790,6 +1015,7 @@ export class WhatsApp {
       logger: waLogger,
       browser: Browsers.appropriate('Desktop'),
       markOnlineOnConnect: false,
+      emitOwnEvents: true,
       syncFullHistory: false,
       recentMessageCache: undefined,
       cachedGroupMetadata: async jid => this.#groups.get(jid),
@@ -801,10 +1027,13 @@ export class WhatsApp {
 
   /** Separate from `#open` so tests can drive a socket that never connects. */
   attach(sock: WASocket, saveCreds: () => Promise<void>) {
+    if (this.#proxyBlocked) throw new Error('Preview proxy configuration failed.');
     const oldCalls = this.#calls;
     this.#calls = undefined;
     if (oldCalls) void oldCalls.destroy().catch(e => log('warn', 'closing old calls', e));
     this.#unconfirmable();
+    this.#clientRuns.clear();
+    this.#clientWaiters.clear();
     this.#sock = sock;
     this.#clearLinkPreviews();
     this.#observedChatLocks.clear();
@@ -836,6 +1065,49 @@ export class WhatsApp {
         if (this.#sock !== sock || this.#rejectedSocket === sock) return;
         try { handler(arg) } catch (e) { log('error', `handling ${String(name)}`, e) }
       });
+
+    const favorites = sock as unknown as FavoritesSocket;
+    if (typeof favorites.setFavorites === 'function') {
+      favorites.ev.on('favorites.update', value => {
+        const account = this.#favoriteClosing?.sock === sock
+          ? this.#favoriteClosing.account : this.#favoritesAccount(sock);
+        if (!account) return;
+        try {
+          const ids = (value as { ids?: unknown } | null)?.ids;
+          if (!Array.isArray(ids) || ids.length > MAX_CHAT_FAVORITES ||
+              !Array.from(ids).every(favoriteJid) || new Set(ids).size !== ids.length) {
+            this.#store.invalidateChatFavorites(account);
+          } else {
+            this.#store.saveChatFavorites(account, ids);
+            if (!this.#closing) this.#flush();
+          }
+        } catch (e) {
+          this.#store.invalidateChatFavorites(account);
+          log('error', 'saving favorite chats', e);
+        }
+        this.#favoriteAvailability(sock);
+      });
+    } else {
+      const account = this.#favoritesAccount(sock);
+      if (account) this.#store.invalidateChatFavorites(account);
+    }
+
+    // Candidate upstream Baileys app-state events; pinned 7.3.1 emits neither.
+    // The wrapper above scopes them to this live, non-rejected socket.
+    const stickerEvents = on as (name: 'stickers.favorite' | 'stickers.remove-recent', handler: (value: unknown) => void) => void;
+    stickerEvents('stickers.favorite', value => {
+      const account = this.#stickerSyncAccount(sock);
+      const event = stickerFavoriteSync(value);
+      if (!account || !event) return;
+      this.#emit({ event: 'stickerFavorite', account, hash: event.hash, favorite: event.favorite });
+    });
+    stickerEvents('stickers.remove-recent', value => {
+      const account = this.#stickerSyncAccount(sock);
+      const event = stickerRecentRemovedSync(value);
+      if (!account || !event) return;
+      this.#emit({ event: 'stickerRecentRemoved', account, hash: event.hash,
+        ...(event.lastStickerSentTs !== undefined ? { lastStickerSentTs: event.lastStickerSentTs } : {}) });
+    });
 
     on('creds.update', () => {
       const ids = this.#accountIds(sock.authState?.creds?.me);
@@ -869,6 +1141,11 @@ export class WhatsApp {
         this.#presence.clear();
         this.#presenceSent.clear();
         this.#announce(sock);
+        const favoritesAccount = this.#favoritesAccount(sock);
+        if (favoritesAccount && typeof favorites.setFavorites !== 'function') {
+          this.#store.invalidateChatFavorites(favoritesAccount);
+        }
+        this.#favoriteAvailability(sock);
         const previewsDisabled = this.#proxyAgent ? true : this.#linkPreviewsDisabled;
         if (previewsDisabled !== undefined) {
           this.#emit({ event: 'linkPreviewsDisabled', disabled: previewsDisabled });
@@ -945,6 +1222,10 @@ export class WhatsApp {
       if (id) this.#commit(() => this.#observeChatLock(id, locked === true));
     });
     on('chats.delete', ids => this.#commit(() => ids.forEach(c => this.#store.push({ event: 'chatGone', chat: this.id(c) }))));
+    // The npm declarations predate this event. The same socket guard applies.
+    (on as (name: 'chats.clear', handler: (value: RemoteClear) => void) => void)(
+      'chats.clear', value => this.#remoteClear(sock, value),
+    );
     on('blocklist.update', b => this.#commit(() => this.#store.push({ event: 'chats', chats: b.blocklist.map(c => ({ id: this.id(c), blocked: b.type === 'add' })) })));
     on('contacts.upsert', contacts => this.#commit(() => {
       this.#contacts(contacts);
@@ -1020,11 +1301,26 @@ export class WhatsApp {
       const updates: { chat: string; id: string; status: 0 | 1 | 2 | 3 | 4 }[] = [];
       for (const { key, update } of list) {
         if (key.remoteJid === STATUS_CHAT) {
+          const ts = num(update.messageTimestamp) || undefined;
+          if (key.fromMe && key.id && (update.status ?? 0) >= 2) {
+            const attempt = this.#statusAttempt(sock, key.id);
+            if (attempt) {
+              if (update.message) this.#confirmClient(attempt, undefined, ts);
+              else this.#confirmStatusAttempt(attempt, undefined, ts);
+            }
+          }
           if (key.id && update.message === null && update.messageStubType === proto.WebMessageInfo.StubType.REVOKE) {
             this.#revokeStatus(key.id, key);
           } else if (update.message && !(key.fromMe && key.id && this.#unconfirmed.has(key.id))) {
-            const post = this.#recordStatus({ ...update, key } as WAMessage);
-            if (post) this.#store.push({ event: 'statusPosts', posts: [post] });
+            const attempt = key.fromMe && key.id ? this.#statusAttempt(sock, key.id) : undefined;
+            if (!attempt || attempt.state === 'confirmed' || (update.status ?? 0) >= 2) {
+              const post = this.#recordStatus({ ...update, key } as WAMessage);
+              if (post) this.#store.push({ event: 'statusPosts', posts: [post] });
+              else if (key.fromMe && key.id) {
+                const saved = this.#statusAttempt(sock, key.id);
+                if (saved?.state === 'confirmed') this.#recoverStatus(saved);
+              }
+            }
           }
           continue;
         }
@@ -1044,7 +1340,8 @@ export class WhatsApp {
         if (update.status != null && (!attempt || update.status >= 2 || (attempt.state === 'refused' && update.status === 0))) {
           updates.push({ chat, id: key.id, status: status(update.status) });
         }
-        if (update.starred != null) this.#store.push({ event: 'mark', chat, id: key.id, starred: update.starred });
+        if (this.#store.isCleared(chat, key.id)) continue;
+        if (update.starred != null) this.#recordStar(chat, key.id, update.starred);
         const edited = normalizeMessageContent(update.message)?.editedMessage?.message ?? update.message?.editedMessage?.message;
         if (edited) {
           this.#store.dropMotion(chat, key.id);
@@ -1083,6 +1380,15 @@ export class WhatsApp {
     on('message-receipt.update', list => this.#commit(() => {
       const receipts: Receipt[] = [];
       const updates = list.flatMap(({ key, receipt }) => {
+        if (key.remoteJid === STATUS_CHAT) {
+          if (!key.id || !key.fromMe) return [];
+          const attempt = this.#statusAttempt(sock, key.id);
+          if (!attempt) return [];
+          const seen = this.#receipt(STATUS_CHAT, key.id, receipt);
+          if (!seen) return [];
+          this.#confirmStatusAttempt(attempt, undefined, seen.delivered ?? seen.read ?? seen.played);
+          return [];
+        }
         const chat = this.#chatOf(key);
         if (!chat || !key.id || !key.fromMe) return [];
         const attempt = this.#clientAttempt(sock, chat, key.id);
@@ -1141,12 +1447,19 @@ export class WhatsApp {
         if (this.#sock !== sock) return;
         const failure = attrs?.error ? sendRefused(attrs.error) : undefined;
         this.#settle(attrs?.id, failure);
-        if (!attrs?.id || !attrs.from || attrs.edit || this.#rejectedSocket === sock) return;
+        if (!attrs?.id || attrs.edit || this.#rejectedSocket === sock) return;
         try {
+          const code = failure ? (/^\d{1,6}$/.test(attrs.error!) ? attrs.error : 'unknown') : undefined;
+          if (!attrs.from || attrs.from === STATUS_CHAT) {
+            const attempt = this.#statusAttempt(sock, attrs.id);
+            if (attempt) {
+              this.#commit(() => { this.#confirmStatusAttempt(attempt, code); });
+            }
+            if (!attrs.from || attrs.from === STATUS_CHAT) return;
+          }
           const chat = this.id(attrs.from);
           const attempt = this.#clientAttempt(sock, chat, attrs.id);
           if (!attempt) return;
-          const code = failure ? (/^\d{1,6}$/.test(attrs.error!) ? attrs.error : 'unknown') : undefined;
           this.#commit(() => {
             if (this.#confirmClient(attempt, code) && !this.#store.isExpired(chat, attrs.id!, Math.floor(Date.now() / 1000))) {
               this.#store.push({ event: 'status', updates: [{ chat, id: attrs.id!, status: failure ? 0 : 2 }] });
@@ -1405,6 +1718,9 @@ export class WhatsApp {
   #forget(): Promise<void> {
     if (this.#forgetting) return this.#forgetting;
     const [sock, auth, calls] = [this.#sock, this.#auth, this.#calls];
+    this.#unconfirmable();
+    this.#clientRuns.clear();
+    this.#clientWaiters.clear();
     this.#sock = undefined;
     this.#clearLinkPreviews();
     this.#statusPrivacy = undefined;
@@ -1415,6 +1731,8 @@ export class WhatsApp {
     this.#auth = undefined;
     this.#calls = undefined;
     this.#me = undefined;
+    this.#favoriteOwner = undefined;
+    this.#provedStore = undefined;
     this.#groups.clear();
     this.#reactions.clear();
     this.#business.clear();
@@ -1456,9 +1774,7 @@ export class WhatsApp {
     if (!this.#currentStatusSocket(sock, connection)) throw new Error('offline');
   }
 
-  async postStatus(params: P<'postStatus'>): R<'postStatus'> {
-    const sock = this.#live();
-    const connection = this.#statusConnection;
+  async #statusPrep(params: P<'postStatus'>, sock: WASocket, connection: number) {
     this.#checkStatusSocket(sock, connection);
     const self = this.#ownId(sock);
     if (!self) throw new Error('offline');
@@ -1481,11 +1797,13 @@ export class WhatsApp {
       backgroundColor = params.background;
     }
     this.#checkStatusSocket(sock, connection);
-    const msg = await generateWAMessage(STATUS_CHAT, content, {
-      userJid: self, upload: sock.waUploadToServer, backgroundColor, logger: waLogger,
-    });
-    this.#checkStatusSocket(sock, connection);
-    if (!msg.message || !msg.key.id) throw new Error('not sent');
+    return { self, content, backgroundColor };
+  }
+
+  async #statusAudienceList(sock: WASocket, connection: number) {
+    const self = this.#ownId(sock);
+    if (!self) throw new Error('offline');
+    const own = () => new Set([this.id(self), this.id(sock.user?.id ?? self), this.id(sock.user?.lid ?? self)]);
     // Use the latest settings after preparing media. The privacy IQ's `status`
     // field governs About; only the synced statusPrivacy action names this audience.
     const blocked = await sock.fetchBlocklist();
@@ -1496,6 +1814,34 @@ export class WhatsApp {
     const statusJidList = statusAudience(this.#statusPrivacy, this.#statusContacts, own(), this.id)
       .filter(jid => !exclusions.has(jid) && (!exclusions.size || isPnUser(jid)));
     if (!statusJidList.length) throw new Error('No contacts to share the status with');
+    return statusJidList;
+  }
+
+  async postStatus(params: P<'postStatus'>): R<'postStatus'> {
+    if (params.clientId === undefined) return this.#postStatusLegacy(params);
+    requireClientId(params.clientId);
+    const id = params.id === undefined ? derivedStatusId(this.#store.id, params.clientId) : params.id;
+    if (typeof id !== 'string' || !id) throw new Error('message id is required');
+    const payload = 'path' in params
+      ? ['status', 'image', params.path, params.caption ?? null]
+      : ['status', 'text', params.text, params.background];
+    return this.#clientSend({ chat: STATUS_CHAT, id, clientId: params.clientId }, payload,
+      attempt => this.#postStatusClient(params, attempt),
+      { status: true, replay: attempt => this.#statusResult(attempt) });
+  }
+
+  async #postStatusLegacy(params: P<'postStatus'>): R<'postStatus'> {
+    const sock = this.#live();
+    const connection = this.#statusConnection;
+    const { self, content, backgroundColor } = await this.#statusPrep(params, sock, connection);
+    const proxy = this.#proxyAgent;
+    const msg = await generateWAMessage(STATUS_CHAT, content, {
+      userJid: self, upload: sock.waUploadToServer, backgroundColor, logger: waLogger,
+      ...(proxy ? { options: { agent: proxy } } : {}),
+    });
+    this.#checkStatusSocket(sock, connection);
+    if (!msg.message || !msg.key.id) throw new Error('not sent');
+    const statusJidList = await this.#statusAudienceList(sock, connection);
     const id = msg.key.id;
     const confirmed = new Promise<Error | undefined>(resolve => this.#unconfirmed.set(id, resolve));
     let timer: NodeJS.Timeout | undefined;
@@ -1515,6 +1861,52 @@ export class WhatsApp {
     } finally {
       clearTimeout(timer);
       this.#unconfirmed.delete(id);
+    }
+  }
+
+  async #postStatusClient(params: P<'postStatus'>, client: ClientSend): Promise<Story> {
+    const sock = client.sock;
+    const account = this.#clientAccount(sock);
+    if (sock !== this.#sock || this.#closing || !account || account !== this.id(client.account)) throw new Error('offline');
+    const connection = this.#statusConnection;
+    const { self, content, backgroundColor } = await this.#statusPrep(params, sock, connection);
+    const proxy = this.#proxyAgent;
+    const msg = await generateWAMessage(STATUS_CHAT, content, {
+      userJid: self, upload: sock.waUploadToServer, backgroundColor, logger: waLogger,
+      messageId: client.id,
+      ...(proxy ? { options: { agent: proxy } } : {}),
+    });
+    this.#checkStatusSocket(sock, connection);
+    if (!msg.message || msg.key.id !== client.id) throw new Error('not sent');
+    const statusJidList = await this.#statusAudienceList(sock, connection);
+    const snapshot = statusStory(msg, this.id, this.#ownId(sock));
+    if (!snapshot) throw new Error('status expired');
+    const { attempt, started } = this.#store.beginSend(account, STATUS_CHAT, client.clientId, client.id,
+      client.fingerprint, Math.floor(Date.now() / 1000), { result: JSON.stringify(snapshot) });
+    if (!started) return this.#statusResult(attempt);
+    const key = attemptKey(attempt.account, attempt.chat, attempt.id);
+    let wake!: () => void;
+    const confirmed = new Promise<void>(resolve => { wake = resolve; this.#clientWaiters.set(key, resolve); });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      try {
+        await sock.relayMessage(STATUS_CHAT, msg.message, { messageId: client.id, statusJidList });
+        const ts = num(msg.messageTimestamp);
+        if (ts > 0 && this.#sock === sock) this.#store.setSendTimestamp(attempt, ts);
+        timer = setTimeout(() => this.#clientWaiters.get(key)?.(), this.confirmWithin);
+        await confirmed;
+      } catch {
+        // Once relay begins, only durable evidence decides; never retry.
+      }
+      const saved = this.#store.sendAttempt(attempt.account, attempt.chat, client.id, 'wire_id');
+      if (!saved) throw new Error(UNCERTAIN_SEND);
+      if (saved.state === 'confirmed' && this.#sock === sock && !this.#closing) {
+        this.#commit(() => this.#recoverStatus(saved, msg));
+      }
+      return this.#statusResult(saved);
+    } finally {
+      clearTimeout(timer);
+      if (this.#clientWaiters.get(key) === wake) this.#clientWaiters.delete(key);
     }
   }
 
@@ -1603,7 +1995,7 @@ export class WhatsApp {
   /** On their way, but not yet confirmed by WhatsApp's server. */
   #unconfirmed = new Map<string, (failure?: Error) => void>();
   #clientWaiters = new Map<string, () => void>();
-  #clientRuns = new Map<string, { fingerprint: string; result: R<'send'> }>();
+  #clientRuns = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   /** How long the server may take to confirm after writing. */
   confirmWithin = 30_000;
 
@@ -1619,6 +2011,11 @@ export class WhatsApp {
     return account ? this.#store.sendAttempt(account, chat, id, 'wire_id') : undefined;
   }
 
+  #statusAttempt(sock: WASocket | undefined, id: string | null | undefined): SendAttempt | undefined {
+    const account = this.#clientAccount(sock);
+    return account && typeof id === 'string' && id ? this.#store.sendAttempt(account, STATUS_CHAT, id, 'wire_id') : undefined;
+  }
+
   #confirmClient(attempt: SendAttempt, error?: string, ts?: number): boolean {
     const changed = this.#store.decideSend(attempt, error, ts);
     if (changed) this.#clientWaiters.get(attemptKey(attempt.account, attempt.chat, attempt.id))?.();
@@ -1630,18 +2027,64 @@ export class WhatsApp {
     throw attempt.state === 'refused' ? sendRefused(attempt.error ?? 'unknown') : new Error(UNCERTAIN_SEND);
   }
 
-  async #clientSend(
+  #attemptStory(attempt: SendAttempt): Story | undefined {
+    if (!attempt.result) return undefined;
+    try {
+      const value = JSON.parse(attempt.result) as Partial<Story> | null;
+      if (!value || typeof value !== 'object' || value.id !== attempt.id
+        || typeof value.sender !== 'string' || typeof value.ts !== 'number'
+        || typeof value.fromMe !== 'boolean' || (value.kind !== 'text' && value.kind !== 'image' && value.kind !== 'video' && value.kind !== 'gif')
+        || typeof value.text !== 'string') return undefined;
+      return value as Story;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #statusResult(attempt: SendAttempt): Story {
+    if (attempt.state === 'confirmed') {
+      const raw = this.#statusRaw(attempt.id);
+      const story = this.#attemptStory(attempt) ?? (raw && statusStory(raw, this.id, this.#ownId()));
+      if (story) return story;
+      throw new Error('status unavailable');
+    }
+    throw attempt.state === 'refused' ? sendRefused(attempt.error ?? 'unknown') : new Error(UNCERTAIN_SEND);
+  }
+
+  /** Record a confirmed Status post once, after out-of-band evidence (ack/status/receipt). */
+  #recoverStatus(attempt: SendAttempt, message?: WAMessage) {
+    if (attempt.state !== 'confirmed' || this.#store.isQuoteBlocked(STATUS_CHAT, attempt.id)) return;
+    if (this.#statusRaw(attempt.id)) return;
+    const post = (message && this.#recordStatus(message)) ?? this.#attemptStory(attempt);
+    if (!post || !storyExpiry(post.ts)) return;
+    this.#store.push({ event: 'statusPosts', posts: [post] });
+  }
+
+  #confirmStatusAttempt(attempt: SendAttempt, error?: string, ts?: number): boolean {
+    const active = this.#clientWaiters.has(attemptKey(attempt.account, attempt.chat, attempt.id));
+    const changed = this.#confirmClient(attempt, error, ts);
+    if (changed && error === undefined && !active) {
+      const saved = this.#store.sendAttempt(attempt.account, attempt.chat, attempt.id, 'wire_id');
+      if (saved) this.#recoverStatus(saved);
+    }
+    return changed;
+  }
+
+  async #clientSend<T = { ts: number }>(
     { chat, id, clientId }: { chat: string; id: string; clientId?: string },
     payload: unknown[],
-    prepare: (attempt: ClientSend) => R<'send'>,
-  ): R<'send'> {
-    if (typeof clientId !== 'string' || !clientId.trim() || clientId.length > 128) throw new Error('Invalid client message ID');
+    prepare: (attempt: ClientSend) => Promise<T>,
+    options: { replay?: (attempt: SendAttempt) => T; status?: boolean } = {},
+  ): Promise<T> {
+    requireClientId(clientId);
     if (typeof id !== 'string' || !id || typeof chat !== 'string' || !chat) throw new Error('Message ID and chat are required');
     const sock = this.#sock;
     const account = this.#clientAccount(sock);
     if (!sock || !account) throw new Error('offline');
-    const canonical = this.id(chat);
-    if (!canonical || isJidBroadcast(canonical)) throw new Error('Invalid client message destination');
+    const canonical = options.status && chat === STATUS_CHAT ? STATUS_CHAT : this.id(chat);
+    if (!canonical || (isJidBroadcast(canonical) && !(options.status && canonical === STATUS_CHAT))) {
+      throw new Error('Invalid client message destination');
+    }
     const fingerprint = createHash('sha256').update(JSON.stringify([this.#store.id, id, ...payload])).digest('hex');
     const old = this.#store.sendAttempt(account, canonical, clientId);
     const key = attemptKey(old?.account ?? account, old?.chat ?? canonical, clientId);
@@ -1649,13 +2092,13 @@ export class WhatsApp {
     if ((old && old.fingerprint !== fingerprint) || (active && active.fingerprint !== fingerprint)) {
       throw new Error('Client message ID already used with different content');
     }
-    if (active) return active.result;
-    if (old) return this.#clientResult(old);
+    if (active) return active.result as Promise<T>;
+    if (old) return options.replay ? options.replay(old) : this.#clientResult(old) as T;
     if (this.#live() !== sock) throw new Error('offline');
-    const result = Promise.resolve().then(() => prepare({ sock, account, clientId, fingerprint }));
+    const result = Promise.resolve().then(() => prepare({ sock, account, clientId, fingerprint, chat: canonical, id }));
     this.#clientRuns.set(key, { fingerprint, result });
     try { return await result; }
-    finally { this.#clientRuns.delete(key); }
+    finally { if (this.#clientRuns.get(key)?.result === result) this.#clientRuns.delete(key); }
   }
 
   /** Answers once the server has the message, not merely when it left this computer. */
@@ -1684,8 +2127,14 @@ export class WhatsApp {
     return { id: canonical };
   }
 
-  async sendContact({ chat, id, name, vcard, fresh }: P<'sendContact'>): R<'sendContact'> {
-    return this.#deliver(chat, id, contactContent(name, vcard), {}, fresh);
+  async sendContact(params: P<'sendContact'>): R<'sendContact'> {
+    if (params.clientId === undefined) return this.#sendContact(params);
+    return this.#clientSend(params, ['contact', params.name, params.vcard, params.fresh ?? false],
+      attempt => this.#sendContact(params, attempt));
+  }
+
+  async #sendContact({ chat, id, name, vcard, fresh }: P<'sendContact'>, client?: ClientSend): R<'sendContact'> {
+    return this.#deliver(chat, id, contactContent(name, vcard), {}, fresh, client);
   }
 
   async #deliver(chat: string, id: string, content: AnyMessageContent, options: object = {}, fresh = false, client?: ClientSend) {
@@ -1724,12 +2173,15 @@ export class WhatsApp {
 
   async #deliverClient(sock: WASocket, chat: string, id: string, content: AnyMessageContent, options: object, fresh: boolean, client: ClientSend) {
     const account = this.#clientAccount(sock);
-    if (sock !== client.sock || !account || account !== this.id(client.account) || this.#closing) throw new Error('offline');
+    if (sock !== client.sock || this.#sock !== sock || !account || account !== this.id(client.account)
+      || this.#closing || sock.getStatus() !== 'open') throw new Error('offline');
     const canonical = this.id(chat);
-    const { attempt, started } = this.#store.beginSend(account, canonical, client.clientId, id, client.fingerprint, Math.floor(Date.now() / 1000));
+    const { attempt, started } = this.#store.beginSend(account, canonical, client.clientId, id, client.fingerprint,
+      Math.floor(Date.now() / 1000), { secret: client.secret });
     if (!started) return this.#clientResult(attempt);
     const key = attemptKey(account, canonical, id);
-    const confirmed = new Promise<void>(resolve => this.#clientWaiters.set(key, resolve));
+    let wake!: () => void;
+    const confirmed = new Promise<void>(resolve => { wake = resolve; this.#clientWaiters.set(key, resolve); });
     let timer: NodeJS.Timeout | undefined;
     try {
       try {
@@ -1746,7 +2198,7 @@ export class WhatsApp {
       return this.#clientResult(saved);
     } finally {
       clearTimeout(timer);
-      this.#clientWaiters.delete(key);
+      if (this.#clientWaiters.get(key) === wake) this.#clientWaiters.delete(key);
     }
   }
 
@@ -1855,7 +2307,7 @@ export class WhatsApp {
     return { requestId };
   }
 
-  async sendPoll({ chat, id, question, options, selectableCount, fresh }: P<'sendPoll'>): R<'sendPoll'> {
+  #pollDraft({ question, options, selectableCount }: P<'sendPoll'>): PollDraft {
     const name = typeof question === 'string' ? question.trim() : '';
     if (!name || !Array.isArray(options) || options.length < 2 || options.length > 12
       || options.some(option => typeof option !== 'string' || !option.trim())) throw new Error('a poll needs a question and 2 to 12 options');
@@ -1864,17 +2316,42 @@ export class WhatsApp {
     if (!Number.isInteger(selectableCount) || selectableCount < 0 || selectableCount > values.length) {
       throw new Error('invalid poll selection limit');
     }
+    return { name, values, selectableCount: selectableCount || values.length, sentSelectableCount: selectableCount };
+  }
+
+  async sendPoll(params: P<'sendPoll'>): R<'sendPoll'> {
+    if (params.clientId !== undefined) requireClientId(params.clientId);
+    const draft = this.#pollDraft(params);
+    if (params.clientId === undefined) return this.#sendPoll(params, draft);
+    return this.#clientSend(params, ['poll', draft.name, draft.values, draft.selectableCount, params.fresh ?? false],
+      attempt => this.#sendPoll(params, draft, attempt));
+  }
+
+  async #sendPoll({ chat, id, fresh }: P<'sendPoll'>, draft: PollDraft, client?: ClientSend): R<'sendPoll'> {
     const original = this.#scopedRaw(chat, id);
     // Desktop retries reuse the id. Reusing its original secret preserves votes
     // when WhatsApp already accepted the first send but its confirmation was lost.
     const previous = textPoll(original?.message);
-    if (original && (!original.key.fromMe || !previous || previous.question !== name
-      || previous.selectableCount !== (selectableCount || values.length)
-      || previous.options.length !== values.length || previous.options.some((option, i) => option !== values[i]))) {
+    if (original && (!original.key.fromMe || !previous || previous.question !== draft.name
+      || previous.selectableCount !== draft.selectableCount
+      || previous.options.length !== draft.values.length || previous.options.some((option, i) => option !== draft.values[i]))) {
       throw new Error('message id already used');
     }
-    const messageSecret = getMessageSecret(original?.message);
-    return this.#deliver(chat, id, { poll: { name, values, selectableCount, messageSecret } }, {}, fresh);
+    let messageSecret = getMessageSecret(original?.message);
+    let secret: string | undefined;
+    if (client) {
+      // Derive once from stable local state so retries share the poll key even
+      // if the original message snapshot is gone. Persist it in the attempt too.
+      messageSecret ??= createHash('sha256')
+        .update(JSON.stringify(['poll-message-secret', this.#store.id, client.account, client.chat, client.clientId, id]))
+        .digest();
+      secret = Buffer.from(messageSecret).toString('base64');
+    }
+    return this.#deliver(chat, id, {
+      poll: {
+        name: draft.name, values: draft.values, selectableCount: draft.sentSelectableCount, messageSecret,
+      },
+    }, {}, fresh, client ? { ...client, secret } : undefined);
   }
 
   async votePoll({ chat, id, selected }: P<'votePoll'>): R<'votePoll'> {
@@ -1913,7 +2390,14 @@ export class WhatsApp {
     return this.#tally(this.id(chat), id, poll);
   }
 
-  async sendLocation({ chat, id, latitude, longitude, name, address, fresh }: P<'sendLocation'>): R<'sendLocation'> {
+  async sendLocation(params: P<'sendLocation'>): R<'sendLocation'> {
+    if (params.clientId === undefined) return this.#sendLocation(params);
+    return this.#clientSend(params, ['location', params.latitude, params.longitude,
+      params.name ?? null, params.address ?? null, params.fresh ?? false],
+      attempt => this.#sendLocation(params, attempt));
+  }
+
+  async #sendLocation({ chat, id, latitude, longitude, name, address, fresh }: P<'sendLocation'>, client?: ClientSend): R<'sendLocation'> {
     if (!Number.isFinite(latitude) || Math.abs(latitude) > 90
       || !Number.isFinite(longitude) || Math.abs(longitude) > 180) throw new Error('invalid location coordinates');
     if ((name !== undefined && typeof name !== 'string') || (address !== undefined && typeof address !== 'string')) {
@@ -1921,7 +2405,7 @@ export class WhatsApp {
     }
     return this.#deliver(chat, id, {
       location: { degreesLatitude: latitude, degreesLongitude: longitude, name: name?.trim(), address: address?.trim() },
-    }, {}, fresh);
+    }, {}, fresh, client);
   }
 
   async stickerFavorite({ chat, id, hash, favorite }: P<'stickerFavorite'>): R<'stickerFavorite'> {
@@ -1974,6 +2458,9 @@ export class WhatsApp {
     const document = mediaPath !== null && typeof mediaPath === 'object';
     const path = document ? mediaPath.document : (media ? mediaPath : params.path);
     if (typeof path !== 'string' || !path) throw new Error('missing media path');
+    if (this.#proxyAgent && /^https?:\/\//i.test(path)) {
+      throw new Error('Media URLs are disabled while using a preview proxy.');
+    }
     const ext = extname(path).toLowerCase();
     const mimetype = MIME[ext] ?? (document && ext === '.gif' ? 'image/gif'
       : document && ext === '.bmp' ? 'image/bmp'
@@ -2083,8 +2570,14 @@ export class WhatsApp {
   async star({ chat, id, starred }: P<'star'>): R<'star'> {
     const { key } = this.#known(chat, id);
     await this.#live().chatModify({ star: { messages: [{ id, fromMe: !!key.fromMe }], star: starred } }, chat);
-    this.#commit(() => this.#store.push({ event: 'mark', chat, id, starred }));
+    this.#commit(() => this.#recordStar(this.id(chat), id, starred));
     return null;
+  }
+
+  #recordStar(chat: string, id: string, starred: boolean) {
+    if (this.#store.isCleared(chat, id)) return;
+    this.#store.setRawStar(chat, id, starred);
+    this.#store.push({ event: 'mark', chat, id, starred });
   }
 
   async pin({ chat, id, pinned, duration }: P<'pin'>): R<'pin'> {
@@ -2118,7 +2611,13 @@ export class WhatsApp {
     return null;
   }
 
-  async replyInteractive({ chat, message: source, id, button, choice }: P<'replyInteractive'>): R<'replyInteractive'> {
+  async replyInteractive(params: P<'replyInteractive'>): R<'replyInteractive'> {
+    if (params.clientId === undefined) return this.#replyInteractive(params);
+    return this.#clientSend(params, ['interactive', params.message, params.button, params.choice ?? null],
+      attempt => this.#replyInteractive(params, attempt));
+  }
+
+  async #replyInteractive({ chat, message: source, id, button, choice }: P<'replyInteractive'>, client?: ClientSend): R<'replyInteractive'> {
     const raw = this.#actionSource(chat, source);
     const selected = raw && Number.isSafeInteger(button) && button >= 0
       ? interactiveButtons(raw.message)[button] : undefined;
@@ -2129,7 +2628,7 @@ export class WhatsApp {
     if (!raw || !reply || id === source) throw new Error('interactive option unavailable');
     const destination = this.id(chat);
     const quoted = raw.key.remoteJid === destination ? raw : { ...raw, key: { ...raw.key, remoteJidAlt: destination } };
-    return this.#deliver(destination, id, reply, { quoted });
+    return this.#deliver(destination, id, reply, { quoted }, false, client);
   }
 
   async markPlayed({ chat, id, receipts }: P<'markPlayed'>): R<'markPlayed'> {
@@ -2263,6 +2762,121 @@ export class WhatsApp {
     if (lastMessages.length) await s.chatModify({ clear: true, lastMessages }, chat);
     this.#commit(() => { this.#store.dropRaw(chat); this.#store.push({ event: 'chatCleared', chat }) });
     return null;
+  }
+
+  #clearAnchor({ chat, id, ts }: P<'clearKeepStarredAvailable'>) {
+    if (typeof chat !== 'string' || !Number.isSafeInteger(ts) || ts < 1 || ts > Date.now() / 1000) return;
+    chat = this.id(chat);
+    if (!(isPnUser(chat) || isLidUser(chat) || isJidGroup(chat)) || this.#store.hasChatLock(chat)) return;
+    const anchor = this.#scopedRaw(chat, id);
+    if (!anchor || num(anchor.messageTimestamp) !== ts || !anchor.key.remoteJid
+        || this.#store.hasChatLock(anchor.key.remoteJid)) return;
+    const key = { ...anchor.key, participant: anchor.key.participant || anchor.participant };
+    if (isJidGroup(chat) && !key.fromMe && !key.participant) return;
+    return { chat, key, messageTimestamp: anchor.messageTimestamp };
+  }
+
+  clearKeepStarredAvailable(boundary: P<'clearKeepStarredAvailable'>): boolean {
+    const sock = this.#sock;
+    return !!sock && this.#currentStatusSocket(sock, this.#statusConnection)
+      && this.#clearSupport() && !!this.#clearAnchor(boundary);
+  }
+
+  *#rawThrough(chat: string, through: number) {
+    let after = '';
+    while (true) {
+      const page = this.#store.rawAfter(chat, after, 300);
+      for (const row of page) {
+        if (row.chat !== chat) return;
+        if (row.ts > 0 && row.ts <= through) yield row;
+      }
+      if (page.length < 300) return;
+      after = page[page.length - 1]!.id;
+    }
+  }
+
+  #applyClear(range: ChatClearRange, reviewedStars: ReadonlySet<string> = new Set()) {
+    const { chat, through, keepStarred, scope } = range;
+    const targets = scope && new Set(scope.filter(id => !reviewedStars.has(id) && this.#store.rawStar(chat, id) !== true));
+    this.#commit(() => {
+      for (const { id, body } of this.#rawThrough(chat, through)) {
+        if (targets && !targets.has(id)) continue;
+        const starred = keepStarred && (this.#store.rawStar(chat, id) ?? proto.WebMessageInfo.decode(body).starred);
+        if (starred) targets?.delete(id);
+        else if (!targets) this.#store.clearMessage(chat, id);
+      }
+      if (targets) for (const id of targets) {
+        const raw = this.#scopedRaw(chat, id);
+        if (raw && num(raw.messageTimestamp) > through) targets.delete(id);
+        else this.#store.clearMessage(chat, id);
+      }
+      // Keep bridge and archive decisions aligned when a raw snapshot supplied
+      // newer star evidence than the desktop had at confirmation.
+      this.#store.push({ ...range, ...(targets && { scope: [...targets] }) });
+    });
+  }
+
+  #remoteClear(sock: WASocket, { id, keepStarred, messageRange }: RemoteClear) {
+    if (typeof id !== 'string' || typeof keepStarred !== 'boolean') return;
+    const chat = this.id(id);
+    if (!(isPnUser(chat) || isLidUser(chat) || isJidGroup(chat))) return;
+    const through = num(messageRange?.lastMessageTimestamp) || num(messageRange?.lastSystemMessageTimestamp);
+    if (!Number.isSafeInteger(through) || through < 1 || through > Date.now() / 1000) return;
+    // Own events can be delayed by the app-state event buffer. A matching
+    // echo must never expand the exact set the user reviewed.
+    const anchor = messageRange?.messages?.length === 1 ? messageRange.messages[0]?.key : undefined;
+    const echoKey = JSON.stringify([chat, through, anchor?.id]);
+    const echo = keepStarred ? this.#clearEchoes.get(echoKey) : undefined;
+    if (echo?.sock === sock && anchor?.remoteJid && this.id(anchor.remoteJid) === chat) {
+      // Keep the echo entry for the life of the socket so a duplicate own
+      // frame cannot fall through as an unbounded remote clear.
+      if (!echo.applied) {
+        this.#applyClear(echo.range, echo.starred);
+        echo.applied = true;
+      }
+      return;
+    }
+    this.#applyClear({ event: 'chatClearRange', chat, through, keepStarred });
+  }
+
+  async clearKeepStarred({ boundary, scope, starred }: P<'clearKeepStarred'>): R<'clearKeepStarred'> {
+    if (!this.#clearSupport()) throw new Error('this Baileys build cannot clear while keeping stars');
+    const sock = this.#live();
+    const connection = this.#statusConnection;
+    if (!this.#currentStatusSocket(sock, connection)) throw new Error('offline');
+    const anchor = boundary && this.#clearAnchor(boundary);
+    if (!anchor || !Array.isArray(scope) || !Array.isArray(starred)
+        || [...scope, ...starred].some(id => typeof id !== 'string' || !id)) {
+      throw new Error('invalid clear boundary');
+    }
+    const { chat, key, messageTimestamp } = anchor;
+    const through = boundary.ts;
+    const reviewed = new Set(scope);
+    if (!reviewed.has(boundary.id)) throw new Error('clear anchor was not reviewed');
+    for (const row of this.#rawThrough(chat, through)) {
+      if (!reviewed.has(row.id)) throw new Error('messages changed since the clear was prepared');
+    }
+    const echoKey = JSON.stringify([chat, through, boundary.id]);
+    if (this.#clearEchoes.get(echoKey)?.sock === sock) throw new Error('clear already requested');
+    if (this.#clearEchoes.size >= 128) this.#clearEchoes.delete(this.#clearEchoes.keys().next().value!);
+    const echo: ClearEcho = {
+      sock, range: { event: 'chatClearRange', chat, through, keepStarred: true, scope },
+      starred: new Set(starred), applied: false,
+    };
+    this.#clearEchoes.set(echoKey, echo);
+    try {
+      const change = { clear: true as const, keepStarred: true, lastMessages: [{ key, messageTimestamp }] };
+      await sock.chatModify(change, chat);
+      if (!this.#currentStatusSocket(sock, connection)) throw new Error('connection changed during clear');
+      if (!echo.applied) {
+        this.#applyClear(echo.range, echo.starred);
+        echo.applied = true;
+      }
+      return null;
+    } catch (error) {
+      this.#clearEchoes.delete(echoKey);
+      throw error;
+    }
   }
 
   async deleteChat(params: P<'deleteChat'>): R<'deleteChat'> {
@@ -2513,10 +3127,81 @@ export class WhatsApp {
       const sock = this.#live();
       const owner = this.#groupAccount(sock);
       if (!owner) throw new GroupFailure('group offline');
-      return browseCommunities(sock, () => {
+      const result = await browseCommunities(sock, () => {
         this.#checkGroupSocket(sock);
         if (this.#groupAccount(sock) !== owner) throw new GroupFailure('group offline');
       });
+      return { ...result, ...(supportsCommunityJoin(sock) ? { subgroupJoin: true } : {}) };
+    });
+  }
+
+  async #communitySubgroup(
+    target: P<'communitySubgroupPreview'>,
+    approval?: boolean,
+  ): R<'communitySubgroupJoin'> {
+    const sock = this.#live();
+    if (!supportsCommunityJoin(sock)) throw new GroupFailure('community join unavailable');
+    const { parent, child } = target;
+    if (!groupId(parent) || !groupId(child) || parent === child) throw new GroupFailure('group invalid');
+    const owner = this.#groupAccount(sock);
+    const checkSession = () => {
+      this.#checkGroupSocket(sock);
+      if (!owner || this.#groupAccount(sock) !== owner) throw new GroupFailure('group offline');
+      if (this.#store.hasChatLock(parent) || this.#store.hasChatLock(child)) throw new GroupFailure('group refused');
+    };
+    const joined = async () => {
+      const { meta, access } = await this.#groupContext(sock, child);
+      checkSession();
+      if (meta.linkedParent !== parent || meta.isCommunity || meta.suspended) throw new GroupFailure('group invalid');
+      this.#groups.delete(child);
+      return { outcome: 'joined' as const, group: groupSnapshot(meta, access) };
+    };
+    const inspect = async () => {
+      checkSession();
+      // Only current members of the parent may inspect or join its subgroups.
+      await this.#groupContext(sock, parent, true);
+      checkSession();
+      const info = await inspectCommunitySubgroup(sock, target, this.#groupOwnIds(sock), this.id);
+      checkSession();
+      return info;
+    };
+    if (approval === undefined) {
+      const info = await inspect();
+      if (info.member) return joined();
+      if (info.pending) return { outcome: 'pending' };
+      return { outcome: 'ready', subject: info.subject, approval: info.approval };
+    }
+    let joining = this.#communitySubgroupJoins.get(sock);
+    if (!joining) {
+      joining = new Set();
+      this.#communitySubgroupJoins.set(sock, joining);
+    }
+    if (joining.has(child)) throw new GroupFailure('group failed');
+    joining.add(child);
+    try {
+      const info = await inspect();
+      if (info.member) return joined();
+      if (info.pending) return { outcome: 'pending' };
+      if (info.approval !== approval) throw new GroupFailure('community join approval changed');
+      const result = await sock.communityJoinGroup(parent, child, info.kind);
+      checkSession();
+      if (result?.jid !== child) throw new GroupFailure('group invalid');
+      if (result.outcome === 'pending') return { outcome: 'pending' };
+      if (result.outcome !== 'joined') throw new GroupFailure('group invalid');
+      return await joined();
+    } finally {
+      joining.delete(child);
+    }
+  }
+
+  async communitySubgroupPreview(target: P<'communitySubgroupPreview'>): R<'communitySubgroupPreview'> {
+    return groupCall(() => this.#communitySubgroup(target));
+  }
+
+  async communitySubgroupJoin(target: P<'communitySubgroupJoin'>): R<'communitySubgroupJoin'> {
+    return groupCall(async () => {
+      if (typeof target.approval !== 'boolean') throw new GroupFailure('group invalid');
+      return this.#communitySubgroup(target, target.approval);
     });
   }
 
@@ -2710,6 +3395,10 @@ export class WhatsApp {
       let motionExpiresAt = verifyMotion(lookup());
       if (motionExpiresAt <= Math.floor(Date.now() / 1000)) throw new Error('motion source expired');
       await rename(part, path);
+      if (this.#store.isCleared(this.id(chat), id)) {
+        await rm(path, { force: true });
+        throw new Error('file not found');
+      }
       if (derived) {
         try {
           if (this.#live() !== sock) throw new Error('download connection changed');
@@ -2829,6 +3518,7 @@ export class WhatsApp {
   }
 
   async #refreshProfilePhoto(key: string, chat: string, sock: WASocket, gen: number, stale?: string): Promise<{ path: string | null }> {
+    if (this.#proxyAgent) throw new Error('Profile photo downloads are disabled while using a preview proxy.');
     const deadline = Date.now() + PHOTO_TOTAL_MS;
     const scope = new AbortController();
     this.#photoAborts.add(scope);
@@ -2877,6 +3567,7 @@ export class WhatsApp {
   }
 
   async #fetchProfilePhoto(url: string, deadline: number, gen: number): Promise<{ bytes: Buffer; ext: string }> {
+    if (this.#proxyAgent) throw new Error('Profile photo downloads are disabled while using a preview proxy.');
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('profile photo timed out');
     const wait = Math.max(1, Math.min(PHOTO_FETCH_MS, remaining));
@@ -3109,6 +3800,12 @@ export class WhatsApp {
       await this.#opening?.catch(e => log('warn', 'opening session', e));
       await this.#forgetting?.catch(e => log('warn', 'forgetting session', e));
       const [sock, auth, calls] = [this.#sock, this.#auth, this.#calls];
+      if (this.#favoriteWrite) this.#store.invalidateChatFavorites(this.#favoriteWrite);
+      const favoriteAccount = sock && this.#favoritesAccount(sock);
+      if (sock && favoriteAccount) {
+        this.#favoriteClosing = { sock, account: favoriteAccount };
+        if (sock.ev.isBuffering?.()) this.#store.invalidateChatFavorites(favoriteAccount);
+      }
       this.#unconfirmable();
       this.#sock = undefined;
       this.#auth = undefined;
@@ -3116,7 +3813,12 @@ export class WhatsApp {
       this.#me = undefined;
       this.#groups.clear();
       await calls?.destroy().catch(e => log('warn', 'closing calls', e));
-      await sock?.destroy().catch(e => log('warn', 'destroying socket', e));
+      await sock?.destroy().catch(e => {
+        if (favoriteAccount) this.#store.invalidateChatFavorites(favoriteAccount);
+        log('warn', 'destroying socket', e);
+      });
+      this.#favoriteClosing = undefined;
+      if (this.#favoriteWrite) this.#store.invalidateChatFavorites(this.#favoriteWrite);
       this.#proxyAgent?.destroy();
       if (sock && sock !== this.#rejectedSocket) await auth?.saveCreds().catch(e => log('error', 'saving session at shutdown', e));
       try { auth?.close(); } catch (e) { log('warn', 'closing session store', e); }

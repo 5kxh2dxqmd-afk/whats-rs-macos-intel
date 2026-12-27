@@ -2,7 +2,7 @@
 
 pub(super) mod access;
 mod actions;
-mod migration;
+pub(super) mod migration;
 mod calling;
 mod chats;
 mod contacts;
@@ -45,6 +45,7 @@ fn request_timeout(method: &str) -> Duration {
     // Heartbeats retain the shorter deadline even while a transfer is active.
     match method {
         "sendFile" | "download" | "postStatus" | "statusMedia" => Duration::from_secs(600),
+        "seedRaw" => Duration::from_secs(15),
         _ => REQUEST_TIMEOUT,
     }
 }
@@ -58,6 +59,43 @@ fn timestamp() -> Duration {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
+}
+
+fn request_params(method: &str, mut params: Value) -> Value {
+    // The RPC sequence resets on restart. Scope duplicate suppression to
+    // the outgoing message ID instead, including media and sticker packs.
+    // Only send RPCs whose bridge contract accepts `clientId` get it; legacy
+    // methods with an `id` parameter (edit, react, votePoll, statusMedia, ...)
+    // keep their old request shape.
+    if matches!(
+        method,
+        "send"
+            | "sendFile"
+            | "sendContact"
+            | "sendPoll"
+            | "sendLocation"
+            | "replyInteractive"
+            | "postStatus"
+    ) && params.get("clientId").is_none()
+        && params.get("id").is_some_and(Value::is_string)
+    {
+        let id = params["id"].clone();
+        params["clientId"] = id;
+    }
+    params
+}
+
+/// A send RPC is confirmed only by a positive timestamp with no error. The
+/// same check handles a first reply and a durable replay after recovery.
+fn confirmed_send_timestamp(value: &Value) -> Option<i64> {
+    if value.get("error").is_some() {
+        return None;
+    }
+    value
+        .get("ok")?
+        .get("ts")?
+        .as_i64()
+        .filter(|ts| *ts > 0)
 }
 
 struct Config {
@@ -118,6 +156,7 @@ enum Request {
     Interactive(Box<interactive::Pending>),
     Media(Box<media::Pending>),
     Profile(Box<profile::Pending>),
+    MigrationSeed(Box<migration::SeedPending>),
     Hello,
     Connect,
     Ack,
@@ -196,6 +235,7 @@ impl Bridge {
     }
 
     fn ask(&mut self, method: &str, params: Value, request: Request) {
+        let params = request_params(method, params);
         let id = self.next;
         self.next += 1;
         self.pending
@@ -313,7 +353,7 @@ pub(super) async fn run(
         // Dropping a failed archive also rolls back any uncommitted bridge event.
         loop {
             match commands.recv().await {
-                Some(Command::Reconnect | Command::Relink) => break,
+                Some(Command::Reconnect | Command::Relink | Command::SetProxy(_)) => break,
                 Some(Command::StartOverArchive) => {
                     // Preserve the database and all SQLite sidecars together,
                     // and force a fresh link so the phone can sync again.
@@ -393,6 +433,9 @@ impl<'a> Worker<'a> {
 
     fn link(&mut self, link: LinkStatus) {
         if self.link != link {
+            if self.link.is_connected() && !link.is_connected() {
+                self.ui.emit(Event::FavoriteChatsAvailable(false));
+            }
             if let Some(lease) = self.preview_access.take() {
                 lease.close();
             }
@@ -491,7 +534,7 @@ impl<'a> Worker<'a> {
                     command = commands.recv() => match command {
                         None | Some(Command::Shutdown) => return Ok(Action::Stop),
                         Some(Command::RemoveAccount) if matches!(self.link, LinkStatus::LoggedOut) => return Ok(Action::Remove),
-                        Some(Command::Reconnect | Command::Relink | Command::Resumed) => break,
+                        Some(Command::Reconnect | Command::Relink | Command::Resumed | Command::SetProxy(_)) => break,
                         Some(Command::Unlink | Command::RemoveAccount) => {
                             self.ui.emit(Event::Error(gettext(
                                 self.locale,
@@ -506,20 +549,63 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// An absent device store means this is a fresh phone link, as in the
+    /// legacy worker. A previous logout's archive wipe may have failed, so
+    /// old Calls tombstones and backfill watermarks must not survive it.
+    fn fresh_call_log_reset(&mut self) -> crate::archive::Result<()> {
+        let fresh = self
+            .dirs
+            .as_ref()
+            .is_some_and(|dirs| matches!(dirs.session_db().try_exists(), Ok(false)));
+        if fresh {
+            self.archive.reset_call_log_state()?;
+        }
+        Ok(())
+    }
+
     async fn serve(
         &mut self,
         bridge: &mut Bridge,
         commands: &mut UnboundedReceiver<Command>,
         archive_ready: &mut bool,
     ) -> crate::archive::Result<Action> {
+        if let Err(error) = self.fresh_call_log_reset() {
+            log::warn!("[CALL] could not reset the Calls view for a fresh link: {error}");
+            self.link(LinkStatus::Failed(
+                gettext(self.locale, "Couldn't clear call history.").into_owned(),
+            ));
+            return Ok(Action::Wait);
+        }
         let owner = self.archive.meta(ACCOUNT_KEY)?;
         let previous_store = self.archive.meta(STORE_KEY)?;
-        bridge.ask("hello", json!({
+        let proxy = match crate::proxy::preview_proxy() {
+            Ok(proxy) => proxy,
+            Err(_) => {
+                self.link(LinkStatus::Failed(
+                    gettext(
+                        self.locale,
+                        "The saved proxy is not supported by this preview. Update it in Settings and restart.",
+                    )
+                    .into_owned(),
+                ));
+                return Ok(Action::Wait);
+            }
+        };
+        let mut hello = json!({
             "protocol": PROTOCOL,
             "accountProof": { "owner": owner.as_deref(), "store": previous_store.as_deref() },
-        }), Request::Hello);
+        });
+        if let Some(proxy) = &proxy {
+            hello["proxy"] = json!({
+                "mode": proxy.mode(),
+                "endpoint": proxy.endpoint(),
+            });
+        }
+        bridge.ask("hello", hello, Request::Hello);
         *archive_ready = false;
         self.me = None;
+        // A restarted bridge has no live connection until it reports one again.
+        self.ui.emit(Event::FavoriteChatsAvailable(false));
         // Node schedules outbox replay before replying to hello.
         let mut before_hello = Some(Vec::new());
         let mut tick = interval(Duration::from_secs(1));
@@ -534,6 +620,9 @@ impl<'a> Worker<'a> {
                     if let Some(id) = value["id"].as_u64() {
                         match bridge.pending.remove(&id).map(|(request, _)| request) {
                             Some(Request::Hello) => {
+                                if !hello_proxy_matches(&value, proxy.as_ref()) {
+                                    return Ok(self.proxy_not_confirmed(proxy.is_some()));
+                                }
                                 let Some((store, ids)) = hello_proof(&value) else {
                                     return Ok(self.unverified_account());
                                 };
@@ -596,6 +685,10 @@ impl<'a> Worker<'a> {
                             Some(Request::Statuses(p)) => {
                                 statuses::response(self, *p, &value)?;
                                 statuses::pump(self, bridge)?;
+                                Action::Continue
+                            }
+                            Some(Request::MigrationSeed(pending)) => {
+                                migration::seed_response(self, bridge, *pending, &value)?;
                                 Action::Continue
                             }
                             Some(request) => self.response(request, &value)?,
@@ -672,6 +765,7 @@ impl<'a> Worker<'a> {
                     Some(command) if *archive_ready || matches!(&command,
                         Command::SetLocale(_) | Command::PairWithPhone(_) | Command::Reconnect
                         | Command::Relink | Command::Resumed | Command::Unlink | Command::RemoveAccount
+                        | Command::SetProxy(_)
                         // The UI sends these once, before first pairing completes.
                         | Command::SetDownloadFolder(_) | Command::SetPreferredDevices(_)
                         | Command::SetKeepChatsArchived(_) | Command::SetHistoryPrefetch { .. }
@@ -742,6 +836,24 @@ impl<'a> Worker<'a> {
         Action::Wait
     }
 
+    fn proxy_not_confirmed(&mut self, requested: bool) -> Action {
+        self.me = None;
+        let message = if requested {
+            gettext(
+                self.locale,
+                "The bridge did not confirm the preview proxy. Check the saved proxy and restart.",
+            )
+        } else {
+            gettext(
+                self.locale,
+                "The bridge reported an unexpected preview proxy. Restart ZapFast.",
+            )
+        }
+        .into_owned();
+        self.link(LinkStatus::Failed(message));
+        Action::Wait
+    }
+
     fn event(&mut self, bridge: &mut Bridge, value: Value) -> crate::archive::Result<Action> {
         if let Some(lease) = &self.preview_access {
             lease.restrict(&value);
@@ -787,6 +899,8 @@ impl<'a> Worker<'a> {
             Some(name) if name.starts_with("call") => calling::event(self, &value),
             Some("photoChanged") => profile::photo_changed(self, bridge, &value),
             Some("linkPreviewsDisabled") => previews::event(self, &value),
+            Some("favoriteChatsAvailable") => privacy::availability(self, &value),
+            Some("stickerFavorite" | "stickerRecentRemoved") => local::stickers::event(self, &value)?,
             Some("groupChanged") => groups::event(self, bridge, &value)?,
             Some("connection") => match value["state"].as_str() {
                 Some("connecting") => self.link(LinkStatus::Connecting),
@@ -813,6 +927,13 @@ impl<'a> Worker<'a> {
                         return Ok(self.unverified_account());
                     };
                     if self.me.is_none() {
+                        if let Err(error) = self.fresh_call_log_reset() {
+                            log::warn!("[CALL] could not reset the Calls view for a fresh link: {error}");
+                            self.link(LinkStatus::Failed(
+                                gettext(self.locale, "Couldn't clear call history.").into_owned(),
+                            ));
+                            return Ok(Action::Wait);
+                        }
                         if !bridge.account_ids.is_empty() || !self.set_account(id)? {
                             return Ok(self.unverified_account());
                         }
@@ -907,6 +1028,7 @@ impl<'a> Worker<'a> {
             Request::Interactive(p) => interactive::response(self, *p, value)?,
             Request::Media(p) => media::response(self, *p, value)?,
             Request::Profile(p) => profile::response(self, *p, value)?,
+            Request::MigrationSeed(pending) => migration::seed_interrupted(self, *pending)?,
             Request::Ack | Request::Connect if ok.is_none() => return Ok(Action::Retry),
             Request::Pair(phone) if !self.link.is_connected() => {
                 if let Some(code) = ok.and_then(|value| string(&value["code"])) {
@@ -930,6 +1052,12 @@ impl<'a> Worker<'a> {
                 }
             }
             Request::Send(mut message, quoting) if !matches!(self.link, LinkStatus::LoggedOut) => {
+                if value["error"] == "mention everyone unavailable"
+                    && let (Some(chat), Some(text)) = (string(&message["chat"]), string(&message["text"]))
+                {
+                    self.refuse_text(chat, text, quoting, Refusal::Unavailable);
+                    return Ok(Action::Continue);
+                }
                 if quoting.is_some() && value["error"] == "quote not found" {
                     if let (Some(chat), Some(text)) =
                         (string(&message["chat"]), string(&message["text"]))
@@ -938,16 +1066,15 @@ impl<'a> Worker<'a> {
                         return Ok(Action::Continue);
                     }
                 }
-                if let Some(timestamp) = ok
+                let timestamp = ok
+                    .filter(|_| value.get("error").is_none())
                     .and_then(|value| value["ts"].as_i64())
-                    .filter(|ts| *ts > 0)
-                {
+                    .filter(|ts| *ts > 0);
+                if let Some(timestamp) = timestamp {
                     message["ts"] = json!(timestamp);
+                    previews::sent(&mut message, &value["ok"]);
                 }
-                if let Some(result) = ok {
-                    previews::sent(&mut message, result);
-                }
-                self.finish_send(message, ok.is_some())?;
+                self.finish_send(message, timestamp.is_some())?;
             }
             Request::Logout { remove } => {
                 if ok != Some(&Value::Null) || value.get("error").is_some() {
@@ -983,7 +1110,8 @@ impl<'a> Worker<'a> {
                     | Request::Chats(_)
                     | Request::Interactive(_)
                     | Request::Media(_)
-                    | Request::Profile(_) => {
+                    | Request::Profile(_)
+                    | Request::MigrationSeed(_) => {
                         // A lost response cannot establish success. Never retry a mutation
                         // blindly; let the feature unwind its own pending UI state.
                         self.response(request, &json!({"error":"interrupted"}))?;
@@ -998,27 +1126,40 @@ impl<'a> Worker<'a> {
     fn finish_send(&mut self, mut message: Value, confirmed: bool) -> crate::archive::Result<()> {
         let chat = message["chat"].as_str().unwrap_or_default();
         let id = message["id"].as_str().unwrap_or_default();
+        let mut failed = false;
         if let Some(existing) = self.archive.message(chat, id)? {
             // A richer bridge echo or receipt may precede the RPC response.
-            if confirmed || existing.status == Delivery::Pending {
-                if confirmed && let Some(timestamp) = message["ts"].as_i64() {
-                    self.archive.restamp_sent(chat, id, timestamp)?;
+            if !existing.from_me {
+                return Ok(());
+            }
+            if confirmed {
+                let mut changed = false;
+                if let Some(timestamp) = message["ts"].as_i64() {
+                    changed |= self.archive.restamp_sent(chat, id, timestamp)?;
                 }
-                self.archive.set_status(
-                    chat,
-                    id,
-                    if confirmed {
-                        Delivery::Sent
-                    } else {
-                        Delivery::Failed
-                    },
-                    now(),
-                )?;
+                if existing.status == Delivery::Failed {
+                    changed |=
+                        self.archive
+                            .recover_outgoing_status(chat, id, Delivery::Sent)?;
+                }
+                changed |= self.archive.set_status(chat, id, Delivery::Sent, now())?;
+                if changed {
+                    if let Some(row) = self.archive.message(chat, id)? {
+                        self.ui.emit(Event::MessageUpdated(Box::new(row)));
+                    }
+                    self.emit_chat(chat)?;
+                }
+            } else if existing.status == Delivery::Pending
+                && self.archive.set_status(chat, id, Delivery::Failed, now())?
+            {
+                failed = true;
                 if let Some(row) = self.archive.message(chat, id)? {
                     self.ui.emit(Event::MessageUpdated(Box::new(row)));
                 }
                 self.emit_chat(chat)?;
             }
+            // A duplicate error reply after a recorded failure or a confirmed
+            // delivery changes nothing and must not repeat the error toast.
         } else {
             message["status"] = json!(if confirmed { 2 } else { 0 });
             for event in persist(
@@ -1029,8 +1170,9 @@ impl<'a> Worker<'a> {
             )? {
                 self.ui.emit(event);
             }
+            failed = !confirmed;
         }
-        if !confirmed {
+        if failed {
             self.ui.emit(Event::Error(
                 gettext(self.locale, "WhatsApp did not confirm the message.").into_owned(),
             ));
@@ -1059,6 +1201,9 @@ impl<'a> Worker<'a> {
             });
             return Ok(Action::Continue);
         }
+        let Some(command) = migration::command(self, bridge.as_deref_mut(), command)? else {
+            return Ok(Action::Continue);
+        };
         if actions::query(self, &command)? {
             return Ok(Action::Continue);
         }
@@ -1116,9 +1261,13 @@ impl<'a> Worker<'a> {
         };
         match command {
             Command::Shutdown => return Ok(Action::Stop),
+            Command::SetProxy(_) => return Ok(Action::Restart),
             Command::SetLocale(locale) => self.locale = locale,
             Command::PreviewAccess(request) => access::command(self, request.0),
             Command::Reconnect | Command::Relink | Command::Resumed => {
+                if let Some(lease) = self.preview_access.take() {
+                    lease.close();
+                }
                 if matches!(self.link, LinkStatus::LoggedOut)
                     && let Some(bridge) = bridge
                 {
@@ -1144,6 +1293,9 @@ impl<'a> Worker<'a> {
                 }
             }
             Command::Unlink | Command::RemoveAccount => {
+                if let Some(lease) = self.preview_access.take() {
+                    lease.close();
+                }
                 let remove = matches!(command, Command::RemoveAccount);
                 if remove && matches!(self.link, LinkStatus::LoggedOut | LinkStatus::Unlinked { .. })
                     && self.me.is_none() && self.archive.meta(ACCOUNT_KEY)?.is_none()
@@ -1196,7 +1348,7 @@ impl<'a> Worker<'a> {
                         "fromMe": true, "sender": self.me,
                         "quote": quoted.map(|row| json!({ "id": row.id, "sender": row.sender,
                             "text": row.content.summary() })),
-                        "mentions": mentions.iter().filter_map(|id| id.split_once('@').map(|(user, _)| json!({ "id": id, "user": user }))).collect::<Vec<_>>(),
+                        "mentions": mentions.iter().filter_map(|id| crate::mentions::outgoing_user(id).map(|user| json!({ "id": id, "user": user }))).collect::<Vec<_>>(),
                     });
                     let preview = previews::outgoing(self, &text, preview);
                     bridge.ask("send", json!({ "chat": chat, "id": id, "text": text, "quote": quote, "mentions": mentions, "fresh": fresh, "preview": preview }), Request::Send(fallback, quoting));
@@ -1324,6 +1476,14 @@ impl<'a> Worker<'a> {
     }
 }
 
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.preview_access.take() {
+            lease.close();
+        }
+    }
+}
+
 /// Complete requests using the same events as the UI's normal failure paths.
 /// The archive is optional because commands can also arrive while it is locked.
 fn reject_command(
@@ -1352,6 +1512,8 @@ fn reject_command(
     };
 
     match command {
+        ImportDakHistory(request) => migration::reject(ui, locale, request),
+        DakImportStep(_) => {}
         SendFiles {
             chat,
             paths,
@@ -1548,6 +1710,18 @@ fn reject_command(
                 error: Some(unavailable()),
             });
         }
+        CommunitySubgroup {
+            community,
+            subgroup,
+            request,
+            approval,
+        } => ui.emit(Event::CommunitySubgroupResult {
+            community,
+            subgroup,
+            request,
+            joining: approval.is_some(),
+            result: Err(unavailable()),
+        }),
         NewContact { request, .. } => ui.emit(Event::ContactFailed {
             request,
             error: unavailable(),
@@ -1925,6 +2099,21 @@ fn hello_proof(reply: &Value) -> Option<(&str, Vec<String>)> {
     Some((store, ids))
 }
 
+fn hello_proxy_matches(
+    reply: &Value,
+    expected: Option<&crate::proxy::PreviewProxy>,
+) -> bool {
+    let Some(hello) = reply.get("ok").and_then(Value::as_object) else {
+        return false;
+    };
+    let ack = hello.get("proxy");
+    match (expected, ack) {
+        (None, None) => true,
+        (Some(proxy), Some(Value::String(mode))) => mode == proxy.mode(),
+        _ => false,
+    }
+}
+
 fn account_id(value: &Value) -> Option<&str> {
     let id = value.as_str()?;
     let (user, server) = id.split_once('@')?;
@@ -2009,6 +2198,10 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
             if let Some(chat) = value["chat"].as_str() {
                 output.extend(chats::persist_chat_gone(archive, chat)?);
             }
+            return Ok(output);
+        }
+        Some("chatClearRange") => {
+            output.extend(chats::persist_chat_clear(archive, value)?);
             return Ok(output);
         }
         Some("chatCleared") => {
@@ -2140,7 +2333,10 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
             }
             // Chat and message snapshots come from the archive. Receipts
             // update those rows once, through settle_direct above.
-            Event::Incoming { .. } | Event::ChatUpdated(_) | Event::MessageUpdated(_) => {}
+            Event::Incoming { .. }
+            | Event::ChatUpdated(_)
+            | Event::MessageUpdated(_)
+            | Event::FavoriteChatsAvailable(_) => {}
             event => output.push(event),
         }
     }
@@ -2219,8 +2415,15 @@ fn persist_status(archive: &Archive, value: &Value) -> crate::archive::Result<Ve
             }
         {
             // A status-only frame establishes the ticks, not when they happened.
+            if message.status == Delivery::Failed {
+                if !archive.recover_outgoing_status(chat, id, status)? {
+                    continue;
+                }
+            } else {
+                message.status = status;
+                archive.insert_message(&message, None)?;
+            }
             message.status = status;
-            archive.insert_message(&message, None)?;
             events.push(Event::MessageUpdated(Box::new(message)));
             if let Some(chat) = archive.chat(chat)? {
                 events.push(Event::ChatUpdated(Box::new(chat)));
@@ -2251,6 +2454,41 @@ mod tests {
         ] {
             assert!(hello_proof(&json!({ "ok": hello })).is_none());
         }
+    }
+
+    #[test]
+    fn hello_proxy_must_match_the_requested_mode() {
+        let proxy = crate::proxy::PreviewProxy::parse("http://proxy.invalid:8080").unwrap();
+        let ok = |proxy| json!({ "ok": { "protocol": 1, "store": "fixture", "account": null, "proxy": proxy } });
+        assert!(hello_proxy_matches(&json!({ "ok": { "protocol": 1 } }), None));
+        assert!(!hello_proxy_matches(&ok("http-connect-v1"), None));
+        assert!(!hello_proxy_matches(&json!({ "ok": null }), None));
+        assert!(hello_proxy_matches(&ok("http-connect-v1"), Some(&proxy)));
+        for reply in [
+            json!({ "ok": { "protocol": 1 } }),
+            ok("socks5"),
+            ok("http-connect-v2"),
+            json!({ "ok": { "protocol": 1, "store": "fixture", "account": null, "proxy": null } }),
+            json!({ "id": 1, "error": "Preview proxy refused." }),
+        ] {
+            assert!(!hello_proxy_matches(&reply, Some(&proxy)), "{reply}");
+        }
+    }
+
+    #[test]
+    fn proxy_changes_restart_the_bridge_to_renegotiate_hello() {
+        let (events, _received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        assert!(matches!(
+            worker
+                .command(Command::SetProxy("http://proxy.invalid:8080".into()), None)
+                .unwrap(),
+            Action::Restart
+        ));
     }
 
     #[test]
@@ -2390,6 +2628,333 @@ mod tests {
             received.try_recv().unwrap(),
             Event::Error(message) if message == "De verbindingsservice is niet beschikbaar. Maak opnieuw verbinding voordat je dit apparaat ontkoppelt."
         ));
+    }
+
+    #[test]
+    fn malformed_send_replies_never_confirm_a_message() {
+        let (events, _received) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.link = LinkStatus::Connected;
+        for (i, reply) in [json!({"ok":null}), json!({"ok":{"ts":0}}),
+            json!({"ok":{"ts":100},"error":"offline"})].iter().enumerate() {
+            let id = format!("ambiguous-{i}");
+            let message = json!({"chat":CHAT,"id":id,"kind":"text","text":"fixture","ts":99,"fromMe":true});
+            worker.response(Request::Send(message, None), reply).unwrap();
+            assert_eq!(worker.archive.message(CHAT, &id).unwrap().unwrap().status, Delivery::Failed);
+            persist_status(&worker.archive, &json!({"updates":[{"chat":CHAT,"id":id,"status":2}]})).unwrap();
+            assert_eq!(worker.archive.message(CHAT, &id).unwrap().unwrap().status, Delivery::Sent);
+        }
+    }
+
+    #[test]
+    fn send_requests_scope_duplicate_suppression_to_the_message_id() {
+        for method in [
+            "send",
+            "sendFile",
+            "sendContact",
+            "sendPoll",
+            "sendLocation",
+            "replyInteractive",
+            "postStatus",
+        ] {
+            let params = request_params(method, json!({"chat": CHAT, "id": "3EB0fixture"}));
+            assert_eq!(params["clientId"].as_str(), Some("3EB0fixture"), "{method}");
+            let explicit = request_params(
+                method,
+                json!({"chat": CHAT, "id": "3EB0fixture", "clientId": "kept"}),
+            );
+            assert_eq!(explicit["clientId"].as_str(), Some("kept"), "{method}");
+            let missing = request_params(method, json!({"chat": CHAT}));
+            assert!(missing.get("clientId").is_none(), "{method}");
+            let numeric = request_params(method, json!({"chat": CHAT, "id": 7}));
+            assert!(numeric.get("clientId").is_none(), "{method}");
+        }
+        // Methods whose RPC contract does not accept clientId keep their old
+        // request shape even when they carry an id.
+        for method in [
+            "edit",
+            "fetchHistory",
+            "votePoll",
+            "pollResults",
+            "react",
+            "forward",
+            "star",
+            "pin",
+            "remove",
+            "markPlayed",
+            "statusMedia",
+            "viewStatus",
+            "saveContact",
+        ] {
+            let params = request_params(method, json!({"chat": CHAT, "id": "fixture"}));
+            assert!(params.get("clientId").is_none(), "{method}");
+        }
+    }
+
+    #[test]
+    fn send_confirmations_require_a_positive_timestamp_and_no_error() {
+        assert_eq!(
+            confirmed_send_timestamp(&json!({"ok": {"ts": 12}})),
+            Some(12)
+        );
+        for reply in [
+            json!({"ok": null}),
+            json!({"ok": {}}),
+            json!({"ok": {"ts": 0}}),
+            json!({"ok": {"ts": -1}}),
+            json!({"error": "uncertain"}),
+            json!({"ok": {"ts": 12}, "error": "offline"}),
+            json!({"ok": {"ts": 12}, "error": null}),
+        ] {
+            assert_eq!(confirmed_send_timestamp(&reply), None, "{reply}");
+        }
+    }
+
+    #[test]
+    fn late_positive_acknowledgments_and_confirmations_recover_failed_sends_once() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.link = LinkStatus::Connected;
+
+        let message = json!({
+            "chat": CHAT, "id": "late-status", "kind": "text", "text": "fixture",
+            "ts": 99, "fromMe": true, "sender": "10000002@s.whatsapp.net",
+        });
+        worker
+            .response(
+                Request::Send(message.clone(), None),
+                &json!({"error": "uncertain"}),
+            )
+            .unwrap();
+        let first: Vec<_> = received.try_iter().collect();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|event| matches!(event, Event::Error(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            worker
+                .archive
+                .message(CHAT, "late-status")
+                .unwrap()
+                .unwrap()
+                .status,
+            Delivery::Failed
+        );
+
+        // A duplicate error reply changes nothing and does not repeat the toast.
+        worker
+            .response(Request::Send(message.clone(), None), &json!({"error": "uncertain"}))
+            .unwrap();
+        assert!(received.try_iter().next().is_none());
+
+        // A scoped status-only acknowledgment recovers the row exactly once.
+        let updates = persist_status(
+            &worker.archive,
+            &json!({"updates": [{"chat": CHAT, "id": "late-status", "status": 3}]}),
+        )
+        .unwrap();
+        assert!(matches!(
+            updates.as_slice(),
+            [Event::MessageUpdated(row), Event::ChatUpdated(_)]
+                if row.status == Delivery::Delivered && row.delivered_at.is_none()
+        ));
+        assert_eq!(
+            worker
+                .archive
+                .message(CHAT, "late-status")
+                .unwrap()
+                .unwrap()
+                .status,
+            Delivery::Delivered
+        );
+        assert!(
+            persist_status(
+                &worker.archive,
+                &json!({"updates": [{"chat": CHAT, "id": "late-status", "status": 3}]}),
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // A late duplicate error after recovery must not downgrade or toast.
+        worker
+            .response(Request::Send(message, None), &json!({"error": "uncertain"}))
+            .unwrap();
+        assert!(received.try_iter().next().is_none());
+        assert_eq!(
+            worker
+                .archive
+                .message(CHAT, "late-status")
+                .unwrap()
+                .unwrap()
+                .status,
+            Delivery::Delivered
+        );
+
+        let confirmed = json!({
+            "chat": CHAT, "id": "late-confirm", "kind": "text", "text": "fixture",
+            "ts": 99, "fromMe": true, "sender": "10000002@s.whatsapp.net",
+        });
+        worker
+            .response(
+                Request::Send(confirmed.clone(), None),
+                &json!({"error": "uncertain"}),
+            )
+            .unwrap();
+        let _: Vec<_> = received.try_iter().collect();
+        worker
+            .response(
+                Request::Send(confirmed.clone(), None),
+                &json!({"ok": {"ts": 123}}),
+            )
+            .unwrap();
+        let recovered: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            recovered.as_slice(),
+            [Event::MessageUpdated(row), Event::ChatUpdated(_)]
+                if row.status == Delivery::Sent && row.timestamp == 123
+        ));
+        assert!(!recovered.iter().any(|event| matches!(event, Event::Error(_))));
+        worker
+            .response(Request::Send(confirmed.clone(), None), &json!({"ok": {"ts": 123}}))
+            .unwrap();
+        assert!(received.try_iter().next().is_none());
+        worker
+            .response(Request::Send(confirmed, None), &json!({"error": "uncertain"}))
+            .unwrap();
+        assert!(received.try_iter().next().is_none());
+        assert_eq!(
+            worker
+                .archive
+                .message(CHAT, "late-confirm")
+                .unwrap()
+                .unwrap()
+                .status,
+            Delivery::Sent
+        );
+    }
+
+    #[test]
+    fn echoed_pending_send_fails_on_error_and_recovers_on_late_status() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.link = LinkStatus::Connected;
+        persist(
+            &worker.archive,
+            &json!({
+                "event": "messages", "origin": "live", "messages": [{
+                    "chat": CHAT, "id": "echo-pending", "kind": "text", "text": "fixture",
+                    "ts": 99, "fromMe": true, "sender": "10000002@s.whatsapp.net", "status": 1,
+                }],
+            }),
+        )
+        .unwrap();
+        let _: Vec<_> = received.try_iter().collect();
+        let message = json!({
+            "chat": CHAT, "id": "echo-pending", "kind": "text", "text": "fixture",
+            "ts": 99, "fromMe": true, "sender": "10000002@s.whatsapp.net",
+        });
+        worker
+            .response(Request::Send(message, None), &json!({"error": "uncertain"}))
+            .unwrap();
+        let transitioned: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            transitioned.as_slice(),
+            [Event::MessageUpdated(row), Event::ChatUpdated(_), Event::Error(_)]
+                if row.status == Delivery::Failed
+        ));
+        let updates = persist_status(
+            &worker.archive,
+            &json!({"updates": [{"chat": CHAT, "id": "echo-pending", "status": 2}]}),
+        )
+        .unwrap();
+        assert!(matches!(
+            updates.as_slice(),
+            [Event::MessageUpdated(row), Event::ChatUpdated(_)]
+                if row.status == Delivery::Sent
+        ));
+    }
+
+    #[test]
+    fn only_scoped_positive_acknowledgments_recover_failed_outgoing_rows() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live", "messages": [{
+                    "chat": CHAT, "id": "failed", "fromMe": true, "kind": "text",
+                    "text": "fixture", "ts": 10, "status": 0,
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            archive.message(CHAT, "failed").unwrap().unwrap().status,
+            Delivery::Failed
+        );
+        for invalid in [Delivery::None, Delivery::Pending, Delivery::Failed] {
+            assert!(!archive.recover_outgoing_status(CHAT, "failed", invalid).unwrap());
+        }
+        assert!(
+            !archive
+                .recover_outgoing_status("10000009@s.whatsapp.net", "failed", Delivery::Sent)
+                .unwrap()
+        );
+        assert!(!archive.recover_outgoing_status(CHAT, "missing", Delivery::Sent).unwrap());
+        assert_eq!(
+            archive.message(CHAT, "failed").unwrap().unwrap().status,
+            Delivery::Failed
+        );
+        assert!(archive.recover_outgoing_status(CHAT, "failed", Delivery::Read).unwrap());
+        assert_eq!(
+            archive.message(CHAT, "failed").unwrap().unwrap().status,
+            Delivery::Read
+        );
+        assert!(!archive.recover_outgoing_status(CHAT, "failed", Delivery::Delivered).unwrap());
+        assert_eq!(
+            archive.message(CHAT, "failed").unwrap().unwrap().status,
+            Delivery::Read
+        );
+    }
+
+    #[test]
+    fn mention_everyone_refusal_restores_the_text_draft_without_a_failed_row() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.link = LinkStatus::Connected;
+        let target = ReplyTarget::from("quoted-fixture");
+        let message = json!({"chat": CHAT, "id": "everyone", "text": "@all fixture", "ts": 99});
+        worker
+            .response(
+                Request::Send(message, Some(target.clone())),
+                &json!({"error": "mention everyone unavailable"}),
+            )
+            .unwrap();
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::SendRefused {
+                chat, quoting: Some(quote), unsent: Unsent::Text(text),
+                reason: Refusal::Unavailable, ..
+            }] if chat == CHAT && quote == &target && text == "@all fixture"
+        ));
+        assert!(worker.archive.message(CHAT, "everyone").unwrap().is_none());
     }
 
     #[test]
@@ -2632,6 +3197,10 @@ mod tests {
         if std::process::Command::new(&node).arg("--version").output().is_err() {
             return;
         }
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::proxy::configure("");
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("proof.mjs");
         std::fs::write(&script, r#"
@@ -2733,6 +3302,151 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
 
     #[tokio::test]
+    async fn startup_requires_matching_proxy_ack_before_replay_or_connect() {
+        let node = PathBuf::from(if cfg!(windows) { "node.exe" } else { "node" });
+        if std::process::Command::new(&node).arg("--version").output().is_err() {
+            return;
+        }
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetPreview;
+        impl Drop for ResetPreview {
+            fn drop(&mut self) {
+                crate::proxy::configure("");
+            }
+        }
+        let _reset = ResetPreview;
+        crate::proxy::configure("http://proxy.invalid:8080");
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("proxy.mjs");
+        std::fs::write(&script, r#"
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+const data = process.argv[2];
+const mode = basename(data);
+const owner = '10000002@s.whatsapp.net';
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  appendFileSync(join(data, 'requests'), JSON.stringify({
+    method, seq: params?.seq ?? null, proxy: params?.proxy ?? null,
+  }) + '\n');
+  let ok = null;
+  if (method === 'hello') {
+    emit({ event: 'messages', seq: 1, origin: 'history', messages: [{
+      chat: '10000001@s.whatsapp.net', id: 'replay-fixture', fromMe: false,
+      ts: 10, kind: 'text', text: 'Synthetic replay', status: 2,
+    }] });
+    if (mode === 'error') {
+      emit({ id, error: 'Preview proxy refused.' });
+      return;
+    }
+    ok = { protocol: 1, store: 'fixture-store', lockedChats: [], account: [owner] };
+    if (mode === 'match') ok.proxy = 'http-connect-v1';
+    if (mode === 'wrong') ok.proxy = 'http-connect-v2';
+  } else if (method === 'connect') {
+    emit({ event: 'connection', state: 'open', user: { id: owner } });
+  } else if (method === 'shutdown') {
+    emit({ id, ok: null });
+    process.exit(0);
+    return;
+  }
+  emit({ id, ok });
+});
+"#).unwrap();
+
+        for (mode, allowed) in [
+            ("match", true),
+            ("missing", false),
+            ("wrong", false),
+            ("error", false),
+        ] {
+            let data = temp.path().join(mode);
+            std::fs::create_dir(&data).unwrap();
+            let config = Config {
+                node: node.clone(),
+                script: script.clone(),
+                data: data.clone(),
+            };
+            let (events, received) = std::sync::mpsc::channel();
+            let ui = Ui {
+                events,
+                waker: Waker::default(),
+            };
+            let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+            let owner = "10000002@s.whatsapp.net";
+            worker.archive.set_meta(STORE_KEY, "fixture-store").unwrap();
+            assert!(worker.set_account(owner).unwrap());
+            worker.archive.ensure_chat(CHAT, "Saved").unwrap();
+            let (send, mut commands) = mpsc::unbounded_channel();
+            let drive = async {
+                loop {
+                    for event in received.try_iter() {
+                        match event {
+                            Event::Link(status @ (LinkStatus::Connected | LinkStatus::Failed(_))) => {
+                                send.send(Command::Shutdown).unwrap();
+                                return status;
+                            }
+                            _ => {}
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (action, seen) = timeout(Duration::from_secs(12), async {
+                tokio::join!(worker.run(&config, &mut commands), drive)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(action.unwrap(), Action::Stop));
+            if allowed {
+                assert_eq!(seen, LinkStatus::Connected, "{mode}");
+            } else {
+                assert!(
+                    matches!(&seen, LinkStatus::Failed(reason) if reason.contains("preview proxy")),
+                    "{mode}: {seen:?}"
+                );
+            }
+            let requests: Vec<Value> = std::fs::read_to_string(data.join("requests"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let hello = requests
+                .iter()
+                .find(|row| row.get("method").and_then(Value::as_str) == Some("hello"))
+                .unwrap();
+            assert_eq!(
+                hello["proxy"],
+                json!({ "mode": "http-connect-v1", "endpoint": "http://proxy.invalid:8080" }),
+                "{mode}"
+            );
+            assert_eq!(
+                requests.iter().any(|row| {
+                    row.get("method").and_then(Value::as_str) == Some("connect")
+                }),
+                allowed,
+                "{mode}"
+            );
+            assert_eq!(
+                requests.iter().any(|row| {
+                    row.get("method").and_then(Value::as_str) == Some("ack")
+                        && row.get("seq").and_then(Value::as_u64) == Some(1)
+                }),
+                allowed,
+                "{mode}"
+            );
+            assert_eq!(
+                worker.archive.message(CHAT, "replay-fixture").unwrap().is_some(),
+                allowed,
+                "{mode}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn subprocess_replays_before_hello_sends_text_and_shuts_down_cleanly() {
         let node = PathBuf::from(if cfg!(windows) { "node.exe" } else { "node" });
         if std::process::Command::new(&node)
@@ -2742,6 +3456,10 @@ createInterface({ input: process.stdin }).on('line', line => {
         {
             return; // This synthetic subprocess requires a JS runtime on PATH.
         }
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::proxy::configure("");
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("fixture.mjs");
         std::fs::write(
@@ -2770,7 +3488,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     }] });
   } else if (method === 'send') {
     if (!params.id.startsWith('3EB0') || params.chat !== '10000001@s.whatsapp.net' ||
-        params.text !== 'Synthetic outbound') throw new Error('unexpected send');
+        params.text !== 'Synthetic outbound' || params.clientId !== params.id) throw new Error('unexpected send');
     ok = { ts: 11 };
   } else if (method === 'shutdown') {
     if (acknowledged) writeFileSync(join(process.argv[2], 'stopped'), 'ok');
@@ -2839,5 +3557,32 @@ createInterface({ input: process.stdin }).on('line', line => {
             std::fs::read_to_string(temp.path().join("stopped")).unwrap(),
             "ok"
         );
+    }
+
+    #[test]
+    fn fresh_link_without_device_store_resets_call_log_state() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.archive.set_meta(ACCOUNT_KEY, CHAT).unwrap();
+        persist(&worker.archive, &json!({
+            "event": "callHistory", "backfill": false,
+            "entries": [{"id": "CALLRESET", "chat": "10000003@s.whatsapp.net",
+                "source": "message", "ts": 100, "fromMe": false, "outcome": "answered"}],
+        })).unwrap();
+        worker.archive.clear_call_log(100).unwrap();
+        assert!(worker.archive.call_log(10).unwrap().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let mut dirs = crate::paths::AppDirs::under(&dir.path().join("p")).as_account();
+        dirs.ensure().unwrap();
+        worker.dirs = Some(dirs.clone());
+        worker.fresh_call_log_reset().unwrap();
+        assert_eq!(worker.archive.call_log(10).unwrap().len(), 1);
+        assert!(worker.archive.meta("call_log_cleared_through").unwrap().is_none());
+
+        worker.archive.clear_call_log(100).unwrap();
+        std::fs::write(dirs.session_db(), b"linked").unwrap();
+        worker.fresh_call_log_reset().unwrap();
+        assert!(worker.archive.call_log(10).unwrap().is_empty());
     }
 }

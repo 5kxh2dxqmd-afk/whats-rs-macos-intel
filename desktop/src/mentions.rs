@@ -1,9 +1,8 @@
 //! Mentioning everyone in a group, and spelling out mentions in forwards.
 //!
-//! The message body keeps the visible token `@all`. A localized word, such
-//! as `@todos`, is only a way to type it: the composer rewrites that word to
-//! `@all` when the sender is allowed to mention everyone. Bit 1 of
-//! `ContextInfo.non_jid_mentions` is what notifies the group. The stored
+//! The message body keeps the visible token `@all`. Localized words, such as
+//! `@todos`, find the composer suggestion; only selecting it adds the
+//! notification. Bit 1 of `ContextInfo.non_jid_mentions` notifies the group. The stored
 //! mention id is [`ALL_ID`], which is not a JID.
 
 use crate::i18n::{self, Locale};
@@ -73,8 +72,7 @@ pub fn without_flag(bits: Option<u32>) -> Option<u32> {
 
 /// One-word alias for the interface language. English is `all`.
 ///
-/// A translation with a space, or an empty one, is ignored: the composer
-/// would otherwise rewrite ordinary words.
+/// A translation with a space, or an empty one, falls back to `all`.
 pub fn everyone_alias(locale: Locale) -> String {
     // Translators: one word, no spaces. The word after @ that mentions everyone.
     let alias = i18n::pgettext(locale, "mention", "all");
@@ -93,35 +91,27 @@ pub fn has_everyone_token(text: &str) -> bool {
         .any(|at| everyone_token_end(text, at).is_some())
 }
 
-/// End byte of an `@all` token whose `@` is at `at`.
-pub fn everyone_token_end(text: &str, at: usize) -> Option<usize> {
-    token_end(text, at, ALL_USER, false)
+/// Whether a selected token is still at its original (edited) byte offset
+/// and is not part of a link or address.
+pub fn everyone_token_at(text: &str, at: usize) -> bool {
+    everyone_token_end(text, at).is_some() && mention_starts(text).contains(&at)
 }
 
-/// Rewrites each bounded localized alias to `@all`.
-///
-/// The alias match ignores case (`@Todos` becomes `@all`). The English alias
-/// does not rewrite `@ALL`: only the exact wire token counts. Returns whether
-/// a real `@all` token is present afterwards.
-pub fn rewrite_alias(text: &mut String, alias: &str) -> bool {
-    let alias = alias.trim();
-    if !alias.is_empty()
-        && !alias.eq_ignore_ascii_case(ALL_USER)
-        && !alias.chars().any(char::is_whitespace)
-    {
-        let mut out = String::with_capacity(text.len());
-        let mut copied = 0;
-        for at in mention_starts(text) {
-            if let Some(end) = token_end(text, at, alias, true) {
-                out.push_str(&text[copied..at]);
-                out.push_str("@all");
-                copied = end;
-            }
-        }
-        out.push_str(&text[copied..]);
-        *text = out;
+/// Visible username for an outgoing mention ID, including the non-JID sentinel.
+pub fn outgoing_user(id: &str) -> Option<&str> {
+    if id == ALL_ID {
+        return Some(ALL_USER);
     }
-    has_everyone_token(text)
+    id.split_once('@').map(|(user, _)| user)
+}
+
+/// End byte of an `@all` token whose `@` is at `at`.
+pub fn everyone_token_end(text: &str, at: usize) -> Option<usize> {
+    if !text.get(at..)?.starts_with("@all") || !boundary_before(text, at) {
+        return None;
+    }
+    let end = at + 1 + ALL_USER.len();
+    boundary_after(text, end).then_some(end)
 }
 
 /// Whether the composer query should offer everyone.
@@ -208,22 +198,6 @@ fn outside_links(text: &str, may_start: impl Fn(usize) -> bool) -> Vec<usize> {
     starts
 }
 
-fn token_end(text: &str, at: usize, token: &str, ignore_case: bool) -> Option<usize> {
-    if !text.get(at..)?.starts_with('@') || !boundary_before(text, at) {
-        return None;
-    }
-    let rest = text.get(at + 1..)?;
-    let len = if ignore_case {
-        starts_with_ignore_case(rest, token)?
-    } else if rest.starts_with(token) {
-        token.len()
-    } else {
-        return None;
-    };
-    let end = at + 1 + len;
-    boundary_after(text, end).then_some(end)
-}
-
 /// Characters that keep an `@` from starting a mention, matching the wire
 /// rule: ASCII letters and digits, plus `_ @ . + -`.
 fn boundary_before(text: &str, at: usize) -> bool {
@@ -240,23 +214,6 @@ fn boundary_after(text: &str, end: usize) -> bool {
         .chars()
         .next()
         .is_none_or(|next| next != '_' && !next.is_alphanumeric())
-}
-
-fn starts_with_ignore_case(text: &str, alias: &str) -> Option<usize> {
-    let mut chars = text.chars();
-    let mut bytes = 0;
-    for expected in alias.chars() {
-        let found = chars.next()?;
-        if !same_letter(expected, found) {
-            return None;
-        }
-        bytes += found.len_utf8();
-    }
-    Some(bytes)
-}
-
-fn same_letter(left: char, right: char) -> bool {
-    left == right || left.to_lowercase().eq(right.to_lowercase())
 }
 
 #[cfg(test)]
@@ -311,10 +268,10 @@ mod tests {
             "www.example.com/a,@all",
         ] {
             assert!(!has_everyone_token(address), "{address}");
-            let mut text = address.replace("@all", "@todos");
-            let typed = text.clone();
-            assert!(!rewrite_alias(&mut text, "todos"), "{address}");
-            assert_eq!(text, typed);
+            assert!(
+                !everyone_token_at(address, address.find('@').unwrap()),
+                "{address}"
+            );
         }
         // An address beside the mention does not take it away.
         for text in [
@@ -327,9 +284,6 @@ mod tests {
         ] {
             assert!(has_everyone_token(text), "{text}");
         }
-        let mut text = "@todos https://example.com/@todos (@todos)".to_owned();
-        assert!(rewrite_alias(&mut text, "todos"));
-        assert_eq!(text, "@all https://example.com/@todos (@all)");
         let names = [("100000000001".to_owned(), "Ada".to_owned())];
         assert_eq!(
             spell_out("@100000000001 https://example.com/@100000000001", &names),
@@ -338,18 +292,10 @@ mod tests {
     }
 
     #[test]
-    fn a_localized_alias_becomes_the_wire_token() {
-        let mut text = "oi @todos e @Todos, nao mail@todos.com nem @todosX".to_owned();
-        assert!(rewrite_alias(&mut text, "todos"));
-        assert_eq!(text, "oi @all e @all, nao mail@todos.com nem @todosX");
-
-        let mut english = "@ALL stays, and so does @todos".to_owned();
-        assert!(!rewrite_alias(&mut english, "all"));
-        assert_eq!(english, "@ALL stays, and so does @todos");
-
-        let mut already = "ping @all".to_owned();
-        assert!(rewrite_alias(&mut already, "todos"));
-        assert_eq!(already, "ping @all");
+    fn a_plain_token_elsewhere_does_not_validate_a_selected_address() {
+        let text = "https://example.com/@all @all";
+        assert!(!everyone_token_at(text, text.find('@').unwrap()));
+        assert!(everyone_token_at(text, text.rfind('@').unwrap()));
     }
 
     #[test]

@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Archive, Bridge, Command, Event, Request, Worker, baileys_mapping, message_id, now};
+use super::{
+    Archive, Bridge, Command, Event, Request, Worker, baileys_mapping, confirmed_send_timestamp,
+    message_id, now,
+};
 use crate::archive::Result;
 use crate::backend::{Refusal, Unsent};
 use crate::i18n::gettext;
@@ -245,6 +248,7 @@ fn send_location(
 
 pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> Result<()> {
     let ok = value.get("ok");
+    let sent_at = confirmed_send_timestamp(value);
     match pending {
         Pending::Create(mut row) => {
             let chat = row["chat"].as_str().unwrap_or_default().to_owned();
@@ -256,13 +260,13 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
                         Delivery::Sent | Delivery::Delivered | Delivery::Read | Delivery::Played
                     )
             });
-            if ok.is_some() {
-                stamp(&mut row, ok);
+            if let Some(ts) = sent_at {
+                row["ts"] = json!(ts);
                 w.finish_send(row, true)?;
             }
             w.ui.emit(Event::PollCreated {
                 chat,
-                error: (ok.is_none() && !seen).then(|| {
+                error: (sent_at.is_none() && !seen).then(|| {
                     gettext(w.locale, "Could not send the poll. Please try again.").into_owned()
                 }),
             });
@@ -293,18 +297,14 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
             }
         }
         Pending::Location(mut row) => {
-            stamp(&mut row, ok);
-            w.finish_send(row, ok.is_some())?;
+            if let Some(ts) = sent_at {
+                row["ts"] = json!(ts);
+            }
+            w.finish_send(row, sent_at.is_some())?;
         }
         Pending::History { chat, serial } => history_response(w, chat, serial, value),
     }
     Ok(())
-}
-
-fn stamp(row: &mut Value, ok: Option<&Value>) {
-    if let Some(ts) = ok.and_then(|ok| ok["ts"].as_i64()).filter(|ts| *ts > 0) {
-        row["ts"] = json!(ts);
-    }
 }
 
 fn indexes(value: &Value) -> Option<Vec<usize>> {

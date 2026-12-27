@@ -18,6 +18,10 @@ export interface SendAttempt {
   ts: number;
   state: 'pending' | 'confirmed' | 'refused';
   error: string | null;
+  /** Poll message secret / other opaque per-attempt data, never resent as content. */
+  secret: string | null;
+  /** Non-resendable delivery metadata (for example a Status Story snapshot). */
+  result: string | null;
 }
 
 /**
@@ -39,6 +43,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS raw (chat TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS raw_id ON raw (id);
       CREATE INDEX IF NOT EXISTS raw_ts ON raw (chat, ts);
+      CREATE TABLE IF NOT EXISTS raw_stars (chat TEXT NOT NULL, id TEXT NOT NULL, starred INTEGER NOT NULL, PRIMARY KEY(chat,id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS cleared_messages (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chat,id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS deadlines (chat TEXT NOT NULL, id TEXT NOT NULL, due INTEGER NOT NULL, PRIMARY KEY(chat,id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS deadlines_due ON deadlines(due);
       CREATE TABLE IF NOT EXISTS expired_messages (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chat,id)) WITHOUT ROWID;
@@ -49,6 +55,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS alias (lid TEXT PRIMARY KEY, pn TEXT NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS blocked_quotes (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS chat_locks (chat TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS favorite_chats (
+        account TEXT PRIMARY KEY, ids TEXT NOT NULL, usable INTEGER NOT NULL
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS motion_children (
         chat TEXT NOT NULL, child TEXT NOT NULL, parent TEXT NOT NULL, body BLOB NOT NULL,
         PRIMARY KEY (chat, child)
@@ -63,8 +72,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS send_attempts (
         account TEXT NOT NULL, chat TEXT NOT NULL, client_id TEXT NOT NULL, wire_id TEXT NOT NULL,
         fingerprint TEXT NOT NULL, ts INTEGER NOT NULL, state TEXT NOT NULL, error TEXT,
+        secret TEXT, result TEXT,
         PRIMARY KEY (account, chat, client_id), UNIQUE (account, chat, wire_id)
       ) WITHOUT ROWID;`);
+    // Existing stores opened by an earlier bridge keep their attempts.
+    const attemptColumns = new Set((this.#db.prepare('PRAGMA table_info(send_attempts)').all() as { name: string }[]).map(row => row.name));
+    if (!attemptColumns.has('secret')) this.#db.exec('ALTER TABLE send_attempts ADD COLUMN secret TEXT');
+    if (!attemptColumns.has('result')) this.#db.exec('ALTER TABLE send_attempts ADD COLUMN result TEXT');
     if (!this.#db.prepare('SELECT id FROM identity').get()) this.#db.prepare('INSERT INTO identity VALUES (?)').run(randomUUID());
     this.id = (this.#db.prepare('SELECT id FROM identity').get() as { id: string }).id;
     const p = (sql: string) => this.#db.prepare(sql);
@@ -121,24 +135,39 @@ export class Store {
 
   /** Keep only the identity, request digest and delivery evidence, never a resendable payload. */
   sendAttempt(account: string, chat: string, value: string, key: 'client_id' | 'wire_id' = 'client_id'): SendAttempt | undefined {
-    const query = this.#db.prepare(`SELECT account, chat, client_id AS clientId, wire_id AS id, fingerprint, ts, state, error
-      FROM send_attempts WHERE (account = ? OR account IN (SELECT lid FROM alias WHERE pn = ?))
-      AND (chat = ? OR chat IN (SELECT lid FROM alias WHERE pn = ?)) AND ${key} = ?
+    const query = this.#db.prepare(`SELECT account, chat, client_id AS clientId, wire_id AS id, fingerprint, ts, state, error, secret, result
+      FROM send_attempts WHERE (account = ? OR account IN (SELECT lid FROM alias WHERE pn = ?) OR account IN (SELECT pn FROM alias WHERE lid = ?))
+      AND (chat = ? OR chat IN (SELECT lid FROM alias WHERE pn = ?) OR chat IN (SELECT pn FROM alias WHERE lid = ?)) AND ${key} = ?
       ORDER BY (account = ?) DESC, (chat = ?) DESC LIMIT 1`);
-    return query.get(account, account, chat, chat, value, account, chat) as SendAttempt | undefined;
+    return query.get(account, account, account, chat, chat, chat, value, account, chat) as SendAttempt | undefined;
   }
 
   /** Commit before the socket can write. An interrupted pending attempt is never sent again. */
-  beginSend(account: string, chat: string, clientId: string, id: string, fingerprint: string, ts: number): { attempt: SendAttempt; started: boolean } {
+  beginSend(
+    account: string,
+    chat: string,
+    clientId: string,
+    id: string,
+    fingerprint: string,
+    ts: number,
+    extra: { secret?: string | null; result?: string | null } = {},
+  ): { attempt: SendAttempt; started: boolean } {
     return this.transaction(() => {
       const existing = this.sendAttempt(account, chat, clientId) ?? this.sendAttempt(account, chat, id, 'wire_id');
       if (existing) {
         if (existing.clientId !== clientId || existing.fingerprint !== fingerprint) throw new Error('Client message ID already used');
         return { attempt: existing, started: false };
       }
-      this.#db.prepare(`INSERT INTO send_attempts VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL)`)
-        .run(account, chat, clientId, id, fingerprint, ts);
-      return { attempt: { account, chat, clientId, id, fingerprint, ts, state: 'pending', error: null }, started: true };
+      const secret = extra.secret ?? null;
+      const result = extra.result ?? null;
+      this.#db.prepare(`INSERT INTO send_attempts
+        (account, chat, client_id, wire_id, fingerprint, ts, state, error, secret, result)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`)
+        .run(account, chat, clientId, id, fingerprint, ts, secret, result);
+      return {
+        attempt: { account, chat, clientId, id, fingerprint, ts, state: 'pending', error: null, secret, result },
+        started: true,
+      };
     });
   }
 
@@ -174,6 +203,43 @@ export class Store {
     return rows.map(row => row.chat);
   }
 
+  /** An interrupted bridge may have advanced app-state before saving the corresponding event. */
+  beginFavoriteSession() {
+    this.transaction(() => {
+      if (this.isDone('favorites-session-open')) {
+        this.#db.exec('UPDATE favorite_chats SET usable = 0');
+      }
+      this.setDone('favorites-session-open');
+    });
+  }
+
+  endFavoriteSession() {
+    this.#db.prepare('DELETE FROM done WHERE task = ?').run('favorites-session-open');
+  }
+
+  hasFavoriteSnapshots(): boolean {
+    return !!this.#db.prepare('SELECT 1 FROM favorite_chats LIMIT 1').get();
+  }
+
+  chatFavorites(account: string): string[] | undefined {
+    const row = this.#db.prepare('SELECT ids FROM favorite_chats WHERE account = ? AND usable = 1')
+      .get(account) as { ids: string } | undefined;
+    return row && JSON.parse(row.ids);
+  }
+
+  invalidateChatFavorites(account: string) {
+    this.#db.prepare('UPDATE favorite_chats SET usable = 0 WHERE account = ?').run(account);
+  }
+
+  saveChatFavorites(account: string, ids: string[]) {
+    this.transaction(() => {
+      this.#db.prepare(`INSERT INTO favorite_chats VALUES (?, ?, 1)
+        ON CONFLICT(account) DO UPDATE SET ids = excluded.ids, usable = 1`)
+        .run(account, JSON.stringify(ids));
+      this.push({ event: 'favoriteChats', account, ids });
+    });
+  }
+
   /** Unconfirmed events after `seq`, a page at a time. */
   pending(after: number): (DurableEvent & { seq: number })[] {
     const now = Math.floor(Date.now() / 1000);
@@ -192,6 +258,32 @@ export class Store {
   }
 
   putRaw(chat: string, id: string, ts: number, body: Uint8Array) { this.#putRaw.run(chat, id, ts, body) }
+  /** Seed verified imported history without overwriting existing raw or changing any other table. */
+  seedRaw(rows: readonly { chat: string; id: string; ts: number; body: Uint8Array }[]): { inserted: number; skipped: number } {
+    if (!rows.length) return { inserted: 0, skipped: 0 };
+    const insert = this.#db.prepare('INSERT OR IGNORE INTO raw (chat, id, ts, body) VALUES (?, ?, ?, ?)');
+    return this.transaction(() => {
+      let inserted = 0;
+      for (const row of rows) inserted += Number(insert.run(row.chat, row.id, row.ts, row.body).changes);
+      return { inserted, skipped: rows.length - inserted };
+    });
+  }
+  setRawStar(chat: string, id: string, starred: boolean) {
+    this.#db.prepare('INSERT INTO raw_stars VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET starred = excluded.starred')
+      .run(chat, id, Number(starred));
+  }
+  rawStar(chat: string, id: string): boolean | undefined {
+    const row = this.#db.prepare('SELECT starred FROM raw_stars WHERE chat=? AND id=?').get(chat, id);
+    return row && row.starred === 1;
+  }
+  isCleared(chat: string, id: string): boolean {
+    return !!this.#db.prepare('SELECT 1 FROM cleared_messages WHERE chat=? AND id=?').get(chat, id);
+  }
+  clearMessage(chat: string, id: string) {
+    this.#db.prepare('INSERT OR IGNORE INTO cleared_messages VALUES (?, ?)').run(chat, id);
+    this.#db.prepare('DELETE FROM raw_stars WHERE chat=? AND id=?').run(chat, id);
+    this.dropMessage(chat, id);
+  }
   scheduleExpiry(chat: string, id: string, due: number) {
     this.#db.prepare('INSERT INTO deadlines VALUES (?,?,?) ON CONFLICT DO UPDATE SET due=min(due,excluded.due)').run(chat,id,due);
   }
@@ -302,6 +394,7 @@ export class Store {
     this.#db.prepare('DELETE FROM blocked_quotes WHERE chat = ?').run(chat);
     this.#db.prepare('DELETE FROM poll_votes WHERE chat = ?').run(chat);
     this.#db.prepare('DELETE FROM deadlines WHERE chat = ?').run(chat);
+    this.#db.prepare('DELETE FROM raw_stars WHERE chat = ?').run(chat);
     this.#db.prepare('DELETE FROM raw WHERE chat = ?').run(chat);
   }
 
@@ -326,6 +419,12 @@ export class Store {
       const moved = Number(this.#putAlias.run(lid, pn).changes) > 0;
       if (moved) {
         for (const table of ['raw', 'expiry', 'blocked_quotes']) this.#db.prepare(`UPDATE OR REPLACE ${table} SET chat = ? WHERE chat = ?`).run(pn, lid);
+        this.#db.prepare(`INSERT INTO raw_stars SELECT ?,id,starred FROM raw_stars WHERE chat=?
+          ON CONFLICT DO UPDATE SET starred=max(starred,excluded.starred)`).run(pn, lid);
+        this.#db.prepare('DELETE FROM raw_stars WHERE chat=?').run(lid);
+        this.#db.prepare('INSERT OR IGNORE INTO cleared_messages SELECT ?,id FROM cleared_messages WHERE chat=?').run(pn, lid);
+        this.#db.prepare('DELETE FROM cleared_messages WHERE chat=?').run(lid);
+        this.#db.prepare('DELETE FROM raw WHERE chat=? AND id IN (SELECT id FROM cleared_messages WHERE chat=?)').run(pn, pn);
         this.#db.prepare(`INSERT INTO deadlines SELECT ?, id, due FROM deadlines WHERE chat=?
           ON CONFLICT DO UPDATE SET due=min(due,excluded.due)`).run(pn, lid);
         this.#db.prepare('DELETE FROM deadlines WHERE chat=?').run(lid);
@@ -350,6 +449,6 @@ export class Store {
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM expired_messages; DELETE FROM blocked_quotes; DELETE FROM poll_votes; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done; DELETE FROM chat_locks; DELETE FROM send_attempts; DELETE FROM motion_children; DELETE FROM motion_removed;') }
+  wipe() { this.#db.exec("DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM expired_messages; DELETE FROM blocked_quotes; DELETE FROM poll_votes; DELETE FROM raw; DELETE FROM raw_stars; DELETE FROM cleared_messages; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done WHERE task <> 'favorites-session-open'; DELETE FROM chat_locks; DELETE FROM favorite_chats; DELETE FROM send_attempts; DELETE FROM motion_children; DELETE FROM motion_removed;") }
   close() { this.#db.close() }
 }

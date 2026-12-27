@@ -92,7 +92,7 @@ pub(super) fn command(
                 _ => photo_error(w),
             }
         }
-        Command::FetchAvatar { id, full, .. } => fetch_avatar(bridge, id, full),
+        Command::FetchAvatar { id, full, .. } => fetch_avatar(w, bridge, id, full),
         Command::CreateGroup {
             request,
             subject,
@@ -170,7 +170,13 @@ fn fetch_account(bridge: &mut Bridge) {
     );
 }
 
-fn fetch_avatar(bridge: &mut Bridge, id: String, full: bool) {
+fn fetch_avatar(w: &Worker<'_>, bridge: &mut Bridge, id: String, full: bool) {
+    // A preview proxy refuses profile photo downloads; do not even ask the
+    // bridge for a path that would only be refused.
+    if !profile_photos_allowed() {
+        avatar(w, id, full, None, false);
+        return;
+    }
     // The bridge deduplicates thumbnails and manages its own TTL. The v1
     // profilePhoto request has no forced refresh flag.
     if bridge.pending.values().any(|(request, _)| {
@@ -186,6 +192,10 @@ fn fetch_avatar(bridge: &mut Bridge, id: String, full: bool) {
         json!({ "chat": id }),
         Request::Profile(Box::new(Pending::Avatar { id, full })),
     );
+}
+
+fn profile_photos_allowed() -> bool {
+    !crate::proxy::preview_proxy_blocks_direct()
 }
 
 /// At link-open, publish cached identity before asking for the current About.
@@ -219,7 +229,7 @@ pub(super) fn photo_changed(w: &Worker<'_>, bridge: &mut Bridge, value: &Value) 
     if removed {
         avatar(w, id, false, None, false);
     } else {
-        fetch_avatar(bridge, id, false);
+        fetch_avatar(w, bridge, id, false);
     }
 }
 
@@ -741,5 +751,24 @@ mod tests {
         response(&mut w, pending, &json!({ "error": "interrupted" })).unwrap();
         assert!(!path.exists());
         assert!(matches!(received.try_recv().unwrap(), Event::Error(_)));
+    }
+
+    #[test]
+    fn proxy_mode_refuses_profile_photo_lookups() {
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetPreview;
+        impl Drop for ResetPreview {
+            fn drop(&mut self) {
+                crate::proxy::configure("");
+            }
+        }
+        let _reset = ResetPreview;
+        assert!(profile_photos_allowed());
+        crate::proxy::configure("http://proxy.invalid:8080");
+        assert!(!profile_photos_allowed());
+        crate::proxy::block_preview_proxy();
+        assert!(!profile_photos_allowed());
     }
 }

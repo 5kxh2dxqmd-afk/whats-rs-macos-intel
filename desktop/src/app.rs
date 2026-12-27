@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 
 use crate::account::Account;
 use crate::audio::{Player, Recorder};
-use crate::backend::{Backend, Command, Event, LinkStatus, Refusal, Unsent, Waker};
+use crate::backend::{
+    Backend, Command, CommunitySubgroupStatus, Event, LinkStatus, Refusal, Unsent, Waker,
+};
 use crate::i18n::Locale;
 use crate::image_preview::PreviewState;
 use crate::model::{
-    AccountId, Action, Chat, ChatFilter, ChatId, ChatMedia, Contact, Content, Delivery, Dialog,
-    Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState, Message, Page, PickerTab, Scroll,
-    SidebarDisplayMode, StickerPack, StickerShelf, Toast, ToastKind,
+    AccountId, Action, Chat, ChatFilter, ChatId, ChatMedia, CommunitySubgroupDialog, Contact,
+    Content, Delivery, Dialog, Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState,
+    Message, Page, PickerTab, Scroll, SidebarDisplayMode, StickerPack, StickerShelf, Toast,
+    ToastKind,
 };
 use crate::nav::{History, Location};
 use crate::paths::AppDirs;
@@ -755,6 +758,7 @@ pub struct App {
     /// The request the panel is waiting for; an earlier one's answer is
     /// ignored.
     info_media_request: u64,
+    community_subgroup_request: u64,
     /// Whether the worker could not make the listing asked for last.
     pub info_media_failed: bool,
     /// The shown group's members and the current search's matching rows.
@@ -774,6 +778,7 @@ pub struct App {
     pub locked_folder: bool,
     /// The verifier authenticated for this window session, never the code.
     chat_lock_session: Option<String>,
+    dak_import: Option<crate::backend::DakImportRequest>,
     /// A removed or replaced row does not make stale notifications and media
     /// actions safe. Keep the last positive evidence for this linked account.
     known_chat_locks: HashMap<AccountId, HashSet<ChatId>>,
@@ -1006,6 +1011,7 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// Absent while checking, or the result of preparing the local clear.
     pub(crate) local_clear: Option<Option<crate::backend::LocalClearBoundary>>,
+    pub(crate) synced_clear_available: bool,
     local_clear_sequence: u64,
     /// Places visited in this window, for the mouse's back and forward
     /// buttons. Cleared when the account on screen changes.
@@ -1502,9 +1508,87 @@ impl App {
 pub struct ComposerMention {
     id: String,
     name: String,
+    everyone_at: Option<usize>,
+}
+
+fn selected_everyone(text: &str, mentions: &[ComposerMention]) -> bool {
+    mentions.iter().any(|mention| {
+        mention
+            .everyone_at
+            .is_some_and(|at| crate::mentions::everyone_token_at(text, at))
+    })
+}
+
+struct ComposerBuffer<'a> {
+    text: &'a mut String,
+    mentions: &'a mut Vec<ComposerMention>,
+}
+
+impl ComposerBuffer<'_> {
+    fn replace(&mut self, range: std::ops::Range<usize>, text: &str) {
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        let token_len = 1 + crate::mentions::ALL_USER.len();
+        self.mentions.retain_mut(|mention| {
+            let Some(at) = &mut mention.everyone_at else {
+                return true;
+            };
+            if range.end <= *at {
+                *at = *at - range.len() + text.len();
+                true
+            } else {
+                // A change inside the token consumes the selection. Pasting
+                // or undoing its text does not grant a notification again.
+                range.start >= *at + token_len
+            }
+        });
+        self.text.replace_range(range, text);
+    }
+}
+
+impl egui::TextBuffer for ComposerBuffer<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        let bytes = composer_char_bytes(self.text, at.0, at.0);
+        self.replace(bytes, text);
+        text.chars().count()
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        let bytes = composer_char_bytes(self.text, range.start.0, range.end.0);
+        self.replace(bytes, "");
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<ComposerBuffer<'static>>()
+    }
 }
 
 impl Pending {
+    fn supports_everyone_caption(&self) -> bool {
+        match self {
+            Self::Picture { .. } => true,
+            Self::Document(_) => false,
+            Self::File(path) => path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    matches!(
+                        extension.to_ascii_lowercase().as_str(),
+                        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" | "mp4" | "gif"
+                    )
+                }),
+        }
+    }
+
     /// Whether the composer can preview the file as an image.
     pub fn is_picture_file(path: &std::path::Path) -> bool {
         mime_guess2::from_path(path)
@@ -1760,7 +1844,7 @@ impl App {
     pub(crate) fn preview_has_proxy_environment() -> bool {
         // Preview cannot honor these routes. Even a malformed value must not
         // turn an attempted proxy configuration into a direct connection.
-        [
+        let proxy_variable = [
             "ALL_PROXY",
             "all_proxy",
             "HTTPS_PROXY",
@@ -1772,7 +1856,15 @@ impl App {
         .any(|name| {
             std::env::var_os(name)
                 .is_some_and(|value| value.to_str().is_none_or(|text| !text.trim().is_empty()))
-        })
+        });
+        let node_env_proxy = std::env::var_os("NODE_USE_ENV_PROXY").is_some_and(|value| {
+            value.to_str().is_none_or(|text| {
+                let text = text.trim();
+                !text.is_empty()
+                    && !matches!(text.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+            })
+        });
+        proxy_variable || node_env_proxy
     }
 
     pub fn new(
@@ -1803,7 +1895,14 @@ impl App {
             .unwrap_or(0)
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
-        app.block_preview_proxy_startup(Self::preview_has_proxy_environment());
+        let environment_proxy = Self::preview_has_proxy_environment();
+        if environment_proxy {
+            crate::proxy::configure("");
+            crate::proxy::block_preview_proxy();
+        } else {
+            crate::proxy::configure(&app.settings.proxy);
+        }
+        app.block_preview_proxy_startup(environment_proxy);
         if !app.preview_proxy_startup_blocked {
             app.clear_stale_call_proxy();
         }
@@ -1871,19 +1970,21 @@ impl App {
     }
 
     fn block_preview_proxy_startup(&mut self, environment_proxy: bool) {
-        if self.settings.proxy.is_empty() && !environment_proxy {
+        let unsupported_saved = !self.settings.proxy.trim().is_empty()
+            && crate::proxy::preview_proxy_from_setting(&self.settings.proxy).is_err();
+        if !environment_proxy && !unsupported_saved {
             return;
         }
         self.preview_proxy_startup_blocked = true;
         let message = if environment_proxy {
             crate::i18n::gettext(
                 self.locale,
-                "This preview cannot use a WhatsApp proxy. Clear any saved proxy in Settings, unset ALL_PROXY, HTTPS_PROXY, and HTTP_PROXY (including lowercase), and restart to connect directly.",
+                "This preview cannot use a proxy from the environment. Clear any saved proxy in Settings, unset ALL_PROXY, HTTPS_PROXY, and HTTP_PROXY (including lowercase), and restart to connect directly.",
             )
         } else {
             crate::i18n::gettext(
                 self.locale,
-                "This preview cannot use a WhatsApp proxy. Clear the saved proxy in Settings and restart to connect directly.",
+                "This preview only supports an explicit http:// HTTP CONNECT proxy without a user name or password. Fix or clear the saved proxy in Settings and restart.",
             )
         }
         .into_owned();
@@ -2076,6 +2177,7 @@ impl App {
             info_uris: Vec::new(),
             info_released: Vec::new(),
             info_media_request: 0,
+            community_subgroup_request: 0,
             info_media_failed: false,
             info_members: None,
             info_member_search: String::new(),
@@ -2095,6 +2197,7 @@ impl App {
             focus_chat_search: false,
             locked_folder: false,
             chat_lock_session: None,
+            dak_import: None,
             known_chat_locks: HashMap::new(),
             chat_lock_entry: String::new(),
             chat_lock_confirm: String::new(),
@@ -2201,6 +2304,7 @@ impl App {
             page: Page::Chats,
             dialog: None,
             local_clear: None,
+            synced_clear_available: false,
             local_clear_sequence: 0,
             nav_history: History::default(),
             forward_search: String::new(),
@@ -2610,6 +2714,9 @@ impl App {
 
     /// Drops App-owned pointers into the previous account's chats and media.
     fn clear_account_ui(&mut self) {
+        if let Some(request) = &self.dak_import {
+            request.cancel();
+        }
         if let Some(session) = &mut self.preview_access {
             session.revoke();
         }
@@ -2664,6 +2771,8 @@ impl App {
         self.unread_divider = None;
         self.scroll_anchor = None;
         self.dialog = None;
+        self.local_clear = None;
+        self.synced_clear_available = false;
         self.player.stop();
         self.video.stop();
         self.video_chat = None;
@@ -2763,6 +2872,11 @@ impl App {
         let Some(index) = self.accounts.iter().position(|account| account.id == id) else {
             return;
         };
+        if index == self.active
+            && let Some(session) = &mut self.preview_access
+        {
+            session.revoke();
+        }
         if self.accounts.len() <= 1 {
             self.accounts[index].backend.send(Command::Unlink);
             return;
@@ -3872,6 +3986,20 @@ impl App {
         self.communities.iter().find(|c| c.id == id)
     }
 
+    fn community_subgroup(
+        &self,
+        community: &str,
+        subgroup: &str,
+    ) -> Option<&crate::model::CommunitySubgroup> {
+        if self.chat_known_locked(community) || self.chat_known_locked(subgroup) {
+            return None;
+        }
+        self.community(community)?
+            .subgroups
+            .iter()
+            .find(|group| group.id == subgroup)
+    }
+
     /// The WhatsApp Community that `chat` belongs to, if any.
     pub fn community_of_chat(&self, chat: &Chat) -> Option<&crate::model::CommunityInfo> {
         if !chat.is_group() {
@@ -4372,7 +4500,10 @@ impl App {
             })
             .collect();
         let alias = crate::mentions::everyone_alias(self.locale);
-        if chat.can_mention_everyone() && crate::mentions::everyone_query_matches(query, &alias) {
+        if self.editing.is_none()
+            && chat.can_mention_everyone()
+            && crate::mentions::everyone_query_matches(query, &alias)
+        {
             found.insert(
                 0,
                 (
@@ -4473,6 +4604,13 @@ impl App {
         self.account_chat_known_locked(&self.account().id, chat)
     }
 
+    pub(crate) fn can_edit_chat_favorite(&self, chat: &Chat) -> bool {
+        self.favorite_chats_available
+            && self.link.is_connected()
+            && chat.kind != crate::model::ChatKind::Broadcast
+            && !self.chat_known_locked(&chat.id)
+    }
+
     fn dialog_chat(dialog: &Dialog) -> Option<&str> {
         match dialog {
             Dialog::ConfirmLockChat(chat)
@@ -4500,6 +4638,21 @@ impl App {
     pub(crate) fn dialog_allowed(&self, dialog: &Dialog) -> bool {
         !matches!(dialog, Dialog::ConfirmLockChat(_))
             && Self::dialog_chat(dialog).is_none_or(|chat| !self.chat_hidden_by_lock(chat))
+            && match dialog {
+                Dialog::CommunitySubgroup {
+                    community,
+                    subgroup,
+                    ..
+                } => {
+                    self.is_connected()
+                        && self.community_subgroup_join_available
+                        && !self.app_lock.is_locked()
+                        && self
+                            .community_subgroup(community, subgroup)
+                            .is_some_and(|group| !group.is_hidden_group)
+                }
+                _ => true,
+            }
     }
 
     pub fn locked_count(&self) -> usize {
@@ -4510,6 +4663,22 @@ impl App {
         self.locked_count() > 0
             && self.settings.chat_lock_code_hash.is_none()
             && !self.settings.chat_lock_hint_dismissed
+    }
+
+    pub(crate) fn dak_import_pending(&self) -> bool {
+        self.dak_import.is_some()
+    }
+
+    pub(crate) fn can_import_dak_history(&self) -> bool {
+        self.dak_import.is_none()
+            && !self.backend.is_offline()
+            && !self.app_lock.is_locked()
+            && self.link.is_connected()
+            && self
+                .settings
+                .chat_lock_code_hash
+                .as_deref()
+                .is_some_and(crate::backend::valid_chat_lock_proof)
     }
 
     /// A person never written to, left out of the list as on the phone, or a
@@ -5064,6 +5233,48 @@ impl App {
 
     pub(crate) fn apply_backend_event(&mut self, event: Event, live: bool) {
         match event {
+            Event::DakImportFinished { request, result } => {
+                if !self.dak_import.as_ref().is_some_and(|pending| pending.same(&request)) {
+                    return;
+                }
+                self.dak_import = None;
+                if live && !self.app_lock.is_locked() {
+                    match result {
+                        Ok(Some(report)) => {
+                            let mut text = crate::i18n::gettext(
+                                self.locale,
+                                "Dak history: {imported} imported, {existing} already present or removed, {withheld} withheld. Encrypted backup: {path}",
+                            )
+                            .replace("{imported}", &report.imported.to_string())
+                            .replace("{existing}", &report.already_present.to_string())
+                            .replace("{withheld}", &report.withheld.to_string())
+                            .replace("{path}", &report.directory.display().to_string());
+                            if report.raw_failed != 0 {
+                                text.push_str(&crate::i18n::gettext(
+                                    self.locale,
+                                    " {failed} imported messages were not cached for replies ({cached} cached).",
+                                )
+                                .replace("{failed}", &report.raw_failed.to_string())
+                                .replace(
+                                    "{cached}",
+                                    &(report.raw_inserted + report.raw_skipped).to_string(),
+                                ));
+                            }
+                            self.toast(text);
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.toast_error(match error.backup {
+                            Some(path) => format!(
+                                "{} {}",
+                                error.message,
+                                crate::i18n::gettext(self.locale, "Encrypted backup retained at {path}.")
+                                    .replace("{path}", &path.display().to_string()),
+                            ),
+                            None => error.message,
+                        }),
+                    }
+                }
+            }
             Event::StorageStats {
                 stats,
                 token,
@@ -5176,6 +5387,9 @@ impl App {
                     self.composer_preview = None;
                 }
             }
+            Event::FavoriteChatsAvailable(available) => {
+                self.favorite_chats_available = available && self.link.is_connected();
+            }
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
             Event::Call(update) => self.handle_call_update(*update),
             Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
@@ -5283,6 +5497,71 @@ impl App {
                         crate::i18n::gettext(self.locale, "Could not refresh communities: {error}")
                             .replace("{error}", &error);
                     self.toast_error(message);
+                }
+            }
+            Event::CommunitySubgroupJoinAvailable(available) => {
+                self.community_subgroup_join_available = available && self.is_connected();
+            }
+            Event::CommunitySubgroupResult {
+                community,
+                subgroup,
+                request,
+                joining,
+                result,
+            } => {
+                if joining {
+                    self.joining_subgroups.remove(&subgroup);
+                }
+                let matching_dialog = matches!(
+                    &self.dialog,
+                    Some(Dialog::CommunitySubgroup {
+                        community: parent, subgroup: child, request: token, state,
+                    }) if parent == &community && child == &subgroup && *token == request
+                        && matches!(state, CommunitySubgroupDialog::Joining) == joining
+                );
+                if !live || (!matching_dialog && !joining) {
+                    return;
+                }
+                let can_open = matching_dialog
+                    && self
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|dialog| self.dialog_allowed(dialog));
+                if matching_dialog {
+                    self.dialog = None;
+                }
+                match result {
+                    Ok(CommunitySubgroupStatus::Ready { subject, approval }) if can_open => {
+                        self.dialog = Some(Dialog::CommunitySubgroup {
+                            community,
+                            subgroup,
+                            request,
+                            state: CommunitySubgroupDialog::Confirm { subject, approval },
+                        });
+                    }
+                    Ok(CommunitySubgroupStatus::Pending) => {
+                        self.toast(crate::i18n::gettext(
+                            self.locale,
+                            "Waiting for group admin approval.",
+                        ));
+                    }
+                    Ok(CommunitySubgroupStatus::Joined) => {
+                        if joining {
+                            self.toast(crate::i18n::gettext(
+                                self.locale,
+                                "Joined community group.",
+                            ));
+                        }
+                        if can_open
+                            && self
+                                .chat(&subgroup)
+                                .is_some_and(|chat| chat.is_group() && !chat.left && !chat.locked)
+                        {
+                            self.actions.push(Action::OpenChat(subgroup));
+                        }
+                    }
+                    Err(error) => self.toast_error(error),
+                    Ok(CommunitySubgroupStatus::Ready { .. }) => {}
                 }
             }
             Event::SubgroupJoined {
@@ -6100,12 +6379,100 @@ impl App {
                 chat,
                 request,
                 boundary,
+                synced,
             } => {
-                if matches!(&self.dialog, Some(Dialog::ConfirmClearChat(id)) if *id == chat)
+                if live
+                    && matches!(&self.dialog, Some(Dialog::ConfirmClearChat(id)) if *id == chat)
                     && request == self.local_clear_sequence
                 {
                     self.local_clear = Some(boundary);
+                    self.synced_clear_available = synced && self.is_connected();
                 }
+            }
+            Event::SyncedChatCleared { chat, ids } => {
+                if live
+                    && matches!(&self.dialog, Some(Dialog::ConfirmClearChat(target)) if *target == chat)
+                {
+                    self.dialog = None;
+                    self.local_clear = None;
+                    self.synced_clear_available = false;
+                }
+                let removed: HashSet<_> = ids.iter().map(String::as_str).collect();
+                let account = self.account().id.clone();
+                self.pending_notifications.retain(|pending| {
+                    pending.account != account
+                        || pending.chat != chat
+                        || !removed.contains(pending.message.id.as_str())
+                });
+                self.search_hits.retain(|hit| {
+                    hit.chat != chat || !removed.contains(hit.id.as_str())
+                });
+                let cursor = if live {
+                    self.message_cursor.get(&chat).cloned()
+                } else {
+                    None
+                };
+                let mut next_cursor: Option<Option<String>> = None;
+                if let Some(conversation) = self.conversations.get_mut(&chat) {
+                    if let Some(cursor) = cursor.as_deref()
+                        && removed.contains(cursor)
+                        && let Some(at) = conversation.messages.iter().position(|row| row.id == cursor)
+                    {
+                        let neighbour = conversation.messages[at + 1..]
+                            .iter()
+                            .chain(conversation.messages[..at].iter().rev())
+                            .find(|row| !removed.contains(row.id.as_str()))
+                            .map(|row| row.id.clone());
+                        next_cursor = Some(neighbour);
+                    }
+                    conversation.messages.retain(|row| !removed.contains(row.id.as_str()));
+                }
+                if let Some(next) = next_cursor {
+                    if let Some(next) = next {
+                        if let Some(cursor) = cursor
+                            && self.cursor_followed.as_ref() == Some(&(chat.clone(), cursor))
+                        {
+                            self.cursor_followed = Some((chat.clone(), next.clone()));
+                        }
+                        self.message_cursor.insert(chat.clone(), next);
+                    } else {
+                        self.message_cursor.remove(&chat);
+                        if self.cursor_followed.as_ref().is_some_and(|(owner, _)| owner == &chat) {
+                            self.cursor_followed = None;
+                        }
+                    }
+                }
+                if live && self.open_chat.as_deref() == Some(&chat) {
+                    if self.editing.as_deref().is_some_and(|id| removed.contains(id)) {
+                        self.end_edit();
+                    }
+                    let gone = |reply: &crate::model::ReplyTarget| {
+                        reply.source_chat(&chat) == chat && removed.contains(reply.id.as_str())
+                    };
+                    if self.reply_to.as_ref().is_some_and(gone) {
+                        self.reply_to = None;
+                    }
+                    if let Some(draft) = &mut self.edit_draft
+                        && draft.reply.as_ref().is_some_and(gone)
+                    {
+                        draft.reply = None;
+                    }
+                    if self.reaction_target.as_ref().is_some_and(|(_, id)| removed.contains(id.as_str())) {
+                        self.reaction_target = None;
+                        self.reaction_anchor = None;
+                        self.picker = None;
+                    }
+                }
+                if let Some(stars) = self.stars.get_mut(&chat) {
+                    stars.retain(|id| !removed.contains(id.as_str()));
+                }
+                for id in ids {
+                    self.cancel_pending_message(&chat, &id);
+                    self.forget_viewer_item(&chat, &id);
+                    self.unsent_edits.remove(&(chat.clone(), id));
+                }
+                self.refresh_viewer_album(&chat);
+                self.reload_lists();
             }
             Event::ChatCleared {
                 chat,
@@ -6879,6 +7246,21 @@ impl App {
 
     /// Updates one account's link state, discarding its drafts when it is unlinked.
     fn handle_link(&mut self, status: LinkStatus, live: bool) {
+        if live && !status.is_connected() {
+            self.synced_clear_available = false;
+            if let Some(session) = &mut self.preview_access {
+                session.revoke();
+            }
+        }
+        if !status.is_connected() {
+            self.community_subgroup_join_available = false;
+            if live && matches!(self.dialog, Some(Dialog::CommunitySubgroup { .. })) {
+                self.dialog = None;
+            }
+        }
+        if !status.is_connected() {
+            self.favorite_chats_available = false;
+        }
         // Only a drop after being connected is news; the startup sequence
         // (Starting, Connecting, Connected) stays silent. An account that is
         // not on screen is never announced.
@@ -6945,9 +7327,13 @@ impl App {
                     // An invite previewed by this account must not be joined
                     // by whichever number is linked here next.
                     self.invite = None;
-                    if self.dialog == Some(Dialog::JoinGroup) {
+                    if self.dialog == Some(Dialog::JoinGroup)
+                        || matches!(self.dialog, Some(Dialog::ConfirmClearChat(_)))
+                    {
                         self.dialog = None;
                     }
+                    self.local_clear = None;
+                    self.synced_clear_available = false;
                 }
                 // Account-scoped lookup results are discarded by the worker.
                 // End their UI requests too, so a later account can retry.
@@ -7238,6 +7624,9 @@ impl App {
     }
 
     fn save_chat_lock_code(&mut self, code: Option<&str>) {
+        if let Some(request) = &self.dak_import {
+            request.cancel();
+        }
         self.settings.set_chat_lock_code(code);
         self.close_locked_folder();
         self.search.clear();
@@ -7941,13 +8330,22 @@ impl App {
     /// Returns refused text to its chat's composer, or to its stored draft
     /// when another chat is open. Text typed since the send is kept.
     fn restore_text(&mut self, chat: &str, text: String) {
+        self.restore_composed_text(chat, text, Vec::new());
+    }
+
+    fn restore_composed_text(
+        &mut self,
+        chat: &str,
+        text: String,
+        mentions: Vec<ComposerMention>,
+    ) {
         if text.trim().is_empty() {
             return;
         }
         if !self.events_hidden && self.open_chat.as_deref() == Some(chat) {
             if self.composer.trim().is_empty() && self.editing.is_none() {
                 self.composer = text;
-                self.composer_mentions.clear();
+                self.composer_mentions = mentions;
                 self.emoji_start = None;
                 self.mention_start = None;
                 self.focus_composer = true;
@@ -7960,6 +8358,7 @@ impl App {
         {
             self.store_draft(chat, &text);
             self.drafts.insert(chat.to_owned(), text);
+            self.draft_mentions.insert(chat.to_owned(), mentions);
         }
     }
 
@@ -8899,10 +9298,21 @@ impl App {
         chat: ChatId,
         text: String,
         quoting: Option<crate::model::ReplyTarget>,
-    ) {
-        let text = text.trim().to_owned();
-        if text.is_empty() {
-            return;
+    ) -> bool {
+        if text.trim().is_empty() {
+            return true;
+        }
+        if self.editing.is_none()
+            && self.open_chat.as_deref() == Some(chat.as_str())
+            && selected_everyone(&text, &self.composer_mentions)
+            && !self.chat(&chat).is_some_and(Chat::can_mention_everyone)
+        {
+            self.restore_composed_text(&chat, text, self.composer_mentions.clone());
+            self.toast_error(crate::i18n::gettext(
+                self.locale,
+                "Not sent: mentioning everyone is unavailable in this group.",
+            ));
+            return false;
         }
         if self.picker == Some(PickerTab::Emoji) {
             self.picker = None;
@@ -8910,15 +9320,14 @@ impl App {
         // Only a preview ready for this very text goes with it; one still
         // loading is not waited for.
         let preview = self
-            .preview_for(&chat, &text)
+            .preview_for(&chat, text.trim())
             .and_then(ComposerPreview::ready)
             .cloned();
         // Whatever is typed next is watched afresh, the same link included.
         self.composer_preview = None;
         self.preview_seen = None;
         let (text, mentions) = self.encode_composer_mentions(&chat, text);
-        let mention_everyone = self.chat(&chat).is_some_and(Chat::can_mention_everyone)
-            && crate::mentions::has_everyone_token(&text);
+        let text = text.trim().to_owned();
         self.emoji_start = None;
         self.mention_start = None;
         self.stop_composing(&chat);
@@ -8932,9 +9341,6 @@ impl App {
                 message.content = Content::text(text.clone());
                 message.edited = true;
                 message.mentions = mention_refs(&mentions);
-                if mention_everyone {
-                    crate::mentions::push_everyone(&mut message.mentions);
-                }
             }
             self.backend.send(Command::EditText {
                 chat,
@@ -8942,7 +9348,7 @@ impl App {
                 text,
                 mentions,
             });
-            return;
+            return true;
         }
         // The text is on its way, so there is nothing left to restore.
         self.store_draft(&chat, "");
@@ -8954,11 +9360,23 @@ impl App {
             preview,
         });
         self.follow_outgoing();
+        true
     }
 
     /// Snapshots selected mentions before the view queues an attachment send.
     pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
         self.composer_mentions.clone()
+    }
+
+    pub(crate) fn composer_buffer(&mut self) -> impl egui::TextBuffer + '_ {
+        self.tracked_composer()
+    }
+
+    fn tracked_composer(&mut self) -> ComposerBuffer<'_> {
+        ComposerBuffer {
+            text: &mut self.composer,
+            mentions: &mut self.composer_mentions,
+        }
     }
 
     /// Replaces selected display-name mentions with WhatsApp's `@user`
@@ -8970,6 +9388,12 @@ impl App {
             .unwrap_or_default();
         let selected = std::mem::take(&mut self.composer_mentions);
         let mut mentions = Vec::new();
+        if self.editing.is_none()
+            && self.open_chat.as_deref() == Some(chat)
+            && selected_everyone(&text, &selected)
+        {
+            crate::mentions::push_everyone_id(&mut mentions);
+        }
         for mention in selected {
             if !participants.iter().any(|id| id == &mention.id) {
                 continue;
@@ -8997,13 +9421,6 @@ impl App {
             {
                 mentions.push(id);
             }
-        }
-        // A localized word is only a way to type the mention. The body that
-        // goes out, and the bubble, keep the visible `@all` token. When this
-        // chat cannot mention everyone, the typed word stays ordinary text.
-        if self.chat(chat).is_some_and(Chat::can_mention_everyone) {
-            let alias = crate::mentions::everyone_alias(self.locale);
-            crate::mentions::rewrite_alias(&mut text, &alias);
         }
         (text, mentions)
     }
@@ -9095,7 +9512,16 @@ impl App {
         if self.pending.is_empty() {
             return;
         }
-        let refusal = if self.pending_view_once && !self.pending_supports_view_once() {
+        let refusal = if selected_everyone(&caption, &selected)
+            && (!self.current_chat().is_some_and(Chat::can_mention_everyone)
+                || self.pending_view_once
+                || !self.pending[0].item.supports_everyone_caption())
+        {
+            Some(crate::i18n::gettext(
+                self.locale,
+                "Not sent: mentioning everyone requires an eligible group and a photo, video or GIF caption.",
+            ))
+        } else if self.pending_view_once && !self.pending_supports_view_once() {
             Some(crate::i18n::gettext(
                 self.locale,
                 "Not sent: view-once mode is available for one photo at a time.",
@@ -9124,11 +9550,7 @@ impl App {
             None
         };
         if let Some(refusal) = refusal {
-            let restore_mentions = self.composer.trim().is_empty() && self.editing.is_none();
-            self.restore_text(&chat, caption);
-            if restore_mentions {
-                self.composer_mentions = selected;
-            }
+            self.restore_composed_text(&chat, caption, selected);
             self.toast_error(refusal);
             return;
         }
@@ -9140,9 +9562,8 @@ impl App {
         self.composer_mentions = selected;
         // The reply travels with the first attachment, like the caption.
         let mut quoting = self.reply_to.take();
-        let caption = caption.trim().to_owned();
         let (caption, mentions) = self.encode_composer_mentions(&chat, caption);
-        let caption = Some(caption).filter(|text| !text.is_empty());
+        let caption = Some(caption.trim().to_owned()).filter(|text| !text.is_empty());
         let mut caption = caption;
         let mut mentions = mentions;
         self.emoji_start = None;
@@ -9409,6 +9830,12 @@ impl App {
     }
 
     pub fn start_preview_access(&mut self, output: std::fs::File) -> std::io::Result<()> {
+        if self.preview_access.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "MCP stdio transport is already running",
+            ));
+        }
         self.preview_access = Some(crate::backend::PreviewAccess::start(
             output, self.dirs.state.join("preview-access.jsonl"), self.waker.clone(),
         )?);
@@ -9417,8 +9844,10 @@ impl App {
 
     fn poll_preview_access(&mut self) {
         if let Some(mut session) = self.preview_access.take() {
-            let permitted = !self.app_lock.is_locked() && self.is_connected()
-                && !self.preview_proxy_startup_blocked && !self.adding_account;
+            let permitted = !self.app_lock.is_locked()
+                && self.is_connected()
+                && !self.preview_proxy_startup_blocked
+                && !self.adding_account;
             if session.poll(&self.backend, permitted) {
                 self.preview_access = Some(session);
             }
@@ -10177,7 +10606,9 @@ impl App {
                 quoting,
             } => {
                 let editing = self.editing.is_some();
-                self.send_text(chat, text, quoting);
+                if !self.send_text(chat, text, quoting) {
+                    return;
+                }
                 if editing {
                     // The reply on screen is the unsent message's again.
                     self.set_composer_cursor(ctx, self.composer.chars().count());
@@ -10628,6 +11059,15 @@ impl App {
                     message,
                     path,
                 });
+            }
+            Action::ImportDakHistory => {
+                if self.can_import_dak_history() {
+                    let request = crate::backend::DakImportRequest::new(
+                        self.settings.chat_lock_code_hash.as_deref(),
+                    );
+                    self.dak_import = Some(request.clone());
+                    self.backend.send(Command::ImportDakHistory(request));
+                }
             }
             Action::OpenFolder(path) => {
                 if path.is_dir() {
@@ -11336,7 +11776,13 @@ impl App {
                 }
                 self.backend.send(Command::SetMuted(chat, until));
             }
-            Action::SetLocked(_, _) | Action::SetFavorite(_, _) => {}
+            Action::SetLocked(_, _) => {}
+            Action::SetFavorite(chat, favorite) => {
+                if self.chats.iter().any(|row| row.id == chat && self.can_edit_chat_favorite(row))
+                {
+                    self.backend.send(Command::SetFavorite(chat, favorite));
+                }
+            }
             Action::TogglePicker(tab) => {
                 self.composer_tools_open = false;
                 self.emoji_start = None;
@@ -11451,7 +11897,7 @@ impl App {
                     && self.composer.is_char_boundary(start)
                     && self.composer.is_char_boundary(end)
                 {
-                    self.composer.replace_range(start..end, &emoji);
+                    self.tracked_composer().replace(start..end, &emoji);
                     let cursor = self.composer[..start].chars().count() + emoji.chars().count();
                     self.set_composer_cursor(ctx, cursor);
                     self.remember_emoji(&emoji);
@@ -11470,8 +11916,9 @@ impl App {
                 end,
             } => {
                 let chat = self.current_chat();
-                let everyone =
-                    id == crate::mentions::ALL_ID && chat.is_some_and(Chat::can_mention_everyone);
+                let everyone = id == crate::mentions::ALL_ID
+                    && self.editing.is_none()
+                    && chat.is_some_and(Chat::can_mention_everyone);
                 let member = chat.is_some_and(|chat| {
                     chat.is_group() && chat.participants.iter().any(|known| known == &id)
                 });
@@ -11484,16 +11931,18 @@ impl App {
                     && self.composer.is_char_boundary(end)
                     && mention_at
                 {
-                    let mention = if everyone {
-                        format!("@{}", crate::mentions::ALL_USER)
+                    let name = if everyone {
+                        crate::mentions::ALL_USER.into()
                     } else {
-                        format!("@{name}")
+                        name
                     };
-                    let inserted = format!("{mention} ");
-                    self.composer.replace_range(start..end, &inserted);
-                    if !everyone {
-                        self.composer_mentions.push(ComposerMention { id, name });
-                    }
+                    let inserted = format!("@{name} ");
+                    self.tracked_composer().replace(start..end, &inserted);
+                    self.composer_mentions.push(ComposerMention {
+                        id,
+                        name,
+                        everyone_at: everyone.then_some(start),
+                    });
                     let cursor = self.composer[..start + inserted.len()].chars().count();
                     self.set_composer_cursor(ctx, cursor);
                     self.focus_composer = true;
@@ -11733,12 +12182,18 @@ impl App {
             // The chat leaves the list once the phone confirmed, through
             // `Event::ChatRemoved`.
             Action::DeleteChat(chat) => self.backend.send(Command::DeleteChat(chat)),
-            Action::ClearChat(chat) => {
+            Action::ClearChat(_) | Action::ClearChatSynced(_) => {
+                let (chat, synced) = match action {
+                    Action::ClearChat(chat) => (chat, false),
+                    Action::ClearChatSynced(chat) => (chat, true),
+                    _ => unreachable!(),
+                };
                 if matches!(&self.dialog, Some(Dialog::ConfirmClearChat(id)) if *id == chat)
                     && self.dialog_allowed(&Dialog::ConfirmClearChat(chat.clone()))
+                    && (!synced || self.synced_clear_available && self.is_connected())
                     && let Some(Some(boundary)) = self.local_clear.take()
                 {
-                    self.backend.send(Command::ClearChatLocal { chat, boundary });
+                    self.backend.send(Command::ClearChatLocal { chat, boundary, synced });
                 }
             }
             // A card goes only to the chat on screen, which may have closed
@@ -11838,6 +12293,7 @@ impl App {
                 self.cancel_contact_dialog_request();
                 self.clear_chat_lock_entry();
                 self.local_clear = None;
+                self.synced_clear_available = false;
                 if let Dialog::ConfirmClearChat(chat) = &dialog {
                     self.local_clear_sequence = self.local_clear_sequence.wrapping_add(1);
                     self.backend.send(Command::PrepareLocalClear {
@@ -11905,6 +12361,7 @@ impl App {
             }
             Action::CloseDialog => {
                 self.local_clear = None;
+                self.synced_clear_available = false;
                 if matches!(self.dialog, Some(Dialog::ExportChat { .. }))
                     && self.chat_export.is_some()
                 {
@@ -12146,13 +12603,7 @@ impl App {
                 community,
                 subgroup,
             } => {
-                let Some(group) = self
-                    .community(&community)
-                    .and_then(|community| {
-                        community.subgroups.iter().find(|group| group.id == subgroup)
-                    })
-                    .filter(|_| !self.chat_known_locked(&subgroup))
-                else {
+                let Some(group) = self.community_subgroup(&community, &subgroup) else {
                     return;
                 };
                 if self
@@ -12160,12 +12611,60 @@ impl App {
                     .is_some_and(|chat| chat.is_group() && !chat.left && !chat.locked)
                 {
                     self.apply(Action::OpenChat(subgroup), ctx);
-                } else if !group.is_hidden_group {
-                    // The preview can browse subgroups, but joining and any
-                    // required approval must happen in WhatsApp on the phone.
-                    self.toast(
-                        crate::i18n::gettext(self.locale, "Open WhatsApp on your phone").into_owned(),
-                    );
+                } else if !group.is_hidden_group && !self.joining_subgroups.contains(&subgroup) {
+                    if !self.community_subgroup_join_available || !self.is_connected() {
+                        self.toast(crate::i18n::gettext(
+                            self.locale,
+                            "Open WhatsApp on your phone",
+                        ));
+                        return;
+                    }
+                    self.community_subgroup_request =
+                        self.community_subgroup_request.wrapping_add(1);
+                    let request = self.community_subgroup_request;
+                    self.dialog = Some(Dialog::CommunitySubgroup {
+                        community: community.clone(),
+                        subgroup: subgroup.clone(),
+                        request,
+                        state: CommunitySubgroupDialog::Loading,
+                    });
+                    self.backend.send(Command::CommunitySubgroup {
+                        community,
+                        subgroup,
+                        request,
+                        approval: None,
+                    });
+                }
+            }
+            Action::ConfirmCommunitySubgroup(confirmed) => {
+                let Some(dialog) = self.dialog.clone() else {
+                    return;
+                };
+                if !self.dialog_allowed(&dialog) {
+                    return;
+                }
+                let Dialog::CommunitySubgroup {
+                    community,
+                    subgroup,
+                    request,
+                    state: CommunitySubgroupDialog::Confirm { approval, .. },
+                } = dialog
+                else {
+                    return;
+                };
+                if request == confirmed && self.joining_subgroups.insert(subgroup.clone()) {
+                    self.dialog = Some(Dialog::CommunitySubgroup {
+                        community: community.clone(),
+                        subgroup: subgroup.clone(),
+                        request,
+                        state: CommunitySubgroupDialog::Joining,
+                    });
+                    self.backend.send(Command::CommunitySubgroup {
+                        community,
+                        subgroup,
+                        request,
+                        approval: Some(approval),
+                    });
                 }
             }
             Action::SetChatLabels { chat, labels } => {
@@ -12825,31 +13324,73 @@ impl App {
                 }
             }
             Action::SetProxy(value) => {
-                if !value.is_empty() {
-                    self.toast_error(crate::i18n::gettext(
-                        self.locale,
-                        "This preview cannot use a WhatsApp proxy.",
-                    ));
+                let value = value.trim().to_owned();
+                if value == self.settings.proxy {
                     return;
                 }
-                if self.settings.proxy.is_empty() {
+                if !value.is_empty()
+                    && let Err(_) = crate::proxy::PreviewProxy::parse(&value)
+                {
+                    self.toast_error(
+                        crate::i18n::gettext(self.locale, crate::proxy::PREVIEW_PROXY_INVALID)
+                            .into_owned(),
+                    );
                     return;
                 }
-                self.settings.proxy.clear();
+                let environment_proxy = Self::preview_has_proxy_environment();
+                self.settings.proxy = value.clone();
                 self.settings.remembered_call_proxy = None;
                 self.call_proxy_asked = None;
                 self.mark_settings_dirty();
-                let message = crate::i18n::gettext(
-                    self.locale,
-                    "Saved proxy cleared. Remove any proxy environment settings and restart this preview to connect directly.",
-                )
-                .into_owned();
-                if self.preview_proxy_startup_blocked {
-                    for account in &mut self.accounts {
-                        account.link = LinkStatus::Failed(message.clone());
-                    }
+                if environment_proxy {
+                    crate::proxy::configure("");
+                    crate::proxy::block_preview_proxy();
+                } else {
+                    crate::proxy::configure(&value);
                 }
-                self.toast(message);
+                if !self.preview_proxy_startup_blocked && !environment_proxy {
+                    self.clear_stale_call_proxy();
+                    for account in &self.accounts {
+                        account.backend.send(Command::SetProxy(value.clone()));
+                    }
+                    let message = if value.is_empty() {
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Saved proxy cleared. Reconnecting directly.",
+                        )
+                    } else {
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Saved proxy applied. Reconnecting through the proxy.",
+                        )
+                    }
+                    .into_owned();
+                    self.toast(message);
+                } else {
+                    let message = if environment_proxy {
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Saved proxy updated. Unset ALL_PROXY, HTTPS_PROXY, and HTTP_PROXY (including lowercase), then restart to apply it.",
+                        )
+                    } else if value.is_empty() {
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Saved proxy cleared. Remove any proxy environment settings and restart this preview to connect directly.",
+                        )
+                    } else {
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Saved proxy updated. Restart this preview to apply it.",
+                        )
+                    }
+                    .into_owned();
+                    if self.preview_proxy_startup_blocked {
+                        for account in &mut self.accounts {
+                            account.link = LinkStatus::Failed(message.clone());
+                        }
+                    }
+                    self.toast(message);
+                }
             }
             Action::SetPreferredDevice(kind, device) => {
                 if self.settings.devices.get(kind) == device.as_deref() {
@@ -12892,6 +13433,9 @@ impl App {
             }
             Action::Unlink => {
                 self.dialog = None;
+                if let Some(session) = &mut self.preview_access {
+                    session.revoke();
+                }
                 self.backend.send(Command::Unlink);
             }
             Action::LockApp => self.lock_app(),
@@ -12954,7 +13498,12 @@ impl App {
                 self.app_lock.note_input();
                 self.mark_settings_dirty();
             }
-            Action::Reconnect => self.backend.send(Command::Reconnect),
+            Action::Reconnect => {
+                if let Some(session) = &mut self.preview_access {
+                    session.revoke();
+                }
+                self.backend.send(Command::Reconnect);
+            }
             Action::StartOverArchive => {
                 self.dialog = None;
                 self.backend.send(Command::StartOverArchive);
@@ -13691,6 +14240,9 @@ impl App {
                 }
                 fastframe_power::Event::Resumed => {
                     self.pending_notifications.clear();
+                    if let Some(session) = &mut self.preview_access {
+                        session.revoke();
+                    }
                     for account in &self.accounts {
                         account.backend.send(Command::Resumed);
                     }
@@ -13771,10 +14323,16 @@ impl App {
     /// window: media stops, a recording is discarded, the locked-chats folder
     /// closes, and notifications already on the desktop are withdrawn.
     pub fn lock_app(&mut self) {
+        if let Some(request) = &self.dak_import {
+            request.cancel();
+        }
         if self.settings.app_lock_hash.is_none() || self.app_lock.is_locked() {
             return;
         }
         self.app_lock.lock();
+        if let Some(session) = &mut self.preview_access {
+            session.revoke();
+        }
         // Nothing private stays readable in the tree behind the lock screen.
         self.announcer.forget_private();
         self.window_focused = false;
@@ -14975,11 +15533,11 @@ impl App {
         // From the end, so each insertion leaves the offsets before it valid.
         for &(from, to) in bytes.iter().rev() {
             if remove {
-                self.composer.replace_range(to..to + marker.len(), "");
-                self.composer.replace_range(from - marker.len()..from, "");
+                self.tracked_composer().replace(to..to + marker.len(), "");
+                self.tracked_composer().replace(from - marker.len()..from, "");
             } else {
-                self.composer.insert_str(to, marker);
-                self.composer.insert_str(from, marker);
+                self.tracked_composer().replace(to..to, marker);
+                self.tracked_composer().replace(from..from, marker);
             }
         }
         let range = egui::text::CCursorRange::two(
@@ -15022,7 +15580,7 @@ impl App {
         let mut undo = state.undoer();
         undo.add_undo(&(original, self.composer.clone()));
         let bytes = composer_char_bytes(&self.composer, start, end);
-        self.composer.replace_range(bytes, "");
+        self.tracked_composer().replace(bytes, "");
         let range = egui::text::CCursorRange::one(egui::text::CCursor::new(start));
         // Feeding the edited state clears redos left by an earlier Undo.
         undo.feed_state(
@@ -15087,7 +15645,7 @@ impl App {
             .char_indices()
             .nth(at)
             .map_or(self.composer.len(), |(byte, _)| byte);
-        self.composer.insert_str(byte, text);
+        self.tracked_composer().replace(byte..byte, text);
         self.set_composer_cursor(ctx, at + text.chars().count());
     }
 
@@ -16469,6 +17027,7 @@ mod tests {
             app.composer_mentions = vec![ComposerMention {
                 name: "Ada".into(),
                 id: "ada@s.whatsapp.net".into(),
+                everyone_at: None,
             }];
             app.reply_to = Some("first".into());
             app.apply(Action::Edit("first".into()), &ctx);
@@ -18127,6 +18686,7 @@ mod tests {
         app.composer_mentions.push(ComposerMention {
             id: member.into(),
             name: "Mira Example".into(),
+            everyone_at: None,
         });
         app.reply_to = Some("synthetic-quote".into());
         app.stage_files(vec!["First account.pdf".into()]);
@@ -20264,7 +20824,10 @@ mod tests {
     }
 
     #[test]
-    fn preview_rejects_new_proxies_without_changing_settings_or_notifying_workers() {
+    fn preview_rejects_unsupported_proxies_without_changing_settings_or_notifying_workers() {
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = two_accounts(root.path());
         let ctx = egui::Context::default();
@@ -20273,27 +20836,79 @@ mod tests {
             app.settings.proxy = old.into();
             app.settings_dirty = false;
             app.toasts.clear();
-            app.apply(
-                Action::SetProxy("socks5h://user:fake-password@127.0.0.1:9050".into()),
-                &ctx,
-            );
-            assert_eq!(app.settings.proxy, old);
-            assert!(!app.settings_dirty);
-            assert!(commands.try_recv().is_err());
-            assert_eq!(app.toasts.len(), 1);
-            assert_eq!(app.toasts[0].kind, ToastKind::Error);
-            assert_eq!(
-                app.toasts[0].message,
-                "This preview cannot use a WhatsApp proxy."
-            );
+            for rejected in [
+                "socks5h://user:fake-password@127.0.0.1:9050",
+                "socks5://127.0.0.1:1080",
+                "https://127.0.0.1:8443",
+                "http://user:fake-password@127.0.0.1:8080",
+                "http://127.0.0.1:8080/path",
+                "127.0.0.1:8080",
+            ] {
+                app.apply(Action::SetProxy(rejected.into()), &ctx);
+                assert_eq!(app.settings.proxy, old);
+                assert!(!app.settings_dirty);
+                assert!(commands.try_recv().is_err());
+                assert_eq!(app.toasts.len(), 1);
+                assert_eq!(app.toasts[0].kind, ToastKind::Error);
+                assert_eq!(
+                    app.toasts[0].message,
+                    "Use an HTTP CONNECT proxy address without credentials."
+                );
+                assert!(!app.toasts[0].message.contains("fake-password"));
+            }
         }
+        crate::proxy::configure("");
+    }
+
+    #[test]
+    fn preview_accepts_an_explicit_http_connect_proxy_and_reconnects() {
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = two_accounts(root.path());
+        let ctx = egui::Context::default();
+        app.locale = Locale::English;
+        app.apply(
+            Action::SetProxy(" http://127.0.0.1:8080/ ".into()),
+            &ctx,
+        );
+        assert_eq!(app.settings.proxy, "http://127.0.0.1:8080/");
+        assert!(app.settings_dirty);
+        assert_eq!(
+            app.toasts.last().map(|toast| &toast.kind),
+            Some(&ToastKind::Info)
+        );
+        let proxy = crate::proxy::preview_proxy().unwrap().unwrap();
+        assert_eq!(proxy.mode(), "http-connect-v1");
+        assert_eq!(proxy.endpoint(), "http://127.0.0.1:8080/");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SetProxy(value)) if value == "http://127.0.0.1:8080/"
+        ));
+        assert!(commands.try_recv().is_err());
+
+        app.apply(Action::SetProxy(String::new()), &ctx);
+        assert!(app.settings.proxy.is_empty());
+        assert_eq!(crate::proxy::preview_proxy(), Ok(None));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SetProxy(value)) if value.is_empty()
+        ));
+        crate::proxy::configure("");
     }
 
     #[test]
     fn preview_cancels_every_startup_permit_for_a_saved_or_environment_proxy() {
         use tokio::sync::oneshot::error::TryRecvError;
 
-        for (saved, environment) in [("invalid saved proxy", false), ("", true)] {
+        for (saved, environment) in [
+            ("invalid saved proxy", false),
+            ("socks5h://127.0.0.1:1080", false),
+            ("https://127.0.0.1:8443", false),
+            ("http://user:fake-password@127.0.0.1:8080", false),
+            ("", true),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let (mut app, _) = two_accounts(root.path());
             let mut permits = Vec::new();
@@ -20308,7 +20923,12 @@ mod tests {
             for account in &mut app.accounts {
                 assert!(account.backend.take_startup().is_none());
                 assert!(account.backend.is_offline());
-                assert!(matches!(account.link, LinkStatus::Failed(_)));
+                match &account.link {
+                    LinkStatus::Failed(message) => {
+                        assert!(!message.contains("fake-password"));
+                    }
+                    other => panic!("expected failed link, got {other:?}"),
+                }
             }
             app.start_hidden();
             for permit in &mut permits {
@@ -20318,13 +20938,43 @@ mod tests {
     }
 
     #[test]
-    fn explicitly_clearing_a_saved_proxy_persists_without_starting_traffic() {
+    fn preview_starts_with_an_explicit_http_connect_proxy() {
         use tokio::sync::oneshot::error::TryRecvError;
 
         let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = two_accounts(root.path());
+        let mut permits = Vec::new();
+        app.settings.proxy = "http://127.0.0.1:8080".into();
+        app.toasts.clear();
+        for account in &mut app.accounts {
+            let (backend, permit) = Backend::detached_with_startup();
+            account.backend = backend;
+            permits.push(permit);
+        }
+        app.block_preview_proxy_startup(false);
+        assert!(!app.preview_proxy_startup_blocked);
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.settings.proxy, "http://127.0.0.1:8080");
+        for account in &mut app.accounts {
+            assert!(!account.backend.is_offline());
+        }
+        app.start_hidden();
+        for permit in &mut permits {
+            assert_ne!(permit.try_recv(), Err(TryRecvError::Closed));
+        }
+    }
+
+    #[test]
+    fn explicitly_clearing_a_saved_proxy_persists_without_starting_traffic() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
         let (backend, mut permit) = Backend::detached_with_startup();
         let settings = Settings {
-            proxy: "http://127.0.0.1:8080".into(),
+            proxy: "socks5h://user:fake-password@127.0.0.1:9050".into(),
             remembered_call_proxy: Some([42; 32]),
             ..Settings::default()
         };
@@ -20344,6 +20994,7 @@ mod tests {
         app.start_hidden();
         assert!(app.backend.is_offline());
         assert_eq!(permit.try_recv(), Err(TryRecvError::Closed));
+        crate::proxy::configure("");
     }
 
     /// The worker's own words, its file dialog titles and failure texts,
@@ -26856,6 +27507,7 @@ mod tests {
                 chat: chat.into(),
                 request,
                 boundary: Some(boundary.clone()),
+                synced: false,
             },
             true,
         );
@@ -26871,7 +27523,7 @@ mod tests {
         let submitted: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
         assert!(matches!(
             submitted.as_slice(),
-            [Command::PrepareLocalClear { chat: target, .. }, Command::ClearChatLocal { chat: cleared, boundary: sent }]
+            [Command::PrepareLocalClear { chat: target, .. }, Command::ClearChatLocal { chat: cleared, boundary: sent, synced: false }]
                 if target == chat && cleared == chat && *sent == boundary
         ));
 
@@ -26898,6 +27550,51 @@ mod tests {
         // Only the cleared chat loses its search hits.
         assert!(app.search_hits.iter().all(|hit| hit.chat != chat));
         assert_eq!(app.search_hits.len(), 1);
+    }
+
+    #[test]
+    fn switching_accounts_drops_pending_clear_state() {
+        let mut app = app();
+        app.dialog = Some(Dialog::ConfirmClearChat("peer@s.whatsapp.net".into()));
+        app.local_clear = Some(None);
+        app.synced_clear_available = true;
+        app.clear_account_ui();
+        assert!(app.dialog.is_none());
+        assert!(app.local_clear.is_none());
+        assert!(!app.synced_clear_available);
+    }
+
+    #[test]
+    fn a_hidden_accounts_clear_events_leave_the_window_dialog_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let chat = "15550007777@s.whatsapp.net";
+        let (mut app, events) = two_accounts_on_settings(directory.path(), chat);
+        let boundary = crate::backend::LocalClearBoundary {
+            through: 100,
+            messages: vec![("m1".into(), 100)],
+        };
+        app.dialog = Some(Dialog::ConfirmClearChat(chat.into()));
+        app.local_clear = Some(None);
+        app.synced_clear_available = true;
+        app.local_clear_sequence = 7;
+        events
+            .send(Event::LocalClearPrepared {
+                chat: chat.into(),
+                request: 7,
+                boundary: Some(boundary),
+                synced: true,
+            })
+            .unwrap();
+        events
+            .send(Event::SyncedChatCleared {
+                chat: chat.into(),
+                ids: vec!["old".into()],
+            })
+            .unwrap();
+        app.handle_events();
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmClearChat(id)) if id.as_str() == chat));
+        assert!(app.local_clear.as_ref().is_some_and(|boundary| boundary.is_none()));
+        assert!(app.synced_clear_available);
     }
 
     #[test]
@@ -34210,6 +34907,24 @@ mod tests {
     }
 
     #[test]
+    fn favorite_edit_waits_for_the_bridge_to_confirm_the_list() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.link = LinkStatus::Connected;
+        let id: ChatId = "2@s.whatsapp.net".into();
+        app.chats = vec![Chat::new(id.clone(), "Bob".into())];
+        let ctx = egui::Context::default();
+        app.apply_backend_event(Event::FavoriteChatsAvailable(true), true);
+        app.apply(Action::SetFavorite(id.clone(), true), &ctx);
+        assert!(matches!(commands.try_recv(), Ok(Command::SetFavorite(chat, true)) if chat == id));
+        assert!(!app.chats[0].favorite);
+        app.apply_backend_event(Event::FavoriteChatsAvailable(false), true);
+        app.apply(Action::SetFavorite(id, true), &ctx);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn stale_preview_and_poll_actions_do_not_open_a_locked_chat_outside_its_folder() {
         let mut app = app();
         let ctx = egui::Context::default();
@@ -34692,6 +35407,7 @@ mod tests {
         app.composer_mentions.push(ComposerMention {
             id: member.into(),
             name: "Mira Example".into(),
+            everyone_at: None,
         });
 
         let (text, mentions) = app.encode_composer_mentions(chat_id, "hello @Mira Example".into());
@@ -34734,6 +35450,7 @@ mod tests {
             app.composer_mentions.push(ComposerMention {
                 id: member.into(),
                 name: "Ada".into(),
+                everyone_at: None,
             });
             let (text, mentions) = app.encode_composer_mentions(chat_id, typed.into());
             assert_eq!(text, sent);
@@ -34767,6 +35484,7 @@ mod tests {
         app.composer_mentions.push(ComposerMention {
             id: member.into(),
             name: "Mira".into(),
+            everyone_at: None,
         });
 
         let (text, mentions) = app.encode_composer_mentions(chat_id, "hello @Miranda".into());
@@ -34784,15 +35502,15 @@ mod tests {
     }
 
     #[test]
-    fn a_localized_everyone_word_becomes_the_visible_token() {
+    fn typing_everyone_leaves_the_literal_text_without_a_notification() {
         let mut app = app();
         app.locale = Locale::PortugueseBrazil;
         app.chats.push(group_chat(3));
 
         let (text, mentions) =
-            app.encode_composer_mentions("123@g.us", "oi @todos, mail@todos.com @todosX".into());
+            app.encode_composer_mentions("123@g.us", "oi @todos, mail@todos.com @all".into());
 
-        assert_eq!(text, "oi @all, mail@todos.com @todosX");
+        assert_eq!(text, "oi @todos, mail@todos.com @all");
         assert!(mentions.is_empty());
     }
 
@@ -34901,7 +35619,23 @@ mod tests {
         );
 
         assert_eq!(app.composer, "@all ");
-        assert!(app.composer_mentions.is_empty());
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let text = std::mem::take(&mut app.composer);
+        app.apply(
+            Action::SendText {
+                chat: "123@g.us".into(),
+                text,
+                quoting: None,
+            },
+            &ctx,
+        );
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+                command, Command::SendText { text, mentions, .. }
+                    if text == "@all" && mentions == [crate::mentions::ALL_ID]
+            ))
+        );
 
         app.composer = "@all".into();
         app.chats[0].participants = (0..33)
@@ -34919,6 +35653,86 @@ mod tests {
         assert_eq!(
             app.composer, "@all",
             "a large group hides it from non-admins"
+        );
+        assert!(app.composer_mentions.is_empty());
+    }
+
+    #[test]
+    fn replacing_the_selected_token_with_the_same_text_drops_the_notification() {
+        use egui::{TextBuffer as _, text::CharIndex};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let chat = "123@g.us";
+        app.chats.push(group_chat(3));
+        app.open_chat(chat.into());
+        app.composer = "Literal @all; @to".into();
+        app.apply(
+            Action::InsertMention {
+                id: crate::mentions::ALL_ID.into(),
+                name: "all".into(),
+                start: "Literal @all; ".len(),
+                end: app.composer.len(),
+            },
+            &ctx,
+        );
+        {
+            let mut text = app.composer_buffer();
+            text.insert_text("✓ ", CharIndex(0));
+        }
+        assert!(selected_everyone(&app.composer, &app.composer_mentions));
+
+        let at = app.composer[..app.composer.rfind('@').unwrap()].chars().count();
+        {
+            let mut text = app.composer_buffer();
+            text.delete_char_range(CharIndex(at)..CharIndex(at + 4));
+            text.insert_text("@all", CharIndex(at));
+        }
+        let (text, mentions) = app.encode_composer_mentions(chat, app.composer.clone());
+        assert_eq!(text, "✓ Literal @all; @all ");
+        assert!(mentions.is_empty());
+    }
+
+    #[test]
+    fn an_everyone_caption_survives_an_unsupported_attachment_until_it_can_send() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let chat = "123@g.us";
+        app.chats.push(group_chat(3));
+        app.open_chat(chat.into());
+        app.composer = "  @al".into();
+        app.apply(
+            Action::InsertMention {
+                id: crate::mentions::ALL_ID.into(),
+                name: "all".into(),
+                start: 2,
+                end: app.composer.len(),
+            },
+            &ctx,
+        );
+        app.stage_documents(vec!["document.jpg".into()]);
+        app.stage_files(vec!["clip.mp4".into()]);
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let account = app.account().id.clone();
+        let caption = std::mem::take(&mut app.composer);
+        app.send_pending(account.clone(), chat.into(), caption, app.composer_mentions());
+        assert_eq!(app.composer, "  @all ");
+        assert!(selected_everyone(&app.composer, &app.composer_mentions));
+        assert_eq!(app.pending.len(), 2);
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|command| matches!(command, Command::SendFiles { .. }))
+        );
+
+        app.apply(Action::RemovePending(0), &ctx);
+        let caption = std::mem::take(&mut app.composer);
+        app.send_pending(account, chat.into(), caption, app.composer_mentions());
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+                command, Command::SendFiles { paths, caption: Some(caption), mentions, .. }
+                    if paths == [PathBuf::from("clip.mp4")]
+                        && caption == "@all" && mentions == [crate::mentions::ALL_ID]
+            ))
         );
     }
 
@@ -35181,6 +35995,80 @@ mod tests {
         assert!(app.backend.take_demo_commands().iter().all(|command| {
             !matches!(command, Command::JoinCommunitySubgroup { .. })
         }));
+    }
+
+    #[test]
+    fn candidate_community_subgroup_requires_a_current_preview_and_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        app.backend.record_demo_commands();
+        app.link = LinkStatus::Connected;
+        let ctx = egui::Context::default();
+        app.communities = vec![crate::model::CommunityInfo {
+            id: "1001@g.us".into(),
+            subgroups: vec![crate::model::CommunitySubgroup {
+                id: "1002@g.us".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        app.apply_backend_event(Event::CommunitySubgroupJoinAvailable(true), true);
+        let select = || Action::JoinCommunitySubgroup {
+            community: "1001@g.us".into(),
+            subgroup: "1002@g.us".into(),
+        };
+        let reply = |request, joining, result| Event::CommunitySubgroupResult {
+            community: "1001@g.us".into(),
+            subgroup: "1002@g.us".into(),
+            request,
+            joining,
+            result: Ok(result),
+        };
+        let ready = || CommunitySubgroupStatus::Ready {
+            subject: "Fixture subgroup".into(),
+            approval: true,
+        };
+
+        app.apply(select(), &ctx);
+        let first = app.community_subgroup_request;
+        assert!(matches!(
+            app.backend.take_demo_commands().as_slice(),
+            [Command::CommunitySubgroup { approval: None, .. }]
+        ));
+        app.apply(Action::ConfirmCommunitySubgroup(first), &ctx);
+        assert!(app.backend.take_demo_commands().is_empty());
+        app.apply(Action::CloseDialog, &ctx);
+        app.apply(select(), &ctx);
+        let second = app.community_subgroup_request;
+        app.backend.take_demo_commands();
+
+        app.apply_backend_event(reply(first, false, ready()), true);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::CommunitySubgroup {
+                state: CommunitySubgroupDialog::Loading,
+                ..
+            })
+        ));
+        app.apply_backend_event(reply(second, false, ready()), true);
+        app.apply(Action::ConfirmCommunitySubgroup(second), &ctx);
+        app.apply(Action::ConfirmCommunitySubgroup(second), &ctx);
+        assert!(matches!(
+            app.backend.take_demo_commands().as_slice(),
+            [Command::CommunitySubgroup {
+                approval: Some(true),
+                ..
+            }]
+        ));
+        app.apply_backend_event(reply(second, true, CommunitySubgroupStatus::Pending), true);
+        assert!(app.open_chat.is_none());
+        assert!(app.dialog.is_none());
+        assert!(app.joining_subgroups.is_empty());
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::OpenChat(_)))
+        );
     }
 
     #[test]

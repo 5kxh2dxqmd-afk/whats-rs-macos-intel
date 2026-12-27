@@ -1,8 +1,10 @@
-//! Proxy support for the WhatsApp connection, media, and update checks.
+//! Proxy support for the desktop preview.
 //!
-//! The proxy comes from Settings, or from `ALL_PROXY` / `HTTPS_PROXY` when
-//! the setting is empty. `http://`, `socks5://`, and `socks5h://` proxies
-//! are supported, with an optional `user:password@`.
+//! The preview bridge accepts only an explicit `http://` HTTP CONNECT proxy
+//! without credentials (`http-connect-v1`). The legacy parser below still
+//! supports the schemes used by the retained regression worker, while the
+//! preview startup path validates and exposes only the bridge contract.
+//! No proxy setting goes direct; an ambient proxy environment blocks startup.
 
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -22,6 +24,92 @@ const ENV_VARS: [&str; 4] = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_pro
 /// names the address, which may hold credentials.
 const UNUSABLE: &str =
     "This proxy address can't be used for downloads. Check the user name and password.";
+
+/// The proxy mode the preview bridge acknowledges in `hello.proxy`.
+pub const PREVIEW_PROXY_MODE: &str = "http-connect-v1";
+/// The bridge's fixed refusal for an endpoint outside its proxy contract.
+/// It never echoes the endpoint, which might contain credentials.
+pub const PREVIEW_PROXY_INVALID: &str =
+    "Use an HTTP CONNECT proxy address without credentials.";
+
+/// A validated explicit HTTP CONNECT proxy endpoint for the preview bridge.
+///
+/// Mirrors `bridge/src/preview-proxy.ts`: literal `http://host[:port]`, no
+/// credentials, path, query, fragment, whitespace, controls or backslash, and
+/// no port zero. Validation never includes the rejected value in an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewProxy {
+    endpoint: String,
+}
+
+impl PreviewProxy {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let invalid = || PREVIEW_PROXY_INVALID.to_owned();
+        if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(invalid());
+        }
+        let rest = value
+            .strip_prefix("http://")
+            .ok_or_else(|| PREVIEW_PROXY_INVALID.to_owned())?;
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| matches!(c, '/' | '@' | '?' | '#' | '\\'))
+        {
+            return Err(invalid());
+        }
+        let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+        if url.scheme() != "http"
+            || url.host_str().is_none_or(str::is_empty)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port() == Some(0)
+            || !matches!(url.path(), "" | "/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            endpoint: value.to_owned(),
+        })
+    }
+
+    /// The endpoint sent to the bridge, already validated.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// The only mode this endpoint may be paired with.
+    pub fn mode(&self) -> &'static str {
+        PREVIEW_PROXY_MODE
+    }
+}
+
+/// Parses the saved preview proxy setting. Empty means direct mode.
+pub fn preview_proxy_from_setting(setting: &str) -> Result<Option<PreviewProxy>, String> {
+    let value = setting.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    PreviewProxy::parse(value).map(Some)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum PreviewConfiguration {
+    #[default]
+    Direct,
+    Proxy(PreviewProxy),
+    /// An unsupported setting or an environment proxy: refuse every route
+    /// rather than degrade to a direct connection.
+    Blocked,
+}
+
+fn preview_configuration() -> &'static RwLock<PreviewConfiguration> {
+    static PREVIEW: OnceLock<RwLock<PreviewConfiguration>> = OnceLock::new();
+    PREVIEW.get_or_init(|| RwLock::new(PreviewConfiguration::Direct))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scheme {
@@ -406,15 +494,65 @@ fn configured() -> &'static RwLock<Configured> {
     })
 }
 
-/// Applies the Settings value. An invalid value is ignored, so Settings
-/// validates before saving.
+/// Applies the Settings value. Settings validates before saving, and an
+/// invalid non-empty value leaves the preview blocked instead of direct.
 pub fn configure(setting: &str) {
+    let trimmed = setting.trim();
+    {
+        let mut configured = configured().write().unwrap_or_else(|e| e.into_inner());
+        if configured.setting != trimmed {
+            configured.setting = trimmed.to_owned();
+            configured.agent = None;
+        }
+    }
+    let preview = if trimmed.is_empty() {
+        PreviewConfiguration::Direct
+    } else {
+        match PreviewProxy::parse(trimmed) {
+            Ok(proxy) => PreviewConfiguration::Proxy(proxy),
+            Err(_) => PreviewConfiguration::Blocked,
+        }
+    };
+    *preview_configuration()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = preview;
+}
+
+/// Blocks every route for this process. Used when the environment carries a
+/// proxy the preview cannot honor, even if the saved setting is empty.
+pub fn block_preview_proxy() {
+    *preview_configuration()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = PreviewConfiguration::Blocked;
     let mut configured = configured().write().unwrap_or_else(|e| e.into_inner());
-    if configured.setting != setting.trim() {
-        configured.setting = setting.trim().to_owned();
-        configured.agent = None;
+    configured.setting.clear();
+    configured.agent = None;
+}
+
+/// The preview's validated proxy, `None` for direct mode, or an error when
+/// the configuration is blocked and must stay offline.
+pub fn preview_proxy() -> Result<Option<PreviewProxy>, String> {
+    match &*preview_configuration()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        PreviewConfiguration::Direct => Ok(None),
+        PreviewConfiguration::Proxy(proxy) => Ok(Some(proxy.clone())),
+        PreviewConfiguration::Blocked => Err(PREVIEW_PROXY_INVALID.to_owned()),
     }
 }
+
+/// Whether direct desktop fetches must be refused in the current mode.
+pub fn preview_proxy_blocks_direct() -> bool {
+    let state = preview_configuration()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    !matches!(&*state, PreviewConfiguration::Direct)
+}
+
+/// Serializes tests that change the process-wide preview configuration.
+#[cfg(test)]
+pub(crate) static PREVIEW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The proxy chosen in Settings, if any.
 pub fn from_settings() -> Option<Proxy> {
@@ -863,6 +1001,89 @@ mod tests {
         let proxy = Proxy::parse(&format!("http://{address}")).unwrap();
         let error = proxy.connect("web.whatsapp.com", 443).await.unwrap_err();
         assert!(error.to_string().contains("user name or password"));
+    }
+
+    struct ResetPreview;
+    impl Drop for ResetPreview {
+        fn drop(&mut self) {
+            configure("");
+        }
+    }
+
+    #[test]
+    fn preview_proxy_accepts_only_explicit_http_connect_without_credentials() {
+        for endpoint in [
+            "http://proxy.invalid:8080",
+            "http://proxy.invalid:8080/",
+            "http://proxy.invalid",
+            "http://[::1]:8080",
+        ] {
+            let proxy = PreviewProxy::parse(endpoint).unwrap();
+            assert_eq!(proxy.endpoint(), endpoint);
+            assert_eq!(proxy.mode(), PREVIEW_PROXY_MODE);
+        }
+        for endpoint in [
+            "",
+            " ",
+            "proxy.invalid:8080",
+            "HTTP://proxy.invalid:8080",
+            "socks5://proxy.invalid:8080",
+            "socks5h://proxy.invalid:8080",
+            "socks://proxy.invalid:8080",
+            "https://proxy.invalid:8080",
+            "http://",
+            "http:///path",
+            "http://proxy.invalid:0",
+            "http://proxy.invalid:00",
+            "http://proxy.invalid:65536",
+            "http://proxy.invalid/file",
+            "http://proxy.invalid/?q=1",
+            "http://proxy.invalid/#x",
+            "http://proxy.invalid:8080//",
+            "http://proxy.invalid:8080\\",
+            "http://proxy.invalid:8080\n",
+            "http://proxy.invalid\u{0000}:8080",
+            "http://user:fixture-secret@proxy.invalid:8080",
+            "http://user@proxy.invalid:8080",
+        ] {
+            let error = PreviewProxy::parse(endpoint).unwrap_err();
+            assert_eq!(error, PREVIEW_PROXY_INVALID, "{endpoint:?}");
+            assert!(!error.contains("fixture-secret"));
+        }
+        assert!(preview_proxy_from_setting("  ").unwrap().is_none());
+        assert_eq!(
+            preview_proxy_from_setting(" http://proxy.invalid:8080 ").unwrap().unwrap().endpoint(),
+            "http://proxy.invalid:8080"
+        );
+    }
+
+    #[test]
+    fn preview_proxy_state_blocks_invalid_and_environment_modes() {
+        let _lock = PREVIEW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetPreview;
+        configure("http://proxy.invalid:8080/");
+        let configured = preview_proxy().unwrap().unwrap();
+        assert_eq!(configured.endpoint(), "http://proxy.invalid:8080/");
+        assert_eq!(configured.mode(), "http-connect-v1");
+        assert!(preview_proxy_blocks_direct());
+
+        for unsupported in [
+            "socks5h://proxy.invalid:1080",
+            "https://proxy.invalid:8443",
+            "http://user:fixture-secret@proxy.invalid:8080",
+            "not a proxy",
+        ] {
+            configure(unsupported);
+            assert!(preview_proxy().is_err(), "{unsupported}");
+            assert!(preview_proxy_blocks_direct(), "{unsupported}");
+        }
+
+        configure("");
+        assert_eq!(preview_proxy(), Ok(None));
+        assert!(!preview_proxy_blocks_direct());
+        block_preview_proxy();
+        assert!(preview_proxy().is_err());
+        assert!(preview_proxy_blocks_direct());
     }
 }
 

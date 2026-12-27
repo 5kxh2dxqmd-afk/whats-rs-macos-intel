@@ -58,6 +58,14 @@ pub(super) fn archive_failure(locale: crate::i18n::Locale, error: &anyhow::Error
                     locale,
                     "Unlock your OS keyring and restart ZapFast",
                 ),
+                "Invalid Dak backup folder name" => crate::i18n::gettext(
+                    locale,
+                    "Invalid Dak backup folder name",
+                ),
+                "The Dak backup already has a recovery key" => crate::i18n::gettext(
+                    locale,
+                    "The Dak backup already has a recovery key",
+                ),
                 "The archive key in the OS keyring is invalid" => crate::i18n::gettext(
                     locale,
                     "The archive key in the OS keyring is invalid",
@@ -272,6 +280,16 @@ pub(super) fn search_gifs(
         return Err(GifError {
             message: crate::i18n::gettext(locale, "GIF search needs a GIPHY API key.").into_owned(),
             bad_key: true,
+        });
+    }
+    if crate::proxy::preview_proxy_blocks_direct() {
+        return Err(GifError {
+            message: crate::i18n::gettext(
+                locale,
+                "GIF search is disabled while using a preview proxy.",
+            )
+            .into_owned(),
+            bad_key: false,
         });
     }
     let key = percent_encode(key.trim());
@@ -504,6 +522,9 @@ pub(super) fn giphy_media_uri(url: &str) -> Option<ureq::http::Uri> {
 }
 
 fn download_giphy(url: &str, limit: u64) -> Option<Vec<u8>> {
+    if crate::proxy::preview_proxy_blocks_direct() {
+        return None;
+    }
     let uri = giphy_media_uri(url)?;
     let mut response = crate::proxy::agent()
         .get(uri)
@@ -597,4 +618,38 @@ pub(super) fn gif_next_offset(
     let max = if query.trim().is_empty() { 499 } else { 4999 };
     (count > 0 && next <= max && total.map_or(count >= 24, |total| (next as u64) < total))
         .then_some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_mode_refuses_giphy_before_network() {
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetPreview;
+        impl Drop for ResetPreview {
+            fn drop(&mut self) {
+                crate::proxy::configure("");
+            }
+        }
+        let _reset = ResetPreview;
+        crate::proxy::configure("http://proxy.invalid:8080");
+        assert!(
+            download_giphy_mp4("https://media2.giphy.com/media/fixture/200w.mp4").is_none()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let error = search_gifs(
+            crate::i18n::Locale::English,
+            "fixture",
+            "fixture-key",
+            dir.path(),
+            0,
+        )
+        .unwrap_err();
+        assert!(!error.bad_key);
+        assert!(error.message.contains("preview proxy"), "{}", error.message);
+    }
 }

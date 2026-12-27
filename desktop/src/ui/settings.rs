@@ -908,25 +908,54 @@ fn sections(app: &App) -> Vec<Section> {
             |settings| &mut settings.download_updates_automatically,
         );
     }
+    let saved_proxy = crate::proxy::preview_proxy_from_setting(&app.settings.proxy);
     let description = if App::preview_has_proxy_environment() {
         translated(
             locale,
-            "This preview cannot use a WhatsApp proxy. Clear any saved proxy, unset ALL_PROXY, HTTPS_PROXY, and HTTP_PROXY (including lowercase), and restart to connect directly.",
+            "A proxy in the environment blocks this preview. Unset ALL_PROXY, HTTPS_PROXY, and HTTP_PROXY (including lowercase), then restart to connect directly.",
         )
-    } else if !app.settings.proxy.is_empty() {
+    } else if saved_proxy.is_err() {
         translated(
             locale,
-            "This preview cannot use a WhatsApp proxy. Clear the saved proxy and restart to connect directly.",
+            "This saved proxy is not supported. Use an explicit http:// HTTP CONNECT proxy without a user name or password, or clear it, then restart.",
         )
     } else {
-        translated(locale, "This preview cannot use a WhatsApp proxy.")
+        translated(
+            locale,
+            "Use an explicit http:// HTTP CONNECT proxy without a user name or password. Empty connects directly; a change reconnects.",
+        )
     };
     system.row(translated(locale, "Proxy"), description, move |ui, app| {
-        if !app.settings.proxy.is_empty() {
-            let label = crate::i18n::gettext(locale, "Clear saved proxy");
-            if theme::pill_button(ui, &app.palette, &label, false).clicked() {
-                app.actions.push(Action::SetProxy(String::new()));
+        let id = egui::Id::unique("settings-proxy-draft");
+        let mut draft = ui
+            .data(|data| data.get_temp::<String>(id))
+            .unwrap_or_else(|| app.settings.proxy.clone());
+        let has_saved = !app.settings.proxy.is_empty();
+        let mut commit = None;
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                widgets::one_line(&mut draft)
+                    .bidi_hint_text(ui, "http://127.0.0.1:8080", theme::regular(13.0))
+                    .font(theme::regular(13.0))
+                    .text_color(palette.text)
+                    .desired_width(220.0),
+            );
+            if response.lost_focus() {
+                commit = Some(draft.clone());
+                ui.data_mut(|data| data.remove::<String>(id));
+            } else if response.has_focus() {
+                ui.data_mut(|data| data.insert_temp(id, draft.clone()));
             }
+            if has_saved {
+                let label = crate::i18n::gettext(locale, "Clear saved proxy");
+                if theme::pill_button(ui, &app.palette, &label, false).clicked() {
+                    ui.data_mut(|data| data.remove::<String>(id));
+                    commit = Some(String::new());
+                }
+            }
+        });
+        if let Some(value) = commit {
+            app.actions.push(Action::SetProxy(value));
         }
     });
     system.row(
@@ -974,6 +1003,30 @@ fn sections(app: &App) -> Vec<Section> {
     }
 
     let mut files = Section::new(translated(locale, "Files"));
+    let import_detail = if app.dak_import_pending() {
+        "Preparing Dak history import…"
+    } else if app.settings.chat_lock_code_hash.is_none() {
+        "Set up the preview’s Locked Chats code before importing Dak history."
+    } else if !app.link.is_connected() {
+        "Connect the preview to the same WhatsApp account as Dak."
+    } else {
+        "Copy verified permanent text into already-locked direct chats. Choose a Dak profile folder and a separate folder for its encrypted backup."
+    };
+    files.row(
+        translated(locale, "Import Dak history"),
+        translated(locale, import_detail),
+        move |ui, app| {
+            let label = crate::i18n::gettext(locale, "Choose folders…");
+            if ui
+                .add_enabled_ui(app.can_import_dak_history(), |ui| {
+                    theme::pill_button(ui, &palette, &label, false).clicked()
+                })
+                .inner
+            {
+                app.actions.push(Action::ImportDakHistory);
+            }
+        },
+    );
     // The account on screen: each number keeps its own archive and media.
     let state = app.account().dirs.state.clone();
     let open_folder = crate::i18n::gettext(locale, "Open folder");

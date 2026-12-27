@@ -1,8 +1,9 @@
 # Exercises preview packaging with a synthetic desktop executable and the built bridge.
 # Requires the same Node runtime and bridge build as package-desktop.ps1.
-# Validates strict default rejection of desktop crate notice gaps before artifact
-# publication, and successful -LocalSmokeOnly packaging with its distinct ZIP name,
-# non-distributable marker, and included desktop-crates/manifest.json gap manifest.
+# Validates strict default rejection while desktop crate legal-review items remain
+# (even with zero explicit notice/source gaps), and successful -LocalSmokeOnly
+# packaging with its distinct ZIP name, non-distributable marker, and included
+# desktop-crates/manifest.json gap/legal-review records.
 # Runs the extracted FFmpeg tools with no third-party programs on PATH.
 $ErrorActionPreference = 'Stop'
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -24,8 +25,8 @@ try {
 
     Push-Location -LiteralPath $temp
     try {
-        # Default packaging must reject unresolved crate notice gaps before
-        # publishing and must preserve an existing distribution artifact.
+        # Default packaging must still reject unresolved crate legal-review items
+        # before publishing and must preserve an existing distribution artifact.
         New-Item -ItemType Directory -Path $strictOutput | Out-Null
         $existingPreview = Join-Path $strictOutput $previewZipName
         [System.IO.File]::WriteAllText($existingPreview, 'existing preview sentinel', [System.Text.UTF8Encoding]::new($false))
@@ -35,24 +36,24 @@ try {
         } catch {
             $message = $_.Exception.Message
             if ($message -notlike '*Desktop crate notice assembly rejected packaging*' -or
-                $message -notlike '*Explicit notice/source gaps remain*' -or
+                $message -notlike '*Unresolved legal-review items remain*' -or
                 $message -notlike '*-LocalSmokeOnly*') {
                 throw
             }
             $strictRejected = $true
         }
         if (!$strictRejected) {
-            throw 'Default packaging did not reject unresolved desktop crate notice gaps.'
+            throw 'Default packaging did not reject unresolved desktop crate legal-review items.'
         }
         if ((Get-Content -LiteralPath $existingPreview -Raw) -cne 'existing preview sentinel') {
-            throw 'Strict gap rejection modified the existing preview artifact.'
+            throw 'Strict legal-review rejection modified the existing preview artifact.'
         }
         $strictFiles = @(Get-ChildItem -LiteralPath $strictOutput -Force)
         if ($strictFiles.Count -ne 1 -or $strictFiles[0].Name -ne $previewZipName) {
-            throw 'Strict gap rejection published an unexpected artifact.'
+            throw 'Strict legal-review rejection published an unexpected artifact.'
         }
         if (Test-Path -LiteralPath (Join-Path $strictOutput $zipName)) {
-            throw 'Strict gap rejection created a local smoke artifact.'
+            throw 'Strict legal-review rejection created a local smoke artifact.'
         }
 
         # Explicit -LocalSmokeOnly allows the synthetic fixture to be packaged as
@@ -94,33 +95,62 @@ try {
         'desktop-crates/SOURCE-AVAILABILITY.md',
         'desktop-crates/manifest.json',
         'desktop-crates/manifest.csv',
-        'desktop-crates/MPL-SOURCES/LICENSE-MPL-2.0.txt'
+        'desktop-crates/MPL-SOURCES/LICENSE-MPL-2.0.txt',
+        'desktop-crates/licenses/crates/crc32c-0.6.8/upstream/LICENSE-APACHE',
+        'desktop-crates/licenses/crates/crc32c-0.6.8/upstream/LICENSE-MIT',
+        'desktop-crates/licenses/crates/crc32c-0.6.8/upstream/LICENSE-zlib.txt',
+        'desktop-crates/licenses/crates/crc32c-0.6.8/upstream/NOTICE-crc32.c.txt',
+        'desktop-crates/licenses/crates/oncemutex-0.1.1/upstream/LICENSE-Apache-2.0-SPDX.txt',
+        'desktop-crates/licenses/crates/oncemutex-0.1.1/upstream/LICENSE-MIT-SPDX-template.txt',
+        'desktop-crates/licenses/crates/oncemutex-0.1.1/upstream/METADATA-NOTICE.txt',
+        'desktop-crates/licenses/crates/openh264-0.9.10/upstream/LICENSE-BSD-2-Clause-SPDX-template.txt',
+        'desktop-crates/licenses/crates/openh264-0.9.10/upstream/METADATA-NOTICE.txt',
+        'desktop-crates/licenses/crates/openh264-sys2-0.9.10/upstream/LICENSE'
     )) {
         if (!(Test-Path -LiteralPath (Join-Path $unpacked $file) -PathType Leaf)) {
             throw "Missing ZIP entry: $file"
         }
     }
 
-    # The smoke ZIP must carry the gap manifest and non-distributable marker.
+    # The smoke ZIP must carry zero explicit gaps, pending legal-review items,
+    # their counts and the non-distributable marker.
     $crateManifest = Get-Content -LiteralPath (Join-Path $unpacked 'desktop-crates/manifest.json') -Raw | ConvertFrom-Json
     $gaps = @($crateManifest.gaps)
-    if ($gaps.Count -le 0) {
-        throw 'Expected explicit desktop crate notice gaps in the local smoke manifest.'
+    if ($gaps.Count -ne 0) {
+        throw "Expected zero explicit desktop crate notice gaps in the local smoke manifest; found $($gaps.Count)."
+    }
+    $legalReviewItems = @($crateManifest.legalReviewItems)
+    if ($legalReviewItems.Count -le 0) {
+        throw 'Expected pending desktop crate legal-review items in the local smoke manifest.'
+    }
+    if ($crateManifest.counts.gapPackages -ne 0 -or
+        $crateManifest.counts.explicitGapEntries -ne 0 -or
+        $crateManifest.counts.legalReviewItemCount -ne $legalReviewItems.Count) {
+        throw 'The local smoke crate manifest has unexpected gap/legal-review counts.'
     }
     if ($crateManifest.counts.activePackages -le 0 -or $crateManifest.counts.mplSourcePackages -le 0) {
         throw 'The local smoke crate manifest has unexpected counts.'
     }
-    $gapPackages = @($gaps | ForEach-Object { $_.package } | Sort-Object -Unique)
-    foreach ($expectedGap in @('crc32c', 'oncemutex', 'openh264')) {
-        if ($gapPackages -notcontains $expectedGap) {
-            throw "Expected gap package missing from smoke manifest: $expectedGap"
+    $legalPackages = @($legalReviewItems | Where-Object { $_.package } | ForEach-Object { $_.package } | Sort-Object -Unique)
+    foreach ($expectedReviewPackage in @('crc32c', 'oncemutex', 'openh264')) {
+        if ($legalPackages -notcontains $expectedReviewPackage) {
+            throw "Expected legal-review package missing from smoke manifest: $expectedReviewPackage"
         }
+        $packageEntry = @($crateManifest.packages | Where-Object { $_.name -eq $expectedReviewPackage })
+        if ($packageEntry.Count -ne 1 -or @($packageEntry[0].legalReviewItems).Count -le 0) {
+            throw "Expected package legal-review items in smoke manifest: $expectedReviewPackage"
+        }
+    }
+    if (@($legalReviewItems | Where-Object { -not $_.package }).Count -le 0) {
+        throw 'Expected general legal-review items in the smoke manifest.'
     }
     $marker = Get-Content -LiteralPath (Join-Path $unpacked 'LOCAL-SMOKE-ONLY.txt') -Raw
     if ($marker -notmatch 'NOT FOR DISTRIBUTION' -or
         $marker -notmatch 'desktop-crates/manifest\.json' -or
-        $marker -notmatch "gap entries included in this archive: $($gaps.Count)") {
-        throw 'The LOCAL-SMOKE-ONLY marker is missing required non-distributable/gap details.'
+        $marker -notmatch 'gap entries included in this archive: 0' -or
+        $marker -notmatch "legal-review items pending in this archive: $($legalReviewItems.Count)" -or
+        $marker -notmatch 'Legal-review items \(not legal clearance\)') {
+        throw 'The LOCAL-SMOKE-ONLY marker is missing required non-distributable/gap/legal-review details.'
     }
     if (@($crateManifest.mplSources).Count -gt 0) {
         $mpl = @($crateManifest.mplSources)[0]

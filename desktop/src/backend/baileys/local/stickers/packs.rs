@@ -233,7 +233,10 @@ pub(in crate::backend::baileys) fn response(
     }
     let ok = value.get("ok");
     match pending.kind {
-        PendingKind::Favorite(change) => favorites::complete(w, change, ok.is_some_and(Value::is_null)),
+        PendingKind::Favorite(change) => {
+            let confirmed = ok.is_some_and(Value::is_null) && value.get("error").is_none();
+            favorites::complete(w, change, confirmed);
+        }
         PendingKind::Send { mut fallback, _staging } => {
             if let Some(timestamp) = ok.and_then(|ok| ok["ts"].as_i64()).filter(|ts| *ts > 0) {
                 fallback["ts"] = json!(timestamp);
@@ -741,5 +744,161 @@ mod tests {
         );
         assert!(stage.path().join("000.webp").is_file());
         assert!(prepare_native(&archive, &dirs, stage.path()).is_err());
+    }
+
+    const ACCOUNT: &str = "15550000000@s.whatsapp.net";
+    const OTHER_ACCOUNT: &str = "15550000001@s.whatsapp.net";
+    const FAVORITE_HASH: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn info(received: &std::sync::mpsc::Receiver<Event>) -> String {
+        match received.try_recv().unwrap() {
+            Event::Info(text) => text,
+            _ => panic!("expected an informational notice"),
+        }
+    }
+
+    fn with_favorite_worker(
+        test: impl FnOnce(&mut Worker<'_>, &std::sync::mpsc::Receiver<Event>, PathBuf),
+    ) {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        w.archive.set_meta(ACCOUNT_KEY, ACCOUNT).unwrap();
+        w.me = Some(ACCOUNT.to_owned());
+        w.link = LinkStatus::Connected;
+        let (commands, _pending) = tokio::sync::mpsc::unbounded_channel();
+        w.deferred = Some(commands);
+        let path = std::env::temp_dir().join("dak-pack-favorite-fixture.webp");
+        persist(&w.archive, &json!({
+            "event": "messages", "origin": "history",
+            "messages": [{
+                "chat": CHAT, "id": "favorite-source", "ts": 10, "kind": "sticker", "text": "",
+                "fromMe": false, "media": { "mime": "image/webp", "size": 10 }
+            }],
+        })).unwrap();
+        w.archive
+            .set_media_path(CHAT, "favorite-source", &path)
+            .unwrap();
+        test(&mut w, &received, path);
+    }
+
+    fn favorite_change(
+        w: &mut Worker<'_>,
+        path: &Path,
+        favorite: bool,
+    ) -> favorites::Change {
+        let cmd = favorites::changed(w, path.to_path_buf(), FAVORITE_HASH.to_owned(), favorite)
+            .unwrap();
+        let (_, change) = favorites::take(w, &cmd).unwrap().unwrap();
+        change
+    }
+
+    fn favorite_pending(w: &Worker<'_>, change: favorites::Change) -> Pending {
+        Pending {
+            owner: w.me.clone(),
+            account: Arc::clone(&w.local.sticker_session.0),
+            kind: PendingKind::Favorite(change),
+        }
+    }
+
+    #[test]
+    fn favorite_responses_only_confirm_a_null_ok_without_an_error() {
+        with_favorite_worker(|w, received, path| {
+            let change = favorite_change(w, &path, true);
+            let pending = favorite_pending(w, change);
+            response(w, pending, &json!({"ok": null})).unwrap();
+            assert!(info(received).contains("Favorite change sent to WhatsApp"));
+
+            let change = favorite_change(w, &path, true);
+            let pending = favorite_pending(w, change);
+            response(
+                w,
+                pending,
+                &json!({"ok": null, "error": "refused"}),
+            )
+            .unwrap();
+            assert!(info(received).contains("WhatsApp did not confirm the change"));
+
+            let change = favorite_change(w, &path, false);
+            let pending = favorite_pending(w, change);
+            response(w, pending, &json!({"error": "offline"})).unwrap();
+            assert!(info(received).contains("Favorite removed here; WhatsApp did not confirm"));
+
+            let change = favorite_change(w, &path, false);
+            let pending = favorite_pending(w, change);
+            response(w, pending, &json!({})).unwrap();
+            assert!(info(received).contains("WhatsApp did not confirm the change"));
+        });
+    }
+
+    #[test]
+    fn stale_out_of_order_and_foreign_favorite_responses_stay_quiet() {
+        with_favorite_worker(|w, received, path| {
+            let first = favorite_change(w, &path, true);
+            let second = favorite_change(w, &path, false);
+            let pending = favorite_pending(w, second);
+            response(w, pending, &json!({"ok": null})).unwrap();
+            assert!(info(received).contains("Favorite removal sent"));
+            let pending = favorite_pending(w, first);
+            response(w, pending, &json!({"error": "late"})).unwrap();
+            assert!(received.try_recv().is_err());
+
+            let foreign = favorite_change(w, &path, true);
+            let mut pending = favorite_pending(w, foreign);
+            pending.owner = Some(OTHER_ACCOUNT.to_owned());
+            response(w, pending, &json!({"ok": null})).unwrap();
+            assert!(received.try_recv().is_err());
+
+            let change = favorite_change(w, &path, true);
+            let pending = favorite_pending(w, change);
+            w.local.sticker_session.reset();
+            response(w, pending, &json!({"ok": null})).unwrap();
+            assert!(received.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn a_missing_pack_source_reports_unavailable_and_foreign_responses_are_ignored() {
+        with_favorite_worker(|w, received, _path| {
+            persist(&w.archive, &json!({
+                "event": "messages", "origin": "history",
+                "messages": [{
+                    "chat": CHAT, "id": "pack-source", "ts": 5, "kind": "stickerPack", "text": "",
+                    "fromMe": false,
+                    "media": { "stickerPack": { "name": "Fixture", "publisher": "Sender", "count": 1 } }
+                }],
+            })).unwrap();
+            let source = source(&w.archive, CHAT, "pack-source").unwrap().unwrap();
+            let foreign = Pending {
+                owner: Some(OTHER_ACCOUNT.to_owned()),
+                account: Arc::clone(&w.local.sticker_session.0),
+                kind: PendingKind::View {
+                    serial: w.local.sticker_session.1.serial,
+                    source: source.clone(),
+                    staging: tempfile::tempdir().unwrap(),
+                },
+            };
+            response(w, foreign, &json!({"ok": {"path": "x", "stickerPack": {}}})).unwrap();
+            assert!(received.try_recv().is_err());
+
+            w.archive.delete_message(CHAT, "pack-source").unwrap();
+            let missing = Pending {
+                owner: Some(ACCOUNT.to_owned()),
+                account: Arc::clone(&w.local.sticker_session.0),
+                kind: PendingKind::View {
+                    serial: w.local.sticker_session.1.serial,
+                    source,
+                    staging: tempfile::tempdir().unwrap(),
+                },
+            };
+            response(w, missing, &json!({"ok": {"path": "x", "stickerPack": {}}})).unwrap();
+            assert!(matches!(
+                received.try_recv().unwrap(),
+                Event::StickerPackPreview(Err(error)) if error.contains("no longer available")
+            ));
+        });
     }
 }

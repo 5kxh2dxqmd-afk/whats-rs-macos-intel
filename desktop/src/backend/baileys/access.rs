@@ -28,10 +28,30 @@ const MAX_TEXT: usize = 2_000;
 const MAX_SCAN: usize = 1_000;
 const PAGE: usize = 50;
 
+const DENIED_UNAVAILABLE: &str = "Access denied or unavailable. This preview can only read one eligible WhatsApp chat after it is explicitly approved in the desktop app while ZapFast is connected and unlocked.";
+const DENIED_NOT_READY: &str =
+    "Access denied. Complete preview initialization before calling tools.";
+const DENIED_INVALID_TOOL: &str =
+    "Access denied. Only read_recent and search_messages for the approved chat are supported.";
+const DENIED_UNAPPROVED: &str =
+    "Access denied. Approve one eligible chat for this preview in the desktop app first.";
+const DENIED_LOCKED_OR_DISCONNECTED: &str =
+    "Access denied. ZapFast is locked, disconnected, or has no verified account.";
+const DENIED_LOCKED_CHAT: &str = "Access denied. The approved chat is locked.";
+const DENIED_UNVERIFIED: &str = "Access denied. This preview cannot verify that the approved chat is unlocked and that its messages are permanent, so no messages were disclosed.";
+const DENIED_INELIGIBLE: &str =
+    "Access denied. The approved chat is no longer eligible for this preview or belongs to another account.";
+const DENIED_READ_FAILED: &str = "Access denied. The approved chat could not be read.";
+const DENIED_REVOKED: &str =
+    "Access denied. The preview approval was revoked before the request completed.";
+const DENIED_AUDIT_FAILED: &str =
+    "Access denied. The preview could not write its audit log, so no messages were disclosed.";
+
 pub(in crate::backend) struct Access {
     audit: PathBuf,
     account: Option<String>,
     app_unlocked: bool,
+    /// One exact chat approved for this live lease only; never persisted.
     approved: Option<String>,
     #[cfg(test)]
     protocol: wire::Protocol,
@@ -108,6 +128,10 @@ impl Access {
         self.approved.as_deref()
     }
 
+    pub(in crate::backend) fn deny_approval(&self) {
+        let _ = self.audit("approval", "denied");
+    }
+
     /// Invoke in the owner's event loop, after current app/link events. Do
     /// not serve these on a detached archive connection or from a UI cache.
     #[cfg(test)]
@@ -133,8 +157,15 @@ impl Access {
         match self.protocol.receive(request) {
             wire::Incoming::Reply(reply) => Some(reply),
             wire::Incoming::Notification => None,
-            wire::Incoming::Tool { id, params, ready } =>
-                Some(self.tool(archive, id, params, ready, lock, evidence)),
+            wire::Incoming::Tool { id, params, ready } => Some(self.tool(
+                archive,
+                id,
+                params,
+                ready,
+                lock,
+                evidence,
+                || false,
+            )),
         }
     }
 
@@ -146,28 +177,78 @@ impl Access {
         ready: bool,
         lock: LockState,
         evidence: impl Fn(&Message) -> Expiry,
+        revoked: impl Fn() -> bool,
     ) -> Value {
-        let rows = Operation::parse(params).filter(|_| ready).and_then(|operation| {
-            let chat = self.approved.as_deref().filter(|_| {
-                self.app_unlocked && self.account.is_some() && lock == LockState::Unlocked
-            })?;
-            if !self.chat_eligible(archive, chat).ok()? {
-                return None;
+        let mut outcome = if !ready {
+            Err(DENIED_NOT_READY)
+        } else {
+            match Operation::parse(params) {
+                None => Err(DENIED_INVALID_TOOL),
+                Some(operation) => {
+                    self.approved_read(archive, operation, lock, evidence, &revoked)
+                }
             }
-            read(archive, chat, operation, evidence).ok()
-        });
-        let outcome = if rows.is_some() { "allowed" } else { "denied" };
-        let recorded = self.audit(Operation::audit_name(params), outcome).is_ok();
-        match rows.filter(|_| recorded) {
-            Some(rows) => json!({"jsonrpc":"2.0","id":id,"result":{
+        };
+        if outcome.is_ok() && revoked() {
+            outcome = Err(DENIED_REVOKED);
+        }
+        let allowed = outcome.is_ok();
+        let recorded = self
+            .audit(
+                Operation::audit_name(params),
+                if allowed { "allowed" } else { "denied" },
+            )
+            .is_ok();
+        if outcome.is_ok() && revoked() {
+            let _ = self.audit(Operation::audit_name(params), "denied");
+            return denied_with(id, DENIED_REVOKED);
+        }
+        match outcome {
+            Ok(rows) if recorded => json!({"jsonrpc":"2.0","id":id,"result":{
                 "content":[{"type":"text","text":json!(rows).to_string()}]
             }}),
-            None => denied(id),
+            Ok(_) => denied_with(id, DENIED_AUDIT_FAILED),
+            Err(reason) => denied_with(id, reason),
         }
     }
 
+    fn approved_read(
+        &self,
+        archive: &Archive,
+        operation: Operation<'_>,
+        lock: LockState,
+        evidence: impl Fn(&Message) -> Expiry,
+        revoked: &impl Fn() -> bool,
+    ) -> Result<Vec<Value>, &'static str> {
+        if !self.app_unlocked || self.account.is_none() {
+            return Err(DENIED_LOCKED_OR_DISCONNECTED);
+        }
+        let Some(chat) = self.approved.as_deref() else {
+            return Err(DENIED_UNAPPROVED);
+        };
+        match lock {
+            LockState::Locked => return Err(DENIED_LOCKED_CHAT),
+            LockState::Unknown => return Err(DENIED_UNVERIFIED),
+            LockState::Unlocked => {}
+        }
+        if !self.chat_eligible(archive, chat).unwrap_or(false) {
+            return Err(DENIED_INELIGIBLE);
+        }
+        if revoked() {
+            return Err(DENIED_REVOKED);
+        }
+        let rows = read(archive, chat, operation, evidence).map_err(|_| DENIED_READ_FAILED)?;
+        if revoked() {
+            return Err(DENIED_REVOKED);
+        }
+        Ok(rows)
+    }
+
     fn chat_eligible(&self, archive: &Archive, id: &str) -> crate::archive::Result<bool> {
-        if archive.meta(super::ACCOUNT_KEY)?.as_deref() != self.account.as_deref() {
+        let Some(account) = self.account.as_deref() else {
+            return Ok(false);
+        };
+        if archive.meta(super::ACCOUNT_KEY)?.as_deref() != Some(account) {
             return Ok(false);
         }
         let Some((user, server)) = id.split_once('@') else {
@@ -205,9 +286,11 @@ impl Access {
 }
 
 fn denied(id: &Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":
-        "Access denied or unavailable. This preview cannot verify that the WhatsApp chat is unlocked."
-    }]}})
+    denied_with(id, DENIED_UNAVAILABLE)
+}
+
+fn denied_with(id: &Value, text: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}]}})
 }
 
 fn audit(path: &std::path::Path, operation: &str, decision: &str) -> io::Result<()> {

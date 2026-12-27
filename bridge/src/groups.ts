@@ -1,6 +1,6 @@
 import type { BinaryNode, GroupMetadata, GroupParticipant, WAMessage, WASocket } from 'baileys';
 import { getBinaryNodeChild, getBinaryNodeChildren, getBinaryNodeChildString, jidNormalizedUser, proto, S_WHATSAPP_NET } from 'baileys';
-import type { CommunityOverview, CommunitySubgroup, GroupEdit, GroupInvitePreview, GroupParticipantResult, GroupSnapshot } from './protocol.ts';
+import type { CommunityOverview, CommunitySubgroup, CommunitySubgroupTarget, GroupEdit, GroupInvitePreview, GroupParticipantResult, GroupSnapshot } from './protocol.ts';
 
 export const groupId = (id: unknown): id is string => typeof id === 'string' && /^[0-9]+(?:-[0-9]+)?@g\.us$/.test(id);
 const personId = (id: unknown): id is string => typeof id === 'string' && /^[0-9]+@(?:s\.whatsapp\.net|lid)$/.test(id);
@@ -155,6 +155,49 @@ export function invitePreview(meta: GroupMetadata): GroupInvitePreview {
     ...(typeof meta.desc === 'string' ? { description: meta.desc } : {}),
     ...(Number.isSafeInteger(meta.size) && meta.size! >= 0 ? { members: meta.size! } : {}),
     approval: meta.joinApprovalMode === true,
+  };
+}
+
+// These methods are available in the preview candidate, not in the npm pin.
+type CommunityJoinSocket = {
+  communityGroupInfo(parent: string, child: string): Promise<GroupMetadata & {
+    membershipApprovalRequest: boolean;
+    adminRequestRequired: boolean;
+    hiddenSubgroup: boolean;
+  }>;
+  communityJoinGroup(parent: string, child: string, kind: 'sub_group' | 'default_sub_group'):
+    Promise<{ jid: string; outcome: 'joined' | 'pending' }>;
+};
+
+export function supportsCommunityJoin(sock: object): sock is CommunityJoinSocket {
+  return 'communityGroupInfo' in sock && typeof sock.communityGroupInfo === 'function'
+    && 'communityJoinGroup' in sock && typeof sock.communityJoinGroup === 'function';
+}
+
+export async function inspectCommunitySubgroup(
+  sock: CommunityJoinSocket,
+  { parent, child }: CommunitySubgroupTarget,
+  own: string[],
+  canonical: Canonical,
+) {
+  if (!groupId(parent) || !groupId(child) || parent === child) throw new GroupFailure('group invalid');
+  const info = await sock.communityGroupInfo(parent, child);
+  if (info?.id !== child || info.linkedParent !== parent || info.isCommunity || info.suspended
+    || typeof info.membershipApprovalRequest !== 'boolean'
+    || typeof info.adminRequestRequired !== 'boolean'
+    || typeof info.hiddenSubgroup !== 'boolean' || typeof info.joinApprovalMode !== 'boolean'
+    || typeof info.isCommunityAnnounce !== 'boolean' || !Array.isArray(info.participants)) {
+    throw new GroupFailure('group invalid');
+  }
+  const ownIds = new Set(own.map(id => canonical(jidNormalizedUser(id))));
+  const member = info.participants.some(person => memberIds(person).some(id => ownIds.has(canonical(id))));
+  if (!member && info.hiddenSubgroup) throw new GroupFailure('group refused');
+  return {
+    member,
+    pending: info.membershipApprovalRequest,
+    subject: typeof info.subject === 'string' ? info.subject : '',
+    approval: info.joinApprovalMode || info.adminRequestRequired,
+    kind: info.isCommunityAnnounce ? 'default_sub_group' as const : 'sub_group' as const,
   };
 }
 

@@ -20,6 +20,7 @@ pub use calls::CALL_LOG_LIMIT;
 mod drafts;
 mod encryption;
 pub use encryption::{archive_key_identity, copy_archive_key, forget_archive_key};
+pub(crate) use encryption::history_backup_key;
 mod favorites;
 pub use favorites::Favorite;
 mod labels;
@@ -700,6 +701,10 @@ const LINK_PREVIEWS_DISABLED: &str = "link_previews_disabled";
 const LINK_PREVIEWS_DISABLED_AT: &str = "link_previews_disabled_at";
 
 impl Archive {
+    pub(crate) fn batch(&self) -> Result<Batch<'_>> {
+        Batch::begin(&self.connection)
+    }
+
     /// Unlocks the on-disk archive with its OS keyring key, migrating plaintext
     /// archives before their first encrypted use. Never falls back to plaintext.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -3445,6 +3450,23 @@ impl Archive {
             )
             .optional()
             .map(Option::flatten)
+    }
+
+    /// Applies a late positive acknowledgment to an unconfirmed outgoing row.
+    pub(crate) fn recover_outgoing_status(&self, chat: &str, id: &str, status: Delivery) -> Result<bool> {
+        if !matches!(
+            status,
+            Delivery::Sent | Delivery::Delivered | Delivery::Read | Delivery::Played
+        ) {
+            return Ok(false);
+        }
+        // Failed sorts above read/played in the archive. Only a scoped
+        // positive acknowledgment may override it, never ordinary replay.
+        Ok(self.connection.execute(
+            "UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2
+             AND from_me = 1 AND status = ?4",
+            params![chat, id, status_rank(status), status_rank(Delivery::Failed)],
+        )? == 1)
     }
 
     /// Advances delivery state, except that `Failed` may replace it. Stores the

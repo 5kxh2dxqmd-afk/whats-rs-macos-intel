@@ -2910,6 +2910,17 @@ fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
         app.actions
             .push(Action::SetArchived(chat.id.clone(), !chat.archived));
     }
+    if app.can_edit_chat_favorite(chat) {
+        let (icon, label) = if chat.favorite {
+            (Icon::StarOff, "Remove from favorites")
+        } else {
+            (Icon::Star, "Add to favorites")
+        };
+        if super::menu::item(ui, Some(icon), &crate::i18n::gettext(locale, label)) {
+            app.actions
+                .push(Action::SetFavorite(chat.id.clone(), !chat.favorite));
+        }
+    }
     // Bound before the call so the translated text outlives the borrow.
     let leave_label = if chat.is_channel() {
         crate::i18n::gettext(locale, "Leave channel")

@@ -2,12 +2,14 @@
 //! archive, has no access to the desktop approval, and cannot read data itself.
 
 use std::io::{self, BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 
 use serde_json::{Value, json};
 
 const MAX_LINE: u64 = 65_536;
 const VERSION: &str = "2025-06-18";
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Stdio(Receiver<Envelope>);
 
@@ -29,8 +31,14 @@ impl Stdio {
         mut output: std::fs::File,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        if ACTIVE.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "MCP stdio transport is already active",
+            ));
+        }
         let (send, receive) = sync_channel(1);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("zapfast-mcp".into())
             .spawn(move || {
                 let mut input = io::stdin().lock();
@@ -43,7 +51,9 @@ impl Stdio {
                         break;
                     }
                     let Ok(request) = serde_json::from_str(&line) else {
-                    if write_reply(&mut output, &error(&Value::Null, -32700, "Parse error")).is_err() {
+                        if write_reply(&mut output, &error(&Value::Null, -32700, "Parse error"))
+                            .is_err()
+                        {
                             break;
                         }
                         continue;
@@ -54,14 +64,19 @@ impl Stdio {
                     }
                     wake();
                     match response.recv() {
-                    Ok(Some(reply)) if write_reply(&mut output, &reply).is_ok() => {}
+                        Ok(Some(reply)) if write_reply(&mut output, &reply).is_ok() => {}
                         Ok(None) => {}
                         _ => break,
                     }
                 }
                 drop(send);
+                ACTIVE.store(false, Ordering::Release);
                 wake();
-            })?;
+            });
+        if let Err(error) = spawned {
+            ACTIVE.store(false, Ordering::Release);
+            return Err(error);
+        }
         Ok(Self(receive))
     }
 
@@ -161,4 +176,110 @@ fn tools() -> Value {
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":message}})
+}
+
+#[cfg(test)]
+pub(in crate::backend) fn test_envelope(
+    request: Value,
+) -> (Envelope, Receiver<Option<Value>>) {
+    let (reply, response) = sync_channel(1);
+    (Envelope { request, reply }, response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(protocol: &mut Protocol, request: &Value) -> Value {
+        match protocol.receive(request) {
+            Incoming::Reply(reply) => reply,
+            Incoming::Notification => panic!("expected a reply"),
+            Incoming::Tool { .. } => panic!("expected a reply, not a tool call"),
+        }
+    }
+
+    #[test]
+    fn protocol_requires_initialize_and_only_advertises_read_only_tools() {
+        let mut protocol = Protocol::default();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        assert_eq!(reply(&mut protocol, &request)["error"]["code"], -32600);
+
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_recent"}});
+        match protocol.receive(&call) {
+            Incoming::Tool { ready, .. } => assert!(!ready),
+            _ => panic!("expected a non-ready tool call"),
+        }
+
+        let init = json!({"jsonrpc":"2.0","id":3,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18"}});
+        let initialized = reply(&mut protocol, &init);
+        assert_eq!(initialized["result"]["protocolVersion"], VERSION);
+
+        let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        assert!(matches!(protocol.receive(&notification), Incoming::Notification));
+        // A repeated initialized notification is harmless.
+        assert!(matches!(protocol.receive(&notification), Incoming::Notification));
+
+        let request = json!({"jsonrpc":"2.0","id":4,"method":"tools/list"});
+        let listed = reply(&mut protocol, &request);
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "read_recent");
+        assert_eq!(tools[1]["name"], "search_messages");
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool["annotations"]["readOnlyHint"] == true)
+        );
+
+        let call = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_recent"}});
+        match protocol.receive(&call) {
+            Incoming::Tool { ready, .. } => assert!(ready),
+            _ => panic!("expected a ready tool call"),
+        }
+
+        let second_init = json!({"jsonrpc":"2.0","id":6,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18"}});
+        assert_eq!(reply(&mut protocol, &second_init)["error"]["code"], -32600);
+        let approve = json!({"jsonrpc":"2.0","id":7,"method":"approve","params":{"chat":"fixture"}});
+        assert_eq!(reply(&mut protocol, &approve)["error"]["code"], -32601);
+        let ping = json!({"jsonrpc":"2.0","id":8,"method":"ping"});
+        assert_eq!(reply(&mut protocol, &ping)["result"], json!({}));
+    }
+
+    #[test]
+    fn malformed_requests_are_rejected_without_changing_protocol_state() {
+        let mut protocol = Protocol::default();
+        for bad in [
+            json!({"jsonrpc":"1.0","id":1,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":true,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!([]),
+        ] {
+            assert_eq!(reply(&mut protocol, &bad)["error"]["code"], -32600);
+        }
+        let init = json!({"jsonrpc":"2.0","id":2,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18"}});
+        assert!(reply(&mut protocol, &init)["result"]["protocolVersion"].is_string());
+
+        let not_initialized = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let mut fresh = Protocol::default();
+        assert!(matches!(
+            fresh.receive(&not_initialized),
+            Incoming::Notification
+        ));
+        let list = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
+        assert_eq!(reply(&mut fresh, &list)["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn tool_requests_without_ids_are_not_dispatched() {
+        let mut protocol = Protocol::default();
+        let notification = json!({"jsonrpc":"2.0","method":"tools/call",
+            "params":{"name":"read_recent"}});
+        assert!(matches!(
+            protocol.receive(&notification),
+            Incoming::Notification
+        ));
+    }
 }

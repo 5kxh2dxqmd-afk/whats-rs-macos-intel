@@ -17,10 +17,19 @@ const GROUP_PHOTO_MAX: usize = 1024 * 1024;
 pub(super) enum Pending {
     Metadata { chat: String, rejoined: bool },
     Communities { owner: String, interactive: bool },
+    CommunitySubgroup(SubgroupRequest),
     Edit { chat: String, edit: Edit },
     Link { chat: String, reset: bool },
     Preview(InviteTarget),
     Join(InviteTarget),
+}
+
+pub(super) struct SubgroupRequest {
+    owner: String,
+    community: String,
+    subgroup: String,
+    request: u64,
+    approval: Option<bool>,
 }
 
 pub(super) enum Edit {
@@ -153,9 +162,92 @@ pub(super) fn command(
         Command::PreviewInvite(target) => send_invite(w, bridge, target, false)?,
         Command::JoinInvite(target) => send_invite(w, bridge, target, true)?,
         Command::RefreshCommunities => refresh_communities(w, bridge, true)?,
+        Command::CommunitySubgroup {
+            community,
+            subgroup,
+            request,
+            approval,
+        } => {
+            let pending = SubgroupRequest {
+                owner: w.me.clone().unwrap_or_default(),
+                community,
+                subgroup,
+                request,
+                approval,
+            };
+            send_subgroup(w, bridge, pending)?;
+        }
         unhandled => return Ok(Some(unhandled)),
     }
     Ok(None)
+}
+
+fn send_subgroup(
+    w: &Worker<'_>,
+    bridge: &mut Bridge,
+    pending: SubgroupRequest,
+) -> crate::archive::Result<()> {
+    let error = if pending.owner.is_empty() || !w.link.is_connected() {
+        Some(gettext(w.locale, "Not connected to WhatsApp"))
+    } else if !visible_subgroup(w, &pending.community, &pending.subgroup)? {
+        Some(gettext(w.locale, "This community group is unavailable."))
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        finish_subgroup(w, pending, Err(error.into_owned()));
+        return Ok(());
+    }
+    let mut params = json!({ "parent": pending.community, "child": pending.subgroup });
+    let method = if let Some(approval) = pending.approval {
+        params["approval"] = json!(approval);
+        "communitySubgroupJoin"
+    } else {
+        "communitySubgroupPreview"
+    };
+    bridge.ask(
+        method,
+        params,
+        Request::Groups(Box::new(Pending::CommunitySubgroup(pending))),
+    );
+    Ok(())
+}
+
+fn visible_subgroup(
+    w: &Worker<'_>,
+    community: &str,
+    subgroup: &str,
+) -> crate::archive::Result<bool> {
+    Ok(community != subgroup
+        && group_id(community)
+        && group_id(subgroup)
+        && w.archive
+            .chat(community)?
+            .is_none_or(|chat| !chat.locked && !chat.left)
+        && w.archive
+            .chat(subgroup)?
+            .is_none_or(|chat| !chat.locked && !chat.is_parent_group)
+        && w.archive.communities()?.iter().any(|row| {
+            row.id == community
+                && row
+                    .subgroups
+                    .iter()
+                    .any(|group| group.id == subgroup && !group.is_hidden_group)
+        }))
+}
+
+fn finish_subgroup(
+    w: &Worker<'_>,
+    pending: SubgroupRequest,
+    result: Result<crate::backend::CommunitySubgroupStatus, String>,
+) {
+    w.ui.emit(Event::CommunitySubgroupResult {
+        community: pending.community,
+        subgroup: pending.subgroup,
+        request: pending.request,
+        joining: pending.approval.is_some(),
+        result,
+    });
 }
 
 pub(super) fn refresh_communities(
@@ -470,6 +562,25 @@ pub(super) fn event(
         cancel_metadata(bridge, chat);
         w.archive.set_left(chat, true)?;
         w.emit_chat(chat)?;
+        bridge.pending.retain(|_, (request, _)| {
+            let Request::Groups(group) = request else {
+                return true;
+            };
+            let Pending::CommunitySubgroup(pending) = group.as_ref() else {
+                return true;
+            };
+            if pending.subgroup != chat && pending.community != chat {
+                return true;
+            }
+            w.ui.emit(Event::CommunitySubgroupResult {
+                community: pending.community.clone(),
+                subgroup: pending.subgroup.clone(),
+                request: pending.request,
+                joining: pending.approval.is_some(),
+                result: Err(gettext(w.locale, "This community group is unavailable.").into_owned()),
+            });
+            false
+        });
     } else {
         let rejoined = value["rejoined"].as_bool() == Some(true);
         if rejoined || w.watched_chat.as_deref() == Some(chat) {
@@ -524,6 +635,7 @@ pub(super) fn response(
                 }
             }
         }
+        Pending::CommunitySubgroup(pending) => subgroup_response(w, pending, value)?,
         Pending::Edit { chat, edit } => complete_edit(w, chat, edit, result, true)?,
         Pending::Link { chat, reset } => {
             let member = w
@@ -564,9 +676,79 @@ pub(super) fn response(
     Ok(())
 }
 
+fn subgroup_response(
+    w: &Worker<'_>,
+    pending: SubgroupRequest,
+    value: &Value,
+) -> crate::archive::Result<()> {
+    use crate::backend::CommunitySubgroupStatus;
+    if w.me.as_deref() != Some(pending.owner.as_str()) {
+        return Ok(());
+    }
+    let result = if !w.link.is_connected() {
+        Err(gettext(w.locale, "Not connected to WhatsApp").into_owned())
+    } else if !visible_subgroup(w, &pending.community, &pending.subgroup)? {
+        Err(gettext(w.locale, "This community group is unavailable.").into_owned())
+    } else {
+        let body = &value["ok"];
+        match body["outcome"].as_str() {
+            Some("ready") if pending.approval.is_none() => {
+                match (body["subject"].as_str(), body["approval"].as_bool()) {
+                    (Some(subject), Some(approval)) => Ok(CommunitySubgroupStatus::Ready {
+                        subject: subject.to_owned(),
+                        approval,
+                    }),
+                    _ => {
+                        Err(gettext(w.locale, "This community group is unavailable.").into_owned())
+                    }
+                }
+            }
+            Some("pending") => Ok(CommunitySubgroupStatus::Pending),
+            Some("joined") => {
+                let aliases = w.archive.lids()?.into_iter().collect();
+                let owner = canonical(&pending.owner, &aliases);
+                if let Some(group) = snapshot(&body["group"]).filter(|info| {
+                    info.chat == pending.subgroup
+                        && info.parent.as_deref() == Some(pending.community.as_str())
+                        && !info.community
+                        && info
+                            .people
+                            .iter()
+                            .any(|id| canonical(id, &aliases) == owner)
+                }) {
+                    save_snapshot(w, group, true)?;
+                    Ok(CommunitySubgroupStatus::Joined)
+                } else {
+                    Err(
+                        gettext(w.locale, "Could not confirm membership in this group.")
+                            .into_owned(),
+                    )
+                }
+            }
+            _ => Err(match value["error"].as_str() {
+                Some("community join unavailable") => {
+                    gettext(w.locale, "Open WhatsApp on your phone")
+                }
+                Some("community join approval changed") => gettext(
+                    w.locale,
+                    "The group's approval requirements changed. Select it again.",
+                ),
+                Some("group offline" | "offline") => gettext(w.locale, "Not connected to WhatsApp"),
+                _ => gettext(w.locale, "This community group is unavailable."),
+            }
+            .into_owned()),
+        }
+    };
+    finish_subgroup(w, pending, result);
+    Ok(())
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CommunityReply {
     communities: Vec<CommunityRow>,
+    #[serde(default)]
+    subgroup_join: bool,
 }
 
 #[derive(Deserialize)]
@@ -686,6 +868,7 @@ fn save_communities(w: &Worker<'_>, value: &Value) -> crate::archive::Result<boo
     w.archive.save_communities(&snapshot)?;
     w.ui.emit(Event::Chats(w.archive.chats()?));
     w.ui.emit(Event::Communities(w.archive.communities()?));
+    w.ui.emit(Event::CommunitySubgroupJoinAvailable(reply.subgroup_join));
     Ok(true)
 }
 
@@ -1168,6 +1351,67 @@ mod tests {
                 .parent_group_jid
                 .is_none()
         );
+    }
+
+    #[test]
+    fn subgroup_pending_and_unconfirmed_replies_do_not_create_membership() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        w.me = Some(ME.into());
+        w.link = LinkStatus::Connected;
+        save_communities(
+            &w,
+            &json!({ "communities": [{
+            "id": COMMUNITY, "subgroups": [{ "id": GROUP }]
+        }] }),
+        )
+        .unwrap();
+        let request = || SubgroupRequest {
+            owner: ME.into(),
+            community: COMMUNITY.into(),
+            subgroup: GROUP.into(),
+            request: 1,
+            approval: Some(true),
+        };
+        subgroup_response(&w, request(), &json!({ "ok": { "outcome": "pending" } })).unwrap();
+        assert!(w.archive.chat(GROUP).unwrap().is_none());
+        assert!(received.try_iter().any(|event| matches!(
+            event,
+            Event::CommunitySubgroupResult {
+                result: Ok(crate::backend::CommunitySubgroupStatus::Pending),
+                ..
+            }
+        )));
+
+        let mut joined = group();
+        joined["parent"] = json!(COMMUNITY);
+        joined["people"] = json!([OTHER]);
+        subgroup_response(
+            &w,
+            request(),
+            &json!({ "ok": {
+            "outcome": "joined", "group": joined,
+        } }),
+        )
+        .unwrap();
+        assert!(w.archive.chat(GROUP).unwrap().is_none());
+
+        joined["people"] = json!([ME, OTHER]);
+        subgroup_response(
+            &w,
+            request(),
+            &json!({ "ok": {
+            "outcome": "joined", "group": joined,
+        } }),
+        )
+        .unwrap();
+        let row = w.archive.chat(GROUP).unwrap().unwrap();
+        assert!(!row.left);
+        assert_eq!(row.parent_group_jid.as_deref(), Some(COMMUNITY));
     }
 
     #[test]

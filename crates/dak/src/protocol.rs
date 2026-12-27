@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
 
+fn clear_scope<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(input).map(Some)
+}
+
+/// Optional `send` / `sendFile` key scoped to account and destination.
+/// The legacy client omits it; preview sends reuse the wire message ID.
+pub const CLIENT_SEND_ID: &str = "clientId";
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
@@ -32,6 +40,40 @@ pub enum ChatLockState {
     Unknown,
     Locked,
     Unlocked,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetChatFavorite<'a> {
+    pub account: &'a str,
+    pub chat: &'a str,
+    pub favorite: bool,
+}
+
+/// Bounds shared with the desktop migration when seeding verified raw rows.
+pub const MAX_RAW_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_RAW_BATCH_ROWS: usize = 64;
+pub const MAX_RAW_BATCH_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+pub struct SeedRawRow<'a> {
+    pub chat: &'a str,
+    pub id: &'a str,
+    pub ts: i64,
+    /// Base64 of the exact verified WebMessageInfo bytes.
+    pub body: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SeedRaw<'a> {
+    pub account: &'a str,
+    pub store: &'a str,
+    pub rows: Vec<SeedRawRow<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SeedRawResult {
+    pub inserted: u64,
+    pub skipped: u64,
 }
 
 /// The advanced sendFile form for a document, including files that could
@@ -207,6 +249,9 @@ pub struct GroupParticipantResult {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommunityList {
     pub communities: Vec<CommunityOverview>,
+    /// Older bridge bundles only support browsing.
+    #[serde(default, rename = "subgroupJoin")]
+    pub subgroup_join: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -229,6 +274,27 @@ pub struct CommunitySubgroup {
     pub is_default_subgroup: Option<bool>,
     pub is_general_chat: Option<bool>,
     pub is_hidden_group: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunitySubgroupTarget {
+    pub parent: String,
+    pub child: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunitySubgroupJoin {
+    #[serde(flatten)]
+    pub target: CommunitySubgroupTarget,
+    pub approval: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum CommunitySubgroupStatus {
+    Ready { subject: String, approval: bool },
+    Pending,
+    Joined { group: GroupSnapshot },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -609,8 +675,17 @@ pub enum Event {
     Reaction { chat: String, id: String, sender: String, emoji: String },
     ChatGone { chat: String },
     ChatCleared { chat: String },
+    ChatClearRange {
+        chat: String,
+        through: i64,
+        #[serde(rename = "keepStarred")]
+        keep_starred: bool,
+        #[serde(default, deserialize_with = "clear_scope")]
+        scope: Option<Vec<String>>,
+    },
     Blocklist { chats: Vec<String> },
     ChatLock { chat: String },
+    FavoriteChats { account: String, ids: Vec<String> },
     MotionChanged { chat: String, id: String },
     Forwarded {
         messages: Vec<Forwarded>,
@@ -630,6 +705,7 @@ pub enum Event {
     Merge { from: String, to: String },
     Connection { state: Link, qr: Option<String>, user: Option<User> },
     LinkPreviewsDisabled { disabled: bool },
+    FavoriteChatsAvailable { account: String, available: bool },
     History { progress: f64 },
     PhotoChanged { chat: String, removed: bool },
     /// Someone in the chat is online, typing, or both, plus when they were last
@@ -741,6 +817,20 @@ mod tests {
             ChatLockState::Unknown
         );
         assert!(serde_json::from_str::<ChatLockState>("false").is_err());
+    }
+
+    #[test]
+    fn favorite_snapshot_and_live_availability_have_separate_frames() {
+        assert!(matches!(
+            parse(r#"{"event":"favoriteChats","seq":52,"account":"100@lid","ids":[]}"#).unwrap(),
+            Line::Event { seq: Some(52), event: Event::FavoriteChats { account, ids } }
+                if account == "100@lid" && ids.is_empty()
+        ));
+        assert!(matches!(
+            parse(r#"{"event":"favoriteChatsAvailable","account":"100@lid","available":false}"#).unwrap(),
+            Line::Event { seq: None, event: Event::FavoriteChatsAvailable { account, available: false } }
+                if account == "100@lid"
+        ));
     }
 
     #[test]

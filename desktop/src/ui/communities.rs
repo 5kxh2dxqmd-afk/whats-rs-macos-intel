@@ -7,7 +7,7 @@ use egui::{
 use crate::app::App;
 use crate::bidi::{PainterExt as _, ResponseExt as _};
 use crate::i18n::{Locale, gettext, ngettext};
-use crate::model::{Action, Chat, CommunityInfo, CommunitySubgroup};
+use crate::model::{Action, Chat, CommunityInfo, CommunitySubgroup, CommunitySubgroupDialog};
 use crate::theme::{self, Icon, Palette};
 
 use super::chats::row_layout;
@@ -542,6 +542,66 @@ fn select_subgroup(app: &mut App, community: &CommunityInfo, subgroup: &Communit
     app.actions.push(Action::JoinCommunitySubgroup {
         community: community.id.clone(),
         subgroup: subgroup.id.clone(),
+    });
+}
+
+pub(super) fn join_dialog(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    community: &str,
+    subgroup: &str,
+    request: u64,
+    state: &CommunitySubgroupDialog,
+) {
+    let locale = app.locale;
+    let palette = app.palette;
+    let title = match state {
+        CommunitySubgroupDialog::Loading => gettext(locale, "Checking group…"),
+        CommunitySubgroupDialog::Joining => gettext(locale, "Joining…"),
+        CommunitySubgroupDialog::Confirm { approval: true, .. } => {
+            gettext(locale, "Request to join")
+        }
+        CommunitySubgroupDialog::Confirm {
+            approval: false, ..
+        } => gettext(locale, "Join group"),
+    };
+    theme::paragraph(ui, title.as_ref(), theme::semibold(18.0), palette.text);
+    if let CommunitySubgroupDialog::Confirm { subject, approval } = state {
+        let name = if subject.trim().is_empty() {
+            app.community(community)
+                .and_then(|row| row.subgroups.iter().find(|group| group.id == subgroup))
+                .map_or(subgroup, |group| group.name.as_str())
+        } else {
+            subject
+        };
+        theme::paragraph(ui, name, theme::semibold(14.0), palette.text);
+        if *approval {
+            theme::paragraph(
+                ui,
+                gettext(
+                    locale,
+                    "An admin must approve your request before you join.",
+                ),
+                theme::regular(13.0),
+                palette.secondary,
+            );
+        }
+    }
+    ui.add_space(8.0);
+    ui.with_layout(super::mirror::from_end(ui, Align::Center), |ui| {
+        if matches!(state, CommunitySubgroupDialog::Confirm { .. })
+            && theme::pill_button(ui, &palette, title.as_ref(), true).clicked()
+        {
+            app.actions.push(Action::ConfirmCommunitySubgroup(request));
+        }
+        let close = if matches!(state, CommunitySubgroupDialog::Joining) {
+            gettext(locale, "Close")
+        } else {
+            gettext(locale, "Cancel")
+        };
+        if theme::pill_button(ui, &palette, close.as_ref(), false).clicked() {
+            app.actions.push(Action::CloseDialog);
+        }
     });
 }
 

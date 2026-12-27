@@ -39,6 +39,7 @@ pub struct Account {
     pub me_about: Option<String>,
     /// The phone's "Disable link previews", for this account.
     pub link_previews_disabled: bool,
+    pub favorite_chats_available: bool,
     /// The warning on screen that this account's phone does not answer. Every
     /// account shares one toast, taken back once none has it up.
     pub phone_silent: Option<String>,
@@ -205,6 +206,7 @@ pub struct Account {
     pub communities: Vec<crate::model::CommunityInfo>,
     /// Whether a community refresh is currently in flight.
     pub communities_loading: bool,
+    pub community_subgroup_join_available: bool,
     /// The community currently selected in the Communities tab.
     pub selected_community: Option<ChatId>,
     /// Search text in the Communities tab.
@@ -272,6 +274,7 @@ impl Account {
             me_name: None,
             me_about: None,
             link_previews_disabled: false,
+            favorite_chats_available: false,
             phone_silent: None,
             chats: Vec::new(),
             contacts: HashMap::new(),
@@ -371,6 +374,7 @@ impl Account {
             status_pick_token: 0,
             communities: Vec::new(),
             communities_loading: false,
+            community_subgroup_join_available: false,
             selected_community: None,
             communities_search: String::new(),
             joining_subgroups: HashSet::new(),

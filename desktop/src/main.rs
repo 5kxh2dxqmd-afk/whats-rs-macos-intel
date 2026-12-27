@@ -208,7 +208,13 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run() -> eframe::Result<()> {
-    let cli = Cli::parse();
+    // Parse without printing first: a valid --mcp run reserves the inherited
+    // stdout before any application code can write to it. Parse errors still
+    // print through clap's ordinary error/help path and never start a session.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
     let mcp_output = cli.mcp.then(backend::isolate_mcp_stdout).transpose()
         .map_err(|error| eframe::Error::AppCreation(error.into()))?;
     let discovered = paths::AppDirs::discover();
@@ -1147,6 +1153,17 @@ mod target_cli_tests {
         let cli = Cli::try_parse_from(["zapfast", "--start-hidden"]).unwrap();
         assert!(cli.start_hidden);
         assert!(cli.target.is_none());
+    }
+
+    /// The preview transport is opt-in through --mcp only.
+    #[test]
+    fn mcp_is_opt_in_cli_only() {
+        let cli = Cli::try_parse_from(["zapfast"]).unwrap();
+        assert!(!cli.mcp);
+        let cli = Cli::try_parse_from(["zapfast", "--mcp"]).unwrap();
+        assert!(cli.mcp);
+        assert!(Cli::try_parse_from(["zapfast", "--mcp=1"]).is_err());
+        assert!(Cli::try_parse_from(["zapfast", "-m"]).is_err());
     }
 
     /// A link asked to be seen: `--start-hidden` with a chat to open must not

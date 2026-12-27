@@ -152,6 +152,36 @@ fn platform_store() -> Result<std::sync::Arc<dyn CredentialStoreApi>> {
         as std::sync::Arc<dyn CredentialStoreApi>)
 }
 
+/// A distinct credential for each verified Dak backup, independent of the
+/// preview profile so unlinking the preview does not remove its recovery key.
+pub(crate) fn history_backup_key(
+    directory: &Path,
+) -> Result<(keyring_core::Entry, Zeroizing<[u8; 32]>)> {
+    let name = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.starts_with("dak-history-"))
+        .context("Invalid Dak backup folder name")?;
+    let entry = platform_store()?
+        .build("whats-rs-dak-history-backup", name, None)
+        .map_err(keyring_error)?;
+    match entry.get_secret() {
+        Err(keyring_core::Error::NoEntry) => {}
+        Err(error) => return Err(keyring_error(error)),
+        Ok(secret) => {
+            let _secret = Zeroizing::new(secret);
+            anyhow::bail!("The Dak backup already has a recovery key");
+        }
+    }
+    match create_key(&entry) {
+        Ok(key) => Ok((entry, key)),
+        Err(error) => {
+            let _ = entry.delete_credential();
+            Err(error)
+        }
+    }
+}
+
 fn key_from_entry(path: &Path, entry: &keyring_core::Entry) -> Result<Zeroizing<[u8; 32]>> {
     match entry.get_secret() {
         Ok(secret) => {

@@ -42,6 +42,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmRemoveAccount(_) => 380.0,
                 Dialog::ConfirmClearMediaCache(_) | Dialog::ConfirmClearCallLog(_) => 380.0,
                 Dialog::ConfirmLeaveGroup(_) => 380.0,
+                Dialog::CommunitySubgroup { .. } => {
+                    380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(1.0))
+                }
                 Dialog::PairWithPhone => 380.0,
                 Dialog::NewContact => 380.0,
                 Dialog::NewChat | Dialog::AddGroupMembers(_) if app.new_group.is_some() => {
@@ -111,6 +114,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmClearMediaCache(id) => confirm_clear_media(app, ui, id),
                 Dialog::ConfirmClearCallLog(id) => confirm_clear_call_log(app, ui, id),
                 Dialog::ConfirmLeaveGroup(id) => confirm_leave_group(app, ui, &id),
+                Dialog::CommunitySubgroup {
+                    community,
+                    subgroup,
+                    request,
+                    state,
+                } => super::communities::join_dialog(app, ui, &community, &subgroup, request, &state),
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
                 Dialog::NewContact => new_contact(app, ui),
                 Dialog::NewChat => new_chat(app, ui),
@@ -118,7 +127,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
                 Dialog::ConfirmLockChat(_) => {}
                 Dialog::ConfirmDeleteChat(id) => confirm_delete_chat(app, ui, &id),
-                Dialog::ConfirmClearChat(chat) => confirm_clear_chat_local(app, ui, &chat),
+                Dialog::ConfirmClearChat(chat) => confirm_clear_chat(app, ui, &chat),
                 Dialog::ExportChat {
                     chat,
                     include_media,
@@ -1478,17 +1487,41 @@ fn confirm_delete_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
     );
 }
 
-fn confirm_clear_chat_local(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+fn confirm_clear_chat(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let locale = app.locale;
     let remote = crate::i18n::gettext(
         locale,
-        "Clearing on WhatsApp is unavailable because starred messages cannot be protected.",
+        "Clearing on WhatsApp is unavailable for this chat right now.",
     );
     if matches!(app.local_clear, Some(Some(_))) {
         let local = crate::i18n::gettext(
             locale,
             "Remove unstarred messages and their downloaded media from this computer only. Starred messages and newer messages stay. Your phone and other devices are unaffected.",
         );
+        if app.synced_clear_available && app.is_connected() {
+            title(ui, app, &crate::i18n::gettext(locale, "Clear chat?"));
+            theme::paragraph(
+                ui,
+                crate::i18n::gettext(
+                    locale,
+                    "Clear on WhatsApp removes the reviewed unstarred messages on your phone and linked devices. Starred messages and newer messages stay.",
+                ),
+                theme::regular(13.5),
+                app.palette.text,
+            );
+            ui.add_space(6.0);
+            if danger_button(ui, app, &crate::i18n::gettext(locale, "Clear on WhatsApp")).clicked() {
+                app.actions.extend([Action::ClearChatSynced(chat.to_owned()), Action::CloseDialog]);
+            }
+            ui.add_space(10.0);
+            theme::paragraph(ui, local, theme::regular(13.5), app.palette.text);
+            ui.add_space(6.0);
+            if danger_button(ui, app, &crate::i18n::gettext(locale, "Clear on this computer")).clicked() {
+                app.actions.extend([Action::ClearChat(chat.to_owned()), Action::CloseDialog]);
+            }
+            cancel_row(app, ui);
+            return;
+        }
         confirm_destructive(
             app,
             ui,
@@ -2728,7 +2761,7 @@ mod tests {
             .filter_map(|(_, node)| node.label().or_else(|| node.value()))
             .collect();
         assert!(labels.contains(&"Clear chat on this computer"), "{labels:?}");
-        assert!(labels.contains(&"Clearing on WhatsApp is unavailable because starred messages cannot be protected."));
+        assert!(labels.contains(&"Clearing on WhatsApp is unavailable for this chat right now."));
         assert!(!labels.contains(&"Starred messages are kept."));
         let buttons: Vec<_> = tree
             .nodes
@@ -2738,6 +2771,57 @@ mod tests {
             .collect();
         assert!(!buttons.is_empty());
         assert!(buttons.iter().all(|label| *label == Some("Close")));
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
+    fn prepared_clear_chat_offers_two_separate_destructive_choices() {
+        let (_root, mut app) = forward_app();
+        app.locale = crate::i18n::Locale::English;
+        app.link = crate::backend::LinkStatus::Connected;
+        app.dialog = Some(crate::model::Dialog::ConfirmClearChat(
+            "15550002222@s.whatsapp.net".into(),
+        ));
+        app.local_clear = Some(Some(crate::backend::LocalClearBoundary {
+            through: 100,
+            messages: vec![("m1".into(), 100)],
+        }));
+        app.synced_clear_available = true;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut frame = || {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::show(&mut app, ui.ctx());
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let _ = frame();
+        let output = frame();
+        let tree = output
+            .platform_output
+            .accesskit_update
+            .expect("clear chat dialog accessibility tree");
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .collect();
+        assert!(labels.contains(&"Clear chat?"), "{labels:?}");
+        assert!(labels.contains(&"Clear on WhatsApp"));
+        assert!(labels.contains(&"Clear on this computer"));
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        assert!(
+            buttons.iter().any(|label| *label == "Clear on WhatsApp"),
+            "{buttons:?}"
+        );
+        assert!(buttons.iter().any(|label| *label == "Clear on this computer"));
+        assert!(buttons.iter().any(|label| *label == "Close"));
         assert!(app.actions.is_empty());
     }
 

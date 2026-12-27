@@ -242,7 +242,7 @@ pub struct PendingFavorite {
     pub requested_at: i64,
 }
 
-/// Exact local rows reviewed for a bounded clear. This never goes to the bridge.
+/// Exact rows reviewed for a bounded clear.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalClearBoundary {
     pub(crate) through: i64,
@@ -257,9 +257,113 @@ impl std::fmt::Debug for PreviewAccessRequest {
     }
 }
 
+/// The preview's local locked-chats verifier (`salt$hash`, both hex). The
+/// plaintext code is never carried or stored here.
+pub(crate) fn valid_chat_lock_proof(proof: &str) -> bool {
+    let Some((salt, hash)) = proof.split_once('$') else {
+        return false;
+    };
+    salt.len() == 32
+        && hash.len() == 64
+        && salt.bytes().chain(hash.bytes()).all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Debug)]
+pub(crate) struct DakImportState {
+    cancelled: bool,
+    chat_lock_proof: Option<String>,
+}
+
+impl DakImportState {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+/// Local consent for one import, revocable while it is being prepared. It
+/// carries only the salted verifier as proof that the preview's Locked Chats
+/// code exists, never the code, an account identifier or a filesystem path.
+/// Cancelling drops the proof as well, so a revoked request can never satisfy
+/// a later proof check.
+#[derive(Clone)]
+pub struct DakImportRequest(std::sync::Arc<std::sync::Mutex<DakImportState>>);
+
+impl std::fmt::Debug for DakImportRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DakImportRequest(redacted)")
+    }
+}
+
+impl Default for DakImportRequest {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl DakImportRequest {
+    pub(crate) fn new(chat_lock_proof: Option<&str>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(DakImportState {
+            cancelled: false,
+            chat_lock_proof: chat_lock_proof.map(str::to_owned),
+        })))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.cancelled = true;
+        state.chat_lock_proof = None;
+    }
+
+    pub(crate) fn guard(&self) -> std::sync::MutexGuard<'_, DakImportState> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.guard().cancelled()
+    }
+
+    pub(crate) fn chat_lock_proof(&self) -> Option<String> {
+        self.guard().chat_lock_proof.clone()
+    }
+}
+
+pub struct DakImportStep(baileys::migration::Step);
+
+impl std::fmt::Debug for DakImportStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DakImportStep(redacted)")
+    }
+}
+
+#[derive(Debug)]
+pub struct DakImportReport {
+    pub directory: PathBuf,
+    pub imported: u64,
+    pub already_present: u64,
+    pub withheld: u64,
+    pub raw_inserted: u64,
+    pub raw_skipped: u64,
+    pub raw_failed: u64,
+}
+
+#[derive(Debug)]
+pub struct DakImportFailure {
+    pub message: String,
+    pub backup: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 pub enum Command {
     PreviewAccess(PreviewAccessRequest),
+    ImportDakHistory(DakImportRequest),
+    DakImportStep(DakImportStep),
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,
@@ -1209,6 +1313,7 @@ pub enum Command {
     ClearChatLocal {
         chat: ChatId,
         boundary: LocalClearBoundary,
+        synced: bool,
     },
     /// Whether the phone cleared a chat requested through `ClearChat`.
     ChatCleared {
@@ -1467,6 +1572,13 @@ pub enum Command {
         community: ChatId,
         subgroup: ChatId,
     },
+    /// Read subgroup info, or join after approval requirements were shown and accepted.
+    CommunitySubgroup {
+        community: ChatId,
+        subgroup: ChatId,
+        request: u64,
+        approval: Option<bool>,
+    },
     /// Internal result of joining a community subgroup.
     JoinSubgroupResult {
         session: u64,
@@ -1539,7 +1651,18 @@ pub enum Command {
 }
 
 #[derive(Debug)]
+pub enum CommunitySubgroupStatus {
+    Ready { subject: String, approval: bool },
+    Pending,
+    Joined,
+}
+
+#[derive(Debug)]
 pub enum Event {
+    DakImportFinished {
+        request: DakImportRequest,
+        result: Result<Option<DakImportReport>, DakImportFailure>,
+    },
     Blocklist {
         state: crate::blocking::Blocklist,
         error: Option<crate::blocking::Failure>,
@@ -1553,6 +1676,8 @@ pub enum Event {
     },
     /// The phone's "Disable link previews", sent at start and on every change.
     LinkPreviewsDisabled(bool),
+    /// The currently connected socket has a usable, complete favorite chat snapshot.
+    FavoriteChatsAvailable(bool),
     /// What the page at `url` says about itself, or `None` when it said nothing.
     LinkPreview {
         url: String,
@@ -1596,6 +1721,15 @@ pub enum Event {
     Communities(Vec<crate::model::CommunityInfo>),
     /// Failed attempt to refresh participating WhatsApp Communities.
     CommunitiesRefreshFailed(String),
+    /// The connected bridge exposes both preview and join operations.
+    CommunitySubgroupJoinAvailable(bool),
+    CommunitySubgroupResult {
+        community: ChatId,
+        subgroup: ChatId,
+        request: u64,
+        joining: bool,
+        result: Result<CommunitySubgroupStatus, String>,
+    },
     /// Outcome of joining a community subgroup.
     SubgroupJoined {
         community: ChatId,
@@ -1762,6 +1896,11 @@ pub enum Event {
         chat: ChatId,
         request: u64,
         boundary: Option<LocalClearBoundary>,
+        synced: bool,
+    },
+    SyncedChatCleared {
+        chat: ChatId,
+        ids: Vec<String>,
     },
     /// A chat's messages were cleared while the chat itself stays.
     ChatCleared {
@@ -2280,6 +2419,7 @@ impl Backend {
     #[cfg(test)]
     pub(crate) fn detached_with_startup() -> (Self, tokio::sync::oneshot::Receiver<()>) {
         let (mut backend, _) = Self::detached();
+        backend.offline = false;
         let (startup, started) = tokio::sync::oneshot::channel();
         backend.startup = Some(startup);
         (backend, started)

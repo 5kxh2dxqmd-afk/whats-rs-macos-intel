@@ -10,6 +10,19 @@ export const EVERYONE_MENTION_ID = 'mention-all';
 /** Safe pre-send refusal; the desktop can keep the draft and its attachments. */
 export const EVERYONE_MENTION_UNAVAILABLE = 'mention everyone unavailable';
 
+/** Bounds for seeding verified imported text into the bridge raw cache. */
+export const MAX_RAW_BODY_BYTES = 256 * 1024;
+export const MAX_RAW_BATCH_ROWS = 64;
+export const MAX_RAW_BATCH_BYTES = 1024 * 1024;
+
+/** One verified archived text row. `body` is base64 of the exact WebMessageInfo bytes. */
+export interface SeedRawRow {
+  chat: string;
+  id: string;
+  ts: number;
+  body: string;
+}
+
 export type Kind =
   | 'text' | 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker'
   | 'location' | 'contact' | 'poll' | 'deleted' | 'viewOnce' | 'album' | 'unsupported' | 'system' | 'gif' | 'stickerPack' | 'groupInvite';
@@ -51,6 +64,8 @@ export type InteractiveButton =
   | { label: string; action: 'select'; options: InteractiveOption[] };
 export interface InteractiveReply {
   chat: string; message: string; id: string;
+  /** Optional durable idempotency key for this reply attempt. */
+  clientId?: string;
   /** Indexes into the displayed actions and rows, never protocol IDs. */
   button: number; choice?: number;
 }
@@ -221,10 +236,13 @@ export type DurableEvent =
   | { event: 'chatGone'; chat: string }
   /** Its messages are gone, the chat stays. */
   | { event: 'chatCleared'; chat: string }
+  | { event: 'chatClearRange'; chat: string; through: number; keepStarred: boolean; scope?: string[] }
   /** Everyone blocked; anybody else is not. */
   | { event: 'blocklist'; chats: string[] }
   /** Positive lock evidence only. An absent or ambiguous unlock never reveals a chat. */
   | { event: 'chatLock'; chat: string }
+  /** The verified account's complete ordered list, including an explicit empty list. */
+  | { event: 'favoriteChats'; account: string; ids: string[] }
   | { event: 'motionChanged'; chat: string; id: string }
   /** Counts for messages the app stored before it knew about them. */
   | { event: 'forwarded'; messages: { chat: string; id: string; count: number }[]; viewOnce: { chat: string; id: string }[];
@@ -276,6 +294,16 @@ export interface CommunityOverview {
   subgroups?: CommunitySubgroup[];
 }
 
+export interface CommunitySubgroupTarget {
+  parent: string;
+  child: string;
+}
+
+export type CommunitySubgroupStatus =
+  | { outcome: 'ready'; subject: string; approval: boolean }
+  | { outcome: 'pending' }
+  | { outcome: 'joined'; group: GroupSnapshot };
+
 export type GroupEdit =
   | { kind: 'subject' | 'description'; text: string }
   | { kind: 'permission'; permission: 'info' | 'messages' | 'add' | 'approval'; members: boolean }
@@ -299,6 +327,7 @@ export type GroupInviteTarget = { code: string } | { chat: string; id: string };
 export type LiveEvent =
   | { event: 'connection'; state: ConnectionState; qr?: string; user?: { id: string; name?: string; username?: string }; detail?: string }
   | { event: 'linkPreviewsDisabled'; disabled: boolean }
+  | { event: 'favoriteChatsAvailable'; account: string; available: boolean }
   | { event: 'history'; progress: number }
   /** Phone supplied an on-demand batch with this session id (which it may omit). */
   | { event: 'historyPage'; requestId: string }
@@ -307,6 +336,10 @@ export type LiveEvent =
   | { event: 'photoChanged'; chat: string; removed: boolean }
   /** Metadata of a participating group may have changed. */
   | { event: 'groupChanged'; chat: string; left?: boolean; rejoined?: boolean }
+  /** A phone-side favorite change for a known sticker, by lowercase hex content hash. */
+  | { event: 'stickerFavorite'; account: string; hash: string; favorite: boolean }
+  /** A phone-side Recent removal, by lowercase hex content hash. */
+  | { event: 'stickerRecentRemoved'; account: string; hash: string; lastStickerSentTs?: number }
   /** A call appeared, changed phase, or ended. */
   | { event: 'call'; call: CallInfo }
   /** One JPEG picture: the other side's video, or our camera for the self-view. */
@@ -331,7 +364,15 @@ export interface Hello {
 
 /** An older bridge requires a top-level path and rejects the advanced form
  * before uploading. Never include both forms in a request. */
+export type PostStatus = ({ text: string; background: number } | { path: string; caption?: string }) & {
+  /** Optional durable idempotency key for this Status post attempt. */
+  clientId?: string;
+  /** Optional stable wire message ID; derived from clientId when omitted. */
+  id?: string;
+};
+
 export type SendFile = {
+  clientId?: string;
   chat: string; id: string; voice?: boolean; caption?: string; fresh?: boolean;
 } & (
   | { path: string; media?: never; stickerPack?: never }
@@ -366,21 +407,21 @@ export interface Methods {
   pair: { params: { phone: string }; result: { code: string } };
   checkContact: { params: { phone: string; save?: SaveContact }; result: ContactCheck };
   saveContact: { params: { id: string } & SaveContact; result: { id: string } };
-  sendContact: { params: { chat: string; id: string; name: string; vcard: string; fresh?: boolean }; result: { ts: number } };
+  sendContact: { params: { chat: string; id: string; clientId?: string; name: string; vcard: string; fresh?: boolean }; result: { ts: number } };
   /** `fresh`: nothing was said in this chat before, so our default message timer applies.
    * Text and supported media captions carry explicit Everyone intent through `mentions`. */
-  send: { params: { chat: string; id: string; text: string; mentions?: string[]; quote?: string; at?: number; fresh?: boolean; preview?: SendLinkPreview | null }; result: { ts: number; link?: Link; thumb?: string } };
+  send: { params: { chat: string; id: string; clientId?: string; text: string; mentions?: string[]; quote?: string; at?: number; fresh?: boolean; preview?: SendLinkPreview | null }; result: { ts: number; link?: Link; thumb?: string } };
   edit: { params: { chat: string; id: string; text: string; mentions?: string[] }; result: null };
   sendFile: { params: SendFile; result: { ts: number } };
   /** A local favorite with a verified, already-received sticker source. */
   stickerFavorite: { params: { chat: string; id: string; hash: string; favorite: boolean }; result: null };
   /** Use the oldest loaded message's id. The reply only confirms the request was sent. */
   fetchHistory: { params: { chat: string; id: string; count?: number }; result: { requestId: string } };
-  sendPoll: { params: { chat: string; id: string; fresh?: boolean } & Poll; result: { ts: number } };
+  sendPoll: { params: { chat: string; id: string; clientId?: string; fresh?: boolean } & Poll; result: { ts: number } };
   /** An empty selection withdraws a previous vote. */
   votePoll: { params: { chat: string; id: string; selected: number[] }; result: null };
   pollResults: { params: { chat: string; id: string }; result: PollResults };
-  sendLocation: { params: { chat: string; id: string; latitude: number; longitude: number; name?: string; address?: string; fresh?: boolean }; result: { ts: number } };
+  sendLocation: { params: { chat: string; id: string; clientId?: string; latitude: number; longitude: number; name?: string; address?: string; fresh?: boolean }; result: { ts: number } };
   react: { params: { chat: string; id: string; emoji: string }; result: null };
   forward: { params: { chat: string; id: string; to: string }; result: null };
   star: { params: { chat: string; id: string; starred: boolean }; result: null };
@@ -391,7 +432,7 @@ export interface Methods {
   read: { params: { chat: string; ids: string[] }; result: null };
   replyInteractive: { params: InteractiveReply; result: { ts: number } };
   markPlayed: { params: PlayedReceipt; result: null };
-  postStatus: { params: { text: string; background: number } | { path: string; caption?: string }; result: Story };
+  postStatus: { params: PostStatus; result: Story };
   statusMedia: { params: { id: string; sender: string; dir: string; automatic: boolean }; result: { path: string } };
   viewStatus: { params: { id: string; sender: string }; result: null };
   typing: { params: { chat: string; active: boolean }; result: null };
@@ -405,12 +446,20 @@ export interface Methods {
   fullPhoto: { params: { chat: string }; result: { path: string | null } };
   modify: { params: { chat: string; pinned?: boolean; archived?: boolean; mutedUntil?: number; markRead?: boolean }; result: null };
   chatLockState: { params: { account: string; chat: string }; result: ChatLockState };
+  /** Seed verified imported text into the current account's raw cache. Never emits events or overwrites existing rows. */
+  seedRaw: { params: { account: string; store: string; rows: SeedRawRow[] }; result: { inserted: number; skipped: number } };
+  setChatFavorite: { params: { account: string; chat: string; favorite: boolean }; result: null };
   disappearing: { params: { chat: string; seconds: number }; result: null };
   block: { params: { chat: string; blocked: boolean }; result: null };
   fetchBlocklist: { params: Record<string, never>; result: { chats: string[] } };
   clear: { params: { chat: string }; result: null };
   // The scoped form omits the top-level chat so older bridges cannot mistake
   // it for a legacy whole-chat deletion.
+  clearKeepStarredAvailable: { params: { chat: string; id: string; ts: number }; result: boolean };
+  clearKeepStarred: {
+    params: { boundary: { chat: string; id: string; ts: number }; scope: string[]; starred: string[] };
+    result: null;
+  };
   deleteChat: { params: { chat: string } | { boundary: { chat: string; id: string; ts: number } }; result: null };
   leave: { params: { chat: string }; result: null };
   callLink: { params: { video: boolean }; result: { url: string } };
@@ -438,7 +487,9 @@ export interface Methods {
   setPhoto: { params: { path: string | null }; result: null };
   createGroup: { params: { name: string; people: string[] }; result: { chat: string } };
   groupMetadata: { params: { chat: string }; result: GroupSnapshot };
-  communities: { params: Record<string, never>; result: { communities: CommunityOverview[] } };
+  communities: { params: Record<string, never>; result: { communities: CommunityOverview[]; subgroupJoin?: boolean } };
+  communitySubgroupPreview: { params: CommunitySubgroupTarget; result: CommunitySubgroupStatus };
+  communitySubgroupJoin: { params: CommunitySubgroupTarget & { approval: boolean }; result: CommunitySubgroupStatus };
   groupEdit: { params: { chat: string; edit: GroupEdit }; result: null | { people: GroupParticipantResult[] } };
   groupInviteLink: { params: { chat: string; reset: boolean }; result: { code: string } };
   groupInvitePreview: { params: GroupInviteTarget; result: GroupInvitePreview };

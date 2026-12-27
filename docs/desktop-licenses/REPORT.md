@@ -1,10 +1,10 @@
 # Desktop Windows dependency license inventory
 
-**Status:** Inventory generated from the locked Cargo metadata for `x86_64-pc-windows-msvc`. **This is not legal clearance and does not establish release compliance.** The desktop release should remain blocked until the notices, source-availability mechanism, missing license texts, and legal-review items below are resolved and reviewed by qualified counsel.
+**Status:** Inventory generated from the locked Cargo metadata for `x86_64-pc-windows-msvc`. **This is not legal clearance and does not establish release compliance.** Explicit notice/source gaps for the locked graph are now closed in the assembled corpus, but the desktop release should remain blocked until the assembled notice/source-availability bundle and the legal-review items below are reviewed and cleared by qualified counsel.
 
 No build, link, test, or packaging command was run for this inventory. It was produced offline from `desktop/Cargo.lock`, `desktop/Cargo.toml`, locked Cargo metadata, the local Cargo source cache, and read-only inspection of cached package files.
 
-**Implementation update:** [`packaging/desktop-crate-notices.ps1`](../../packaging/desktop-crate-notices.ps1) assembles cached crate notices, the verified pinned upstream texts in [`upstream-sources.json`](upstream-sources.json), exact MPL-2.0 `.crate` archives plus extracted sources and a source availability notice, and a manifest with explicit gaps. [`packaging/package-desktop.ps1`](../../packaging/package-desktop.ps1) runs it into `desktop-crates/` inside the staged preview and **rejects packaging by default** when explicit gaps remain; `-LocalSmokeOnly` is required to produce a distinctly named, non-distributable smoke ZIP with `LOCAL-SMOKE-ONLY.txt` and the gap manifest included. [`UPSTREAM-NOTICES.md`](UPSTREAM-NOTICES.md) records exact locked-archive provenance for the three remaining packages. `crc32c 0.6.8` now includes the maintainer's later license texts and pinned zlib notices for review; `oncemutex 0.1.1` and the `openh264 0.9.10` wrapper still lack crate-specific notices. The release review blockers below remain open.
+**Implementation update:** [`packaging/desktop-crate-notices.ps1`](../../packaging/desktop-crate-notices.ps1) assembles cached crate notices, the verified pinned upstream texts in [`upstream-sources.json`](upstream-sources.json), exact MPL-2.0 `.crate` archives plus extracted sources and a source availability notice, and a manifest with explicit gaps and remaining legal-review items. [`packaging/package-desktop.ps1`](../../packaging/package-desktop.ps1) runs it into `desktop-crates/` inside the staged preview and **fails closed by default** when explicit gaps or unresolved legal-review items remain (`-FailOnGaps -FailOnLegalReview`); `-LocalSmokeOnly` is required to produce a distinctly named, non-distributable smoke ZIP with `LOCAL-SMOKE-ONLY.txt` and the manifest records included, and remains explicitly non-distributable. [`UPSTREAM-NOTICES.md`](UPSTREAM-NOTICES.md) records the closure of all 37 baseline cache gaps, including exact locked-archive provenance for `crc32c 0.6.8`, `oncemutex 0.1.1` and `openh264 0.9.10`: `crc32c` now includes the maintainer's later same-version license texts and pinned zlib notices; `oncemutex` and the `openh264` wrapper now include verbatim metadata/README attribution records and pinned SPDX license texts (MIT/BSD-2-Clause templates retain their copyright placeholders because no upstream copyright notice was published; no copyright claims were invented). The explicit notice/source gap list for the locked graph is now empty, while the legal-review items below remain open; this is still not legal clearance.
 
 ## Scope and reproduction
 
@@ -90,6 +90,8 @@ Some equivalent text exists in sibling cached crates (`openh264-sys2/upstream/LI
 
 **Release action:** retrieve the authoritative LICENSE/COPYRIGHT/NOTICE files for these pinned versions from upstream, archive them with the release inputs, and add them to the reviewed bundle.
 
+**Resolution update:** this baseline cache-only gap list remains unchanged as an inventory snapshot, but notice/source assembly now closes all 37 packages through the pinned corpus in [`upstream-sources.json`](upstream-sources.json). The three last packages (`crc32c 0.6.8`, `oncemutex 0.1.1`, `openh264 0.9.10`) are no longer marked `gap`; their exact provenance, derived metadata notices and remaining legal-review items are detailed in [`UPSTREAM-NOTICES.md`](UPSTREAM-NOTICES.md). The assembler now counts only license/notice roles toward license-text coverage (metadata `attribution` and `evidence` files do not satisfy it on their own), rejects unknown resolution statuses, and records remaining legal-review items separately from explicit gaps in `manifest.json` and `CRATE-NOTICES.md`.
+
 ### 4. Ambiguous or under-declared bundled license terms require legal review
 
 These are concrete findings from cached payload inspection; they are **not legal conclusions** and must be resolved before release sign-off:
@@ -163,6 +165,14 @@ Existing `desktop/assets/fonts` (Inter, NotoColorEmoji), `desktop/assets/icons/L
 
 The 39 packages in [`metadata-only.csv`](metadata-only.csv) are present in `cargo metadata --filter-platform x86_64-pc-windows-msvc` but not selected by the active `cargo tree` graph. They include `egui-wgpu`/`wgpu`/`naga` (disabled optional rendering feature), `nokhwa-bindings-macos`, `tiff`/`fax`, `defmt*`, `asn1-rs*`/`oid-registry`/`x509-parser`/`der-parser`, `jiff-static`, `rustc-hash`, `phf_generator`/`phf_macros`, `rand 0.8.8`, and others. Their declared licenses are permissive (predominantly MIT OR Apache-2.0, MIT, Apache-2.0 OR MIT, Unlicense OR MIT, Apache-2.0). They are not part of the current release notice scope; re-enabling a feature, target, or dependency that activates any of them requires rerunning this inventory and re-reviewing the notice bundle.
 
+## Dependency substitution/removal assessment
+
+No dependency versions or manifests were changed; this is a read-only practicality assessment:
+
+- **`crc32c 0.6.8`:** only `rtc-sctp 0.21.1` depends on it (reached through `rtc-datachannel 0.21.1` and `whatsapp-rust 0.8.0`). `rtc-sctp` uses `crc32c`/`crc32c_append` for SCTP CRC-32C checksums; `crc32fast` uses a different polynomial and is not a drop-in substitute. Removal or substitution would require patching/forking `rtc-sctp` or replacing the checksum implementation, so it is not practical as a notice-only change.
+- **`oncemutex 0.1.1`:** only `regex-cache 0.2.1` depends on it, and `regex-cache` is reached only through `phonenumber 0.3.10+9.0.33` (direct desktop dependency used in `desktop/src/util.rs` and `app.rs`). `regex-cache` uses `OnceMutex` for lazy regex initialization. Removal/substitution would require patching/replacing `regex-cache` or `phonenumber` (for example with standard-library synchronization) and changing the dependency graph, so it is not practical as a notice-only change.
+- **`openh264 0.9.10` / `openh264-sys2 0.9.10`:** direct desktop dependencies used for H.264 decode and encode in `desktop/src/video.rs`, `animation.rs`, `calls.rs` and `camera.rs`. Removing them would remove H.264 functionality or require a larger codec replacement; substitution is not practical here and would not resolve the separate H.264 patent question.
+
 ## Inventory files
 
 | File | Contents |
@@ -172,9 +182,9 @@ The 39 packages in [`metadata-only.csv`](metadata-only.csv) are present in `carg
 | [`license-text-gaps.csv`](license-text-gaps.csv) | 37 active packages with no cached license text |
 | [`metadata-only.csv`](metadata-only.csv) | 39 locked metadata packages not selected by the active target/feature graph |
 | [`summary.json`](summary.json) | Machine-readable counts, hashes, tool version, commands, and active metadata-only license expression totals |
-| [`upstream-sources.json`](upstream-sources.json) | Pinned upstream source provenance, SHA-256 hashes, package resolutions, supplemental notices, and explicit residual gaps consumed offline by `packaging/desktop-crate-notices.ps1` |
-| [`upstream/`](upstream/) | Verified pinned upstream license/notice texts, supplemental Apache-2.0 and SQLite blessing files referenced by `upstream-sources.json` |
-| [`UPSTREAM-NOTICES.md`](UPSTREAM-NOTICES.md) | Upstream resolution record, provenance method, residual gaps, assembler usage, and outstanding issues |
+| [`upstream-sources.json`](upstream-sources.json) | Pinned upstream source provenance, SHA-256 hashes, package resolutions, supplemental notices, and remaining legal-review items consumed offline by `packaging/desktop-crate-notices.ps1` |
+| [`upstream/`](upstream/) | Verified pinned upstream license/notice texts, SPDX standard license texts, metadata attribution records, and supplemental Apache-2.0 and SQLite blessing files referenced by `upstream-sources.json` |
+| [`UPSTREAM-NOTICES.md`](UPSTREAM-NOTICES.md) | Upstream resolution record, provenance method, closed gap details, remaining legal-review items, dependency substitution assessment, assembler usage, and outstanding issues |
 
 ## Checks actually run and limits
 

@@ -44,6 +44,13 @@ class Socket extends EventEmitter {
   };
   participantResult: { jid: string; phoneNumber?: string; status: string }[] = [];
   groupQuery?: (node: BinaryNode) => BinaryNode | Promise<BinaryNode>;
+  communityGroupInfo?: (parent: string, child: string) => Promise<GroupMetadata & {
+    membershipApprovalRequest: boolean;
+    adminRequestRequired: boolean;
+    hiddenSubgroup: boolean;
+  }>;
+  communityJoinGroup?: (parent: string, child: string, kind: 'sub_group' | 'default_sub_group') =>
+    Promise<{ jid: string; outcome: 'joined' | 'pending' }>;
   getStatus() { return 'open' }
   async destroy() {}
   async groupMetadata() { return this.membership; }
@@ -105,6 +112,106 @@ test('group metadata identifies PN/LID membership and never contains the invite 
   await assert.rejects(wa.groupMetadata({ chat: '1@g.us' }), /group invalid/);
   socket.membership.participants.shift();
   await assert.rejects(wa.groupMetadata({ chat: CHAT }), /group refused/);
+});
+
+const SUBGROUP = { parent: COMMUNITY, child: CHAT };
+
+function enableCommunityJoin() {
+  const parent = { ...socket.membership, id: COMMUNITY, isCommunity: true };
+  socket.communityMetadata = async () => parent;
+  const subgroup = {
+    ...socket.membership,
+    linkedParent: COMMUNITY,
+    participants: [socket.membership.participants[1]!],
+    isCommunityAnnounce: false,
+    joinApprovalMode: false,
+    membershipApprovalRequest: false,
+    adminRequestRequired: false,
+    hiddenSubgroup: false,
+  };
+  socket.communityGroupInfo = async () => subgroup;
+  socket.communityJoinGroup = async (parent, child, kind) => {
+    socket.operations.push(['joinSubgroup', parent, child, kind]);
+    return { jid: child, outcome: 'pending' };
+  };
+  return { parent, subgroup };
+}
+
+test('community join requires both candidate APIs and an explicit matching approval choice', async () => {
+  socket.groupQuery = () => stanza('iq', {}, [stanza('communities')]);
+  assert.deepEqual(await wa.communities(), { communities: [] });
+  await assert.rejects(wa.communitySubgroupPreview(SUBGROUP), /community join unavailable/);
+  const { subgroup } = enableCommunityJoin();
+  assert.deepEqual(await wa.communities(), { communities: [], subgroupJoin: true });
+  socket.operations = [];
+  subgroup.adminRequestRequired = true;
+  assert.deepEqual(await wa.communitySubgroupPreview(SUBGROUP), {
+    outcome: 'ready', subject: 'Fixture group', approval: true,
+  });
+  await assert.rejects(wa.communitySubgroupJoin({ ...SUBGROUP, approval: false }), /approval changed/);
+  assert.deepEqual(socket.operations, []);
+  assert.deepEqual(await wa.communitySubgroupJoin({ ...SUBGROUP, approval: true }), { outcome: 'pending' });
+  subgroup.membershipApprovalRequest = true;
+  assert.deepEqual(await wa.communitySubgroupPreview(SUBGROUP), { outcome: 'pending' });
+  assert.deepEqual(await wa.communitySubgroupJoin({ ...SUBGROUP, approval: true }), { outcome: 'pending' });
+  assert.deepEqual(socket.operations, [['joinSubgroup', COMMUNITY, CHAT, 'sub_group']]);
+});
+
+test('subgroup joining uses the announcements kind and requires fresh membership before reporting joined', async () => {
+  const { subgroup } = enableCommunityJoin();
+  subgroup.isCommunityAnnounce = true;
+  socket.membership = subgroup;
+  socket.communityJoinGroup = async (parent, child, kind) => {
+    socket.operations.push(['joinSubgroup', parent, child, kind]);
+    return { jid: child, outcome: 'joined' };
+  };
+  await assert.rejects(wa.communitySubgroupJoin({ ...SUBGROUP, approval: false }), /group refused/);
+  assert.deepEqual(socket.operations, [['joinSubgroup', COMMUNITY, CHAT, 'default_sub_group']]);
+
+  subgroup.participants.push({ id: MY_LID, phoneNumber: ME });
+  const joined = await wa.communitySubgroupPreview(SUBGROUP);
+  assert.equal(joined.outcome, 'joined');
+  assert.equal(joined.outcome === 'joined' && joined.group.parent, COMMUNITY);
+  assert.equal(joined.outcome === 'joined' && joined.group.communityAnnouncement, true);
+  assert.equal(socket.operations.length, 1);
+});
+
+test('hidden subgroups, mismatched identities and nonmember parents never send a join', async () => {
+  const { parent, subgroup } = enableCommunityJoin();
+  subgroup.hiddenSubgroup = true;
+  await assert.rejects(wa.communitySubgroupJoin({ ...SUBGROUP, approval: false }), /group refused/);
+  subgroup.hiddenSubgroup = false;
+  subgroup.linkedParent = SECOND_COMMUNITY;
+  await assert.rejects(wa.communitySubgroupJoin({ ...SUBGROUP, approval: false }), /group invalid/);
+  subgroup.linkedParent = COMMUNITY;
+  store.rememberChatLock(CHAT);
+  await assert.rejects(wa.communitySubgroupJoin({ ...SUBGROUP, approval: false }), /group refused/);
+  assert.deepEqual(socket.operations, []);
+});
+
+test('a departed parent and a replaced socket cannot authorize subgroup joins', async () => {
+  const { parent, subgroup } = enableCommunityJoin();
+  parent.participants = [{ id: PEER }];
+  await assert.rejects(wa.communitySubgroupJoin({ ...SUBGROUP, approval: false }), /group refused/);
+  parent.participants = [{ id: MY_LID, phoneNumber: ME }];
+  let inspecting!: () => void;
+  let complete!: (value: typeof subgroup) => void;
+  const inspected = new Promise<void>(resolve => { inspecting = resolve; });
+  const info = new Promise<typeof subgroup>(resolve => { complete = resolve; });
+  socket.communityGroupInfo = () => {
+    inspecting();
+    return info;
+  };
+  const original = socket;
+  const join = wa.communitySubgroupJoin({ ...SUBGROUP, approval: false });
+  await inspected;
+  await assert.rejects(wa.communitySubgroupJoin({ ...SUBGROUP, approval: false }), /group failed/);
+  socket = new Socket();
+  wa.attach(socket as unknown as WASocket, async () => {});
+  complete(subgroup);
+  await assert.rejects(join, /group offline/);
+  assert.deepEqual(original.operations, []);
+  assert.deepEqual(socket.operations, []);
 });
 
 test('info edits follow the lock; ordinary members cannot change permissions or reset links', async () => {

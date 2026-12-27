@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { log } from './log.ts';
-import { PREVIEW_PROXY_MODE } from './preview-proxy.ts';
+import { PREVIEW_PROXY_BAILEYS, PREVIEW_PROXY_MODE } from './preview-proxy.ts';
 import { PROTOCOL_VERSION } from './protocol.ts';
 import type { Method, Methods, Outgoing } from './protocol.ts';
 import { Store } from './store.ts';
@@ -20,6 +20,7 @@ mkdirSync(dir, { recursive: true });
 
 const write = (o: Outgoing) => { process.stdout.write(`${JSON.stringify(o)}\n`) };
 const store = new Store(join(dir, 'bridge.db'));
+store.beginFavoriteSession();
 
 // At most WINDOW events are in flight, so a huge history sync cannot pile up in memory on either side.
 const WINDOW = 50;
@@ -53,6 +54,7 @@ const shutdown = async (code = 0) => {
   closing = true;
   setTimeout(() => process.exit(code), 3000).unref();
   await wa.close();
+  store.endFavoriteSession();
   store.close();
   process.exit(code);
 };
@@ -70,7 +72,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
       if (request.protocol !== PROTOCOL_VERSION) throw new Error(`protocol ${PROTOCOL_VERSION} required`);
       if (request.proxy !== undefined) {
         if (!request.accountProof || request.proxy?.mode !== PREVIEW_PROXY_MODE) throw new Error('Invalid preview proxy configuration.');
-        if (BAILEYS_VERSION !== '7.3.1') throw new Error('The preview proxy requires Baileys 7.3.1.');
+        if (BAILEYS_VERSION !== PREVIEW_PROXY_BAILEYS) throw new Error(`The preview proxy requires Baileys ${PREVIEW_PROXY_BAILEYS}.`);
         wa.configurePreviewProxy(request.proxy.endpoint);
       }
       const hello = { protocol: PROTOCOL_VERSION, store: store.id, bridge: BRIDGE_VERSION, baileys: BAILEYS_VERSION, node: process.versions.node, lockedChats: store.lockedChats() };
@@ -87,9 +89,10 @@ const call = async (method: Method, params: never): Promise<unknown> => {
       if (account ? !owner || !account.includes(owner) || expectedStore !== store.id : owner !== null) {
         throw new Error('Could not verify the owner of the local WhatsApp history.');
       }
-      if (!account && (hello.lockedChats.length || store.pending(0).length || store.rawAfter('', '', 1).length)) {
+      if (!account && (hello.lockedChats.length || store.hasFavoriteSnapshots() || store.pending(0).length || store.rawAfter('', '', 1).length)) {
         throw new Error('Could not verify the owner of the local WhatsApp history.');
       }
+      if (account && owner) wa.setFavoriteOwner(owner, store.id);
       proofAccepted = true;
       ready = account !== null;
       queueMicrotask(flush);
@@ -143,10 +146,14 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'fullPhoto': return wa.fullPhoto(params);
     case 'modify': return wa.modify(params);
     case 'chatLockState': return wa.chatLockState(params);
+    case 'seedRaw': return wa.seedRaw(params);
+    case 'setChatFavorite': return wa.setChatFavorite(params);
     case 'disappearing': return wa.disappearing(params);
     case 'block': return wa.block(params);
     case 'fetchBlocklist': return wa.fetchBlocklist();
     case 'clear': return wa.clear(params);
+    case 'clearKeepStarredAvailable': return wa.clearKeepStarredAvailable(params);
+    case 'clearKeepStarred': return wa.clearKeepStarred(params);
     case 'deleteChat': return wa.deleteChat(params);
     case 'leave': return wa.leave(params);
     case 'callLink': return wa.callLink(params);
@@ -168,6 +175,8 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'createGroup': return wa.createGroup(params);
     case 'groupMetadata': return wa.groupMetadata(params);
     case 'communities': return wa.communities();
+    case 'communitySubgroupPreview': return wa.communitySubgroupPreview(params);
+    case 'communitySubgroupJoin': return wa.communitySubgroupJoin(params);
     case 'groupEdit': return wa.groupEdit(params);
     case 'groupInviteLink': return wa.groupInviteLink(params);
     case 'groupInvitePreview': return wa.groupInvitePreview(params);

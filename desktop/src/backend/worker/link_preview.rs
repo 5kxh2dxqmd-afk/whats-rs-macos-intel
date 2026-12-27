@@ -600,6 +600,9 @@ fn client(url: &reqwest::Url) -> Option<reqwest::Client> {
 /// linked site is contacted. Gives `None` on any failure or when the page says
 /// nothing; nothing about the link is logged.
 pub(super) async fn fetch(url: String) -> Option<ComposedPreview> {
+    if crate::proxy::preview_proxy_blocks_direct() {
+        return None;
+    }
     fetch_inner(url, tokio::time::Instant::now() + TOTAL_TIME).await
 }
 

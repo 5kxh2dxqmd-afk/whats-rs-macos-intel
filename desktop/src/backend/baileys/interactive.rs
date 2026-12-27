@@ -149,10 +149,8 @@ pub(super) fn response(
     } = pending
     {
         set_pending(w, chat, message, false);
-        if let Some(ok) = value.get("ok") {
-            if let Some(ts) = ok["ts"].as_i64().filter(|ts| *ts > 0) {
-                fallback["ts"] = json!(ts);
-            }
+        if let Some(ts) = confirmed_send_timestamp(value) {
+            fallback["ts"] = json!(ts);
             w.finish_send(fallback, true)?;
         } else if value["error"] == "interactive option unavailable" {
             unavailable(w);

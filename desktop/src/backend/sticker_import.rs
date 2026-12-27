@@ -368,6 +368,9 @@ fn read_signal_payload(
 /// Downloads a signal.art pack into a directory named after its title.
 pub fn import_signal_pack(url: &str, packs: &Path) -> Result<String, String> {
     let (id, key) = official_signal_link(url)?;
+    if crate::proxy::preview_proxy_blocks_direct() {
+        return Err("Signal sticker imports are disabled while using a preview proxy.".to_owned());
+    }
     let agent = signal_agent()?;
     let deadline = Instant::now() + SIGNAL_PACK_TIMEOUT;
     let mut budget = MAX_ARCHIVE_BYTES;
@@ -1253,5 +1256,30 @@ mod tests {
             .write_image(&picture, 4, 4, image::ExtendedColorType::Rgba8)
             .expect("encodes");
         bytes
+    }
+
+    #[test]
+    fn proxy_mode_refuses_signal_imports_before_network() {
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetPreview;
+        impl Drop for ResetPreview {
+            fn drop(&mut self) {
+                crate::proxy::configure("");
+            }
+        }
+        let _reset = ResetPreview;
+        crate::proxy::configure("http://proxy.invalid:8080");
+        let url = format!(
+            "https://signal.art/addstickers/#pack_id={}&pack_key={}",
+            "01".repeat(16),
+            "ab".repeat(32)
+        );
+        let root = tempfile::tempdir().unwrap();
+        let error = import_signal_pack(&url, root.path()).unwrap_err();
+        assert!(error.contains("preview proxy"), "{error}");
+        let mut entries = std::fs::read_dir(root.path()).unwrap();
+        assert!(entries.next().is_none());
     }
 }

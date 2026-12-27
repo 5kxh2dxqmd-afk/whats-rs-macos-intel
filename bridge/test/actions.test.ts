@@ -9,8 +9,9 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { generateWAMessageContent, proto } from 'baileys';
 import type { downloadMediaMessage, WASocket } from 'baileys';
 import { Store } from '../src/store.ts';
-import { WhatsApp } from '../src/wa.ts';
-import { body } from '../src/convert.ts';
+import { supportsClearKeepStarred, WhatsApp } from '../src/wa.ts';
+import { body, mentions } from '../src/convert.ts';
+import { EVERYONE_MENTION_ID } from '../src/protocol.ts';
 
 const ME = '919800000009@s.whatsapp.net';
 const PEER = '919800000011@s.whatsapp.net';
@@ -100,6 +101,69 @@ const receive = (extra: object = {}) => {
   sock.emit('messages.upsert', { messages: [{ key: { remoteJid: PEER, id: 'M1', fromMe: false }, message: { conversation: 'hello' }, messageTimestamp: 5, ...extra }], type: 'notify' });
   return drain();
 };
+
+test('synced clear probes the loaded encoder and limits its echo to the reviewed rows', async () => {
+  const receiveAt = (id: string, messageTimestamp: number) =>
+    receive({ key: { remoteJid: PEER, id, fromMe: false }, messageTimestamp });
+  receiveAt('old', 4);
+  receiveAt('star', 5);
+  receiveAt('anchor', 6);
+  sock.emit('messages.update', [{ key: { remoteJid: PEER, id: 'star' }, update: { starred: true } }]);
+  drain();
+  const boundary = { chat: PEER, id: 'anchor', ts: 6 };
+  const request = { boundary, scope: ['old', 'star', 'anchor'], starred: [] };
+  assert.equal(wa.clearKeepStarredAvailable(boundary), supportsClearKeepStarred());
+  if (!supportsClearKeepStarred()) {
+    await assert.rejects(wa.clearKeepStarred(request), /cannot clear while keeping stars/);
+    assert.deepEqual(sock.calls, []);
+    assert.ok(store.getRaw(PEER, 'old'));
+    assert.deepEqual(drain(), []);
+    return;
+  }
+  await assert.rejects(wa.clearKeepStarred({ ...request, scope: ['anchor'] }), /changed/);
+  sock.chatModify = async (change, chat) => {
+    assert.equal(change.keepStarred, true);
+    assert.equal(change.lastMessages[0].key.id, 'anchor');
+    receiveAt('same-second', 6);
+    receiveAt('newer', 7);
+    // Simulate an asynchronous own event after the reply.
+    sock.calls.push([chat, change]);
+  };
+  await wa.clearKeepStarred(request);
+  sock.emit('chats.clear', {
+    id: PEER, keepStarred: true, messageRange: {
+      lastMessageTimestamp: 6, messages: [{ key: sock.calls[0][1].lastMessages[0].key }],
+    },
+  });
+  assert.deepEqual(drain().filter(e => e.event === 'chatClearRange'), [
+    { event: 'chatClearRange', chat: PEER, through: 6, keepStarred: true, scope: ['old', 'anchor'] },
+  ]);
+  assert.equal(store.getRaw(PEER, 'old'), undefined);
+  assert.equal(store.getRaw(PEER, 'anchor'), undefined);
+  for (const id of ['star', 'same-second', 'newer']) assert.ok(store.getRaw(PEER, id));
+  receiveAt('old', 4);
+  assert.equal(store.getRaw(PEER, 'old'), undefined);
+  assert.deepEqual(drain(), []);
+});
+
+test('a remote clear needs a bounded range, preserves stars, and honors explicit delete-starred', () => {
+  receive();
+  receive({ key: { remoteJid: PEER, id: 'star', fromMe: false }, starred: true });
+  receive({ key: { remoteJid: PEER, id: 'newer', fromMe: false }, messageTimestamp: 7 });
+  drain();
+  sock.emit('chats.clear', { id: PEER, keepStarred: true, messageRange: {} });
+  assert.deepEqual(drain(), []);
+  assert.ok(store.getRaw(PEER, 'M1'));
+  sock.emit('chats.clear', { id: PEER, keepStarred: true, messageRange: { lastSystemMessageTimestamp: 5 } });
+  assert.equal(store.getRaw(PEER, 'M1'), undefined);
+  assert.ok(store.getRaw(PEER, 'star'));
+  assert.ok(store.getRaw(PEER, 'newer'));
+  assert.deepEqual(drain(), [{ event: 'chatClearRange', chat: PEER, through: 5, keepStarred: true }]);
+  sock.emit('chats.clear', { id: PEER, keepStarred: false, messageRange: { lastMessageTimestamp: 5 } });
+  assert.equal(store.getRaw(PEER, 'star'), undefined);
+  assert.ok(store.getRaw(PEER, 'newer'));
+  assert.deepEqual(drain(), [{ event: 'chatClearRange', chat: PEER, through: 5, keepStarred: false }]);
+});
 
 test('a message lookup never crosses unrelated chats on an ID collision', async () => {
   receive();
@@ -635,6 +699,95 @@ test('only selected current participants receive mention metadata', async () => 
   await wa.send({ ...message, mentions: [PEER, PEER] });
   assert.deepEqual(sock.calls.at(-1)[2].mentions, [PEER]);
   await assert.rejects(wa.send({ ...message, text: '@919800000012', mentions: [OTHER] }), /invalid group/);
+});
+
+test('an explicit everyone selection encodes the notification in text and supported captions', async () => {
+  const chat = '7@g.us';
+  const text = 'Hi @all and @919800000011';
+  sock.groupMetadata = async id => ({ id, participants: [{ id: ME }, { id: PEER }] });
+  let encoded: proto.IMessage | undefined;
+  const cache = new Map([
+    ['image', proto.Message.encode({ imageMessage: { mimetype: 'image/jpeg' } }).finish()],
+    ['video', proto.Message.encode({ videoMessage: { mimetype: 'video/mp4' } }).finish()],
+  ]);
+  sock.sendMessage = async (remoteJid, content, { messageId }) => {
+    const generated = await generateWAMessageContent(content, {
+      upload: async () => { throw new Error('unexpected upload') },
+      mediaCache: {
+        get: <T>(key: string) => cache.get(key.split(':')[0]!) as T | undefined,
+        set: () => {},
+        del: () => {},
+        flushAll: () => {},
+      },
+    });
+    encoded = proto.Message.decode(proto.Message.encode(generated).finish());
+    sock.confirm(messageId);
+    return { key: { id: messageId, remoteJid, fromMe: true }, messageTimestamp: 1, message: encoded };
+  };
+
+  await wa.send({ chat, id: 'plain', text, mentions: [PEER] });
+  assert.notEqual(encoded?.extendedTextMessage?.contextInfo?.nonJidMentions, 1);
+  await wa.send({ chat, id: 'ping', text, mentions: [PEER, EVERYONE_MENTION_ID, EVERYONE_MENTION_ID] });
+  const context = encoded?.extendedTextMessage?.contextInfo;
+  assert.equal(context?.nonJidMentions, 1);
+  assert.deepEqual(context?.mentionedJid, [PEER]);
+  assert.deepEqual(mentions(context, jid => jid, chat, text), [
+    { id: PEER, user: '919800000011' }, { id: EVERYONE_MENTION_ID, user: 'all' },
+  ]);
+
+  for (const [file, messageKind] of [
+    ['fixture.jpg', 'imageMessage'], ['fixture.mp4', 'videoMessage'],
+  ] as const) {
+    await wa.sendFile({ chat, id: `plain-${file}`, caption: text, path: file });
+    assert.equal(encoded?.[messageKind]?.caption, text);
+    assert.notEqual(encoded?.[messageKind]?.contextInfo?.nonJidMentions, 1);
+    await wa.sendFile({
+      chat, id: `ping-${file}`, caption: text,
+      media: { path: file, mentions: [PEER, EVERYONE_MENTION_ID] },
+    });
+    assert.equal(encoded?.[messageKind]?.caption, text);
+    assert.equal(encoded?.[messageKind]?.contextInfo?.nonJidMentions, 1);
+    assert.deepEqual(encoded?.[messageKind]?.contextInfo?.mentionedJid, [PEER]);
+  }
+  await wa.sendFile({
+    chat, id: 'ping-gif', caption: text,
+    media: { path: 'fixture.mp4', gifPlayback: true, mentions: [EVERYONE_MENTION_ID] },
+  });
+  assert.equal(encoded?.videoMessage?.gifPlayback, true);
+  assert.equal(encoded?.videoMessage?.contextInfo?.nonJidMentions, 1);
+});
+
+test('everyone requests fail before delivery unless the current group role and message permit them', async () => {
+  const chat = '7@g.us';
+  const request = { chat, id: 'ping', text: 'Hi @all', mentions: [EVERYONE_MENTION_ID] };
+  const refused = /mention everyone unavailable/;
+  let admin = true;
+  sock.groupMetadata = async id => ({
+    id, size: 33, participants: [{ id: ME, ...(admin ? { admin: 'admin' as const } : {}) }, { id: PEER }],
+  });
+  await wa.send(request);
+  assert.equal(sock.calls.at(-1)[2].mentionAll, true);
+  admin = false;
+  const delivered = sock.calls.length;
+  await assert.rejects(wa.send(request), refused);
+  await assert.rejects(wa.sendFile({
+    chat, id: 'photo', caption: '@all', media: { path: 'fixture.jpg', mentions: request.mentions },
+  }), refused);
+  admin = true;
+  await assert.rejects(wa.send({ ...request, chat: PEER }), refused);
+  await assert.rejects(wa.send({ ...request, text: 'https://example.com/@all' }), refused);
+  await assert.rejects(wa.send({ ...request, text: 'Hi @alligator' }), refused);
+  await assert.rejects(wa.send({ ...request, at: 42 }), refused);
+  await assert.rejects(wa.edit(request), refused);
+  await assert.rejects(wa.sendFile({
+    chat, id: 'document', caption: '@all',
+    media: { path: { document: 'fixture.jpg' }, mentions: request.mentions },
+  }), refused);
+  await assert.rejects(wa.sendFile({
+    chat, id: 'view-once', caption: '@all',
+    media: { path: 'fixture.jpg', viewOnce: true, mentions: request.mentions },
+  }), refused);
+  assert.equal(sock.calls.length, delivered);
 });
 
 test('WebP attachments use the sticker transport and GIF messages retain their kind', async () => {

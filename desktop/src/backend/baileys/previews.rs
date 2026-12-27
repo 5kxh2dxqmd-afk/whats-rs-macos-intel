@@ -45,8 +45,9 @@ pub(super) fn event(w: &mut Worker<'_>, value: &Value) {
 
 pub(super) fn fetch(w: &mut Worker<'_>, url: String) {
     w.previews.cancel();
-    let Some(target) = safe_url(&url).filter(|_| w.previews.allowed && w.link.is_connected())
-    else {
+    let Some(target) = safe_url(&url).filter(|_| {
+        w.previews.allowed && w.link.is_connected() && !crate::proxy::preview_proxy_blocks_direct()
+    }) else {
         w.ui.emit(Event::LinkPreview { url, preview: None });
         return;
     };
@@ -67,8 +68,9 @@ pub(super) fn fetch(w: &mut Worker<'_>, url: String) {
 
 fn direct_route(url: &reqwest::Url) -> bool {
     // The legacy helper checks and pins DNS only for direct requests. The
-    // Baileys desktop worker does not change the process-wide proxy settings.
-    crate::proxy::from_settings().is_none()
+    // Baileys desktop worker refuses desktop previews whenever a proxy is set.
+    !crate::proxy::preview_proxy_blocks_direct()
+        && crate::proxy::from_settings().is_none()
         && url.host_str().and_then(crate::proxy::from_env).is_none()
 }
 
@@ -184,5 +186,16 @@ mod tests {
         );
         assert_eq!(message["link"], link);
         assert_eq!(message["thumb"], "/9j/2Q==");
+    }
+
+    #[test]
+    fn proxy_mode_refuses_desktop_preview_fetches() {
+        let _lock = crate::proxy::PREVIEW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::proxy::configure("http://proxy.invalid:8080");
+        let url = reqwest::Url::parse("https://example.com/").unwrap();
+        assert!(!direct_route(&url));
+        crate::proxy::block_preview_proxy();
+        assert!(!direct_route(&url));
+        crate::proxy::configure("");
     }
 }

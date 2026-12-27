@@ -3550,6 +3550,13 @@ pub struct InfoPanel {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum CommunitySubgroupDialog {
+    Loading,
+    Confirm { subject: String, approval: bool },
+    Joining,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Dialog {
     Shortcuts,
     About,
@@ -3584,6 +3591,12 @@ pub enum Dialog {
     },
     /// Leaves a group or channel, optionally archiving the chat.
     ConfirmLeaveGroup(ChatId),
+    CommunitySubgroup {
+        community: ChatId,
+        subgroup: ChatId,
+        request: u64,
+        state: CommunitySubgroupDialog,
+    },
     /// Confirms deleting one message. The archive is the only copy, so a
     /// local delete cannot be undone either.
     ConfirmDeleteMessage {
@@ -4161,6 +4174,7 @@ pub enum Action {
     /// Opens ZapFast's log, or shows it in its folder when no application
     /// takes it, and says so when neither works.
     OpenLog(PathBuf),
+    ImportDakHistory,
     OpenFolder(PathBuf),
     ShowFileInFolder {
         chat: ChatId,
@@ -4412,6 +4426,7 @@ pub enum Action {
     DeleteChat(ChatId),
     /// Clears a chat's messages here and on the phone, keeping the chat.
     ClearChat(ChatId),
+    ClearChatSynced(ChatId),
     SetPinned(ChatId, bool),
     /// Pins or unpins one message for everyone in the chat.
     /// `Some(duration)` pins for that length; `None` unpins.
@@ -4437,11 +4452,12 @@ pub enum Action {
     SelectCommunity(Option<ChatId>),
     /// Opens the Communities tab focused on a specific community.
     OpenCommunity(ChatId),
-    /// Joins a subgroup inside a community.
+    /// Opens the subgroup or previews its join requirements.
     JoinCommunitySubgroup {
         community: ChatId,
         subgroup: ChatId,
     },
+    ConfirmCommunitySubgroup(u64),
     /// Replaces the labels worn by one chat.
     SetChatLabels {
         chat: ChatId,

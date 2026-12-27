@@ -72,7 +72,7 @@ export function callHistoryMessage(m: WAMessage, chat: string, canonical: Identi
     default: if (!seconds || log.callOutcome != null) return null; outcome = 'answered';
   }
   const group = GROUP.test(chat) || (log.participants?.length ?? 0) > 1;
-  const connected = log.participants?.filter(p => p.callOutcome === CallMessage.CONNECTED).map(p => person(p.jid, canonical)) ?? [];
+  const connected = log.participants?.filter(p => p?.callOutcome === CallMessage.CONNECTED).map(p => person(p?.jid, canonical)) ?? [];
   return { id, chat, sender: person(m.key.participant || m.participant, canonical), fromMe, ts, group, outcome,
     source: 'message', video: log.isVideo === true, duration: seconds,
     participants: group ? peopleOnCall(connected, owns, outcome) : undefined };
@@ -98,15 +98,16 @@ export function callHistoryRecord(record: proto.ICallLogRecord, canonical: Ident
   }
   const caller = person(record.callCreatorJid, canonical);
   const others = new Set(record.participants?.flatMap(participant => {
-    const id = person(participant.userJid, canonical);
+    const id = person(participant?.userJid, canonical);
     return id && !owns(id) ? [id] : [];
   }));
+  if (record.groupJid != null && record.groupJid !== '' && !GROUP.test(record.groupJid)) return;
   const groupChat = record.groupJid && GROUP.test(record.groupJid) ? record.groupJid : undefined;
   const link = record.isCallLink === true;
   const chat = link ? null : groupChat ?? (fromMe ? others.size === 1 ? [...others][0] : undefined : caller);
   if (chat === undefined || (chat && owns(chat))) return;
   const group = link || !!groupChat || others.size > 1;
-  const connected = record.participants?.filter(p => p.callResult === Result.CONNECTED).map(p => person(p.userJid, canonical)) ?? [];
+  const connected = record.participants?.filter(p => p?.callResult === Result.CONNECTED).map(p => person(p?.userJid, canonical)) ?? [];
   return { id, chat, sender: caller, fromMe, ts, outcome, source: 'record', group,
     video: record.isVideo === true, duration: duration(record.duration),
     participants: group ? peopleOnCall(connected, owns, outcome) : undefined };

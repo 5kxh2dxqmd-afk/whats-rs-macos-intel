@@ -15,6 +15,18 @@ const CACHE_PREFIX: &str = "status-";
 #[derive(Default)]
 pub(super) struct State {
     early_views: HashMap<String, i64>,
+    /// Unresolved status posts by account and draft, so a duplicate click or
+    /// retry after an uncertain outcome reuses the same durable client/wire ID
+    /// and prepared picture instead of posting again.
+    posts: HashMap<String, PostEntry>,
+    /// Maps an in-flight RPC's attempt number back to its draft entry.
+    post_attempts: HashMap<(String, u64), String>,
+}
+
+struct PostEntry {
+    client_id: String,
+    wire_id: String,
+    picture: Option<NamedTempFile>,
 }
 
 pub(super) enum Pending {
@@ -29,6 +41,51 @@ pub(super) enum Pending {
         timestamp: i64,
         staging: TempDir,
     },
+}
+
+fn post_key(account: &str, draft: &Value) -> String {
+    format!("{account}\n{draft}")
+}
+
+fn ensure_text_post(w: &mut Worker<'_>, key: &str) -> (String, String) {
+    let entry = w.statuses.posts.entry(key.to_owned()).or_insert_with(|| {
+        let id = message_id();
+        PostEntry {
+            client_id: id.clone(),
+            wire_id: id,
+            picture: None,
+        }
+    });
+    (entry.client_id.clone(), entry.wire_id.clone())
+}
+
+fn ensure_image_post(
+    w: &mut Worker<'_>,
+    key: &str,
+    path: &Path,
+) -> std::result::Result<(String, String, PathBuf), ()> {
+    if !w.statuses.posts.contains_key(key) {
+        let picture = prepare_image(path).map_err(|_| ())?;
+        let id = message_id();
+        w.statuses.posts.insert(
+            key.to_owned(),
+            PostEntry {
+                client_id: id.clone(),
+                wire_id: id,
+                picture: Some(picture),
+            },
+        );
+    }
+    let entry = w.statuses.posts.get(key).ok_or(())?;
+    let picture = entry.picture.as_ref().ok_or(())?.path().to_owned();
+    Ok((entry.client_id.clone(), entry.wire_id.clone(), picture))
+}
+
+/// A stored refusal cannot become a success on replay. Clear that draft's
+/// identity so a later user attempt starts a fresh client attempt.
+fn terminal_post_failure(error: &str) -> bool {
+    error.starts_with("WhatsApp refused the message")
+        || error == "Client message ID already used with different content"
 }
 
 pub(super) fn command(
@@ -46,9 +103,17 @@ pub(super) fn command(
                 fail(w, attempt, "offline");
                 return Ok(None);
             };
+            let key = post_key(&account, &json!({ "text": &text, "background": background }));
+            let (client_id, wire_id) = ensure_text_post(w, &key);
+            w.statuses
+                .post_attempts
+                .insert((account.clone(), attempt), key);
             bridge.ask(
                 "postStatus",
-                json!({ "text": text, "background": background }),
+                json!({
+                    "text": text, "background": background,
+                    "clientId": client_id, "id": wire_id,
+                }),
                 Request::Statuses(Box::new(Pending::Post {
                     account,
                     attempt,
@@ -65,18 +130,29 @@ pub(super) fn command(
                 fail(w, attempt, "offline");
                 return Ok(None);
             };
-            match prepare_image(&path) {
-                Ok(picture) => bridge.ask(
-                    "postStatus",
-                    json!({ "path": picture.path(), "caption": caption }),
-                    Request::Statuses(Box::new(Pending::Post {
-                        account,
-                        attempt,
-                        _picture: Some(picture),
-                    })),
-                ),
-                Err(_) => fail(w, attempt, "Could not prepare the status picture"),
-            }
+            let key = post_key(
+                &account,
+                &json!({ "path": path.as_path(), "caption": caption.as_deref() }),
+            );
+            let Ok((client_id, wire_id, picture)) = ensure_image_post(w, &key, &path) else {
+                fail(w, attempt, "Could not prepare the status picture");
+                return Ok(None);
+            };
+            w.statuses
+                .post_attempts
+                .insert((account.clone(), attempt), key);
+            bridge.ask(
+                "postStatus",
+                json!({
+                    "path": picture.as_path(), "caption": caption,
+                    "clientId": client_id, "id": wire_id,
+                }),
+                Request::Statuses(Box::new(Pending::Post {
+                    account,
+                    attempt,
+                    _picture: None,
+                })),
+            );
         }
         Command::FetchStatusMedia { id } => {
             if let Some(post) = w
@@ -434,19 +510,34 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
         return Ok(());
     }
     match pending {
-        Pending::Post { attempt, .. } => {
-            if story(&value["ok"], crate::util::now()).is_some_and(|post| post.from_me) {
+        Pending::Post {
+            account,
+            attempt,
+            ..
+        } => {
+            let key = w.statuses.post_attempts.remove(&(account, attempt));
+            if value.get("error").is_none()
+                && story(&value["ok"], crate::util::now()).is_some_and(|post| post.from_me)
+            {
                 ingest(w, &value["ok"])?;
+                if let Some(key) = &key {
+                    w.statuses.posts.remove(key);
+                }
                 w.ui.emit(Event::StatusPosted { attempt });
                 publish(w)?;
             } else {
-                fail(
-                    w,
-                    attempt,
-                    value["error"]
-                        .as_str()
-                        .unwrap_or("Could not post the status"),
-                );
+                let error = value["error"]
+                    .as_str()
+                    .unwrap_or("Could not post the status");
+                if terminal_post_failure(error)
+                    && let Some(key) = &key
+                {
+                    // Do not clear the identity for an uncertain outcome: the
+                    // same client/wire ID lets the bridge replay a confirmed
+                    // post without retransmitting.
+                    w.statuses.posts.remove(key);
+                }
+                fail(w, attempt, error);
             }
         }
         Pending::Media {
@@ -513,6 +604,153 @@ mod tests {
             "id": id, "sender": PEER, "fromMe": false,
             "ts": crate::util::now(), "kind": kind, "text": "Fixture",
         })
+    }
+
+    #[test]
+    fn unresolved_status_posts_reuse_their_client_and_wire_ids() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        w.me = Some(ME.into());
+        let key = post_key(
+            ME,
+            &json!({ "text": "Synthetic status", "background": 0x11223344u32 }),
+        );
+        let first = ensure_text_post(&mut w, &key);
+        assert!(first.0.starts_with("3EB0"));
+        assert_eq!(first.0, first.1);
+        assert_eq!(ensure_text_post(&mut w, &key), first);
+        let other = ensure_text_post(
+            &mut w,
+            &post_key(
+                ME,
+                &json!({ "text": "Synthetic other", "background": 0x11223344u32 }),
+            ),
+        );
+        assert_ne!(first, other);
+
+        // An uncertain outcome keeps the attempt identity and prepared state
+        // so the user's retry asks the bridge to replay instead of resending.
+        w.statuses.post_attempts.insert((ME.into(), 1), key.clone());
+        response(
+            &mut w,
+            Pending::Post {
+                account: ME.into(),
+                attempt: 1,
+                _picture: None,
+            },
+            &json!({ "error": "WhatsApp delivery is uncertain; this message was not retried" }),
+        )
+        .unwrap();
+        assert!(received.try_iter().any(|event| matches!(
+            event,
+            Event::StatusFailed { attempt: 1, .. }
+        )));
+        assert_eq!(ensure_text_post(&mut w, &key), first);
+
+        // A replay response after out-of-band status evidence updates the
+        // existing archive row and completes the pending UI attempt once.
+        let row = json!({
+            "id": &first.1, "sender": ME, "fromMe": true,
+            "ts": crate::util::now(), "kind": "text",
+            "text": "Synthetic status", "background": 0x11223344u32,
+        });
+        event(&mut w, &json!({ "event": "statusPosts", "posts": [row.clone()] })).unwrap();
+        assert!(w.archive.status(&first.1).unwrap().is_some());
+        w.statuses.post_attempts.insert((ME.into(), 2), key.clone());
+        response(
+            &mut w,
+            Pending::Post {
+                account: ME.into(),
+                attempt: 2,
+                _picture: None,
+            },
+            &json!({ "ok": row }),
+        )
+        .unwrap();
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::StatusPosted { attempt: 2 }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Statuses(posts) if posts.len() == 1 && posts[0].id == first.1
+        )));
+        assert_eq!(w.archive.statuses().unwrap().len(), 1);
+        assert!(!w.statuses.posts.contains_key(&key));
+
+        // Once confirmed, posting the same text again is a fresh attempt.
+        let next = ensure_text_post(&mut w, &key);
+        assert_ne!(next, first);
+    }
+
+    #[test]
+    fn refused_status_posts_drop_the_attempt_identity() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        w.me = Some(ME.into());
+        let key = post_key(
+            ME,
+            &json!({ "text": "Synthetic refused", "background": 0u32 }),
+        );
+        let first = ensure_text_post(&mut w, &key);
+        w.statuses.post_attempts.insert((ME.into(), 3), key.clone());
+        response(
+            &mut w,
+            Pending::Post {
+                account: ME.into(),
+                attempt: 3,
+                _picture: None,
+            },
+            &json!({ "error": "WhatsApp refused the message (463)" }),
+        )
+        .unwrap();
+        assert!(received.try_iter().any(|event| matches!(
+            event,
+            Event::StatusFailed { attempt: 3, .. }
+        )));
+        assert!(!w.statuses.posts.contains_key(&key));
+        assert_ne!(ensure_text_post(&mut w, &key), first);
+    }
+
+    #[test]
+    fn status_image_retries_reuse_the_prepared_picture_after_the_source_is_gone() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        let source = Path::new("synthetic-missing-status-source.jpg");
+        let caption = Some("Synthetic caption");
+        let key = post_key(
+            ME,
+            &json!({ "path": source, "caption": caption }),
+        );
+        let picture = NamedTempFile::new().unwrap();
+        let path = picture.path().to_owned();
+        w.statuses.posts.insert(
+            key.clone(),
+            PostEntry {
+                client_id: "status-client-fixture".into(),
+                wire_id: "status-wire-fixture".into(),
+                picture: Some(picture),
+            },
+        );
+        let (client_id, wire_id, retained) =
+            ensure_image_post(&mut w, &key, source).unwrap();
+        assert_eq!(client_id, "status-client-fixture");
+        assert_eq!(wire_id, "status-wire-fixture");
+        assert_eq!(retained, path);
+        assert!(retained.is_file());
     }
 
     #[test]

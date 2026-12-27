@@ -4,10 +4,10 @@
 # Run with PowerShell 7 and Node.js 26.3.1 x64 (the version covered by the bundled notices).
 # Reuses the pinned FFmpeg tools from target\ffmpeg (fetched on demand).
 # Extract the ZIP before running whats-rs.exe; keep the sibling directories in place.
-# Default builds strictly reject unresolved desktop crate notice/source gaps before
-# publishing an artifact. -LocalSmokeOnly permits explicit gaps and produces a
-# distinctly named, non-distributable smoke ZIP with LOCAL-SMOKE-ONLY.txt and the
-# desktop-crates/manifest.json gap manifest included.
+# Default builds fail closed before publishing an artifact while desktop crate
+# notice/source gaps or legal-review items remain. -LocalSmokeOnly permits those
+# pending items and produces a distinctly named, non-distributable smoke ZIP with
+# LOCAL-SMOKE-ONLY.txt and the desktop-crates/manifest.json records included.
 # Usage: .\packaging\package-desktop.ps1 [-DesktopExe <file>] [-BridgeDist <dir>]
 #          [-NodeExe <file>] [-OutputDirectory <dir>] [-LocalSmokeOnly]
 # Default output: target\desktop-preview\whats-rs-desktop-preview-windows-x64.zip[.sha256]
@@ -35,6 +35,9 @@ if (!(Test-Path -LiteralPath $NodeExe -PathType Leaf)) {
     throw "Node executable is missing: $NodeExe"
 }
 
+if (!$LocalSmokeOnly -and (Test-Path -LiteralPath (Join-Path $BridgeDist 'BAILEYS-PREVIEW.txt'))) {
+    throw 'The candidate bridge is restricted to -LocalSmokeOnly packaging.'
+}
 $bridgeFiles = @(
     'bridge.mjs',
     'baileys_voip_bg.wasm',
@@ -65,13 +68,14 @@ try {
     & "$PSScriptRoot\desktop-notices.ps1" -OutputDirectory $stage
 
     # Assemble Rust crate notices/sources before any artifact is published.
-    # By default explicit gaps are fatal unless -LocalSmokeOnly was requested.
+    # By default both explicit notice/source gaps and unresolved legal-review
+    # items are fatal unless -LocalSmokeOnly was requested.
     $crateNotices = Join-Path $stage 'desktop-crates'
     try {
         if ($LocalSmokeOnly) {
             & "$PSScriptRoot\desktop-crate-notices.ps1" -OutputDirectory $crateNotices
         } else {
-            & "$PSScriptRoot\desktop-crate-notices.ps1" -OutputDirectory $crateNotices -FailOnGaps
+            & "$PSScriptRoot\desktop-crate-notices.ps1" -OutputDirectory $crateNotices -FailOnGaps -FailOnLegalReview
         }
     } catch {
         if ($LocalSmokeOnly) { throw }
@@ -85,6 +89,7 @@ try {
         }
         $crateManifest = Get-Content -LiteralPath $crateManifestPath -Raw | ConvertFrom-Json
         $gapEntries = @($crateManifest.gaps)
+        $legalReviewEntries = @($crateManifest.legalReviewItems)
         $markerLines = @(
             'LOCAL SMOKE TEST ONLY - NOT FOR DISTRIBUTION',
             '',
@@ -92,14 +97,30 @@ try {
             'It is an isolated smoke-test artifact, not a distribution preview or release.',
             '',
             "Desktop crate notice/source gap entries included in this archive: $($gapEntries.Count)",
+            "Desktop crate legal-review items pending in this archive: $($legalReviewEntries.Count)",
+            'Default distribution packaging remains blocked while explicit gaps or legal-review items remain.',
             'See desktop-crates/manifest.json and desktop-crates/CRATE-NOTICES.md for the complete',
-            'manifest, notice texts, MPL sources and explicit gaps.',
+            'manifest, notice texts, MPL sources, gaps and legal-review items.',
             ''
         )
-        foreach ($gap in $gapEntries) {
-            $markerLines += "- $($gap.package) $($gap.version) [$($gap.code)] $($gap.message)"
+        if ($gapEntries.Count -gt 0) {
+            $markerLines += 'Explicit notice/source gaps:'
+            foreach ($gap in $gapEntries) {
+                $markerLines += "- $($gap.package) $($gap.version) [$($gap.code)] $($gap.message)"
+            }
+            $markerLines += ''
         }
-        if ($gapEntries.Count -gt 0) { $markerLines += '' }
+        if ($legalReviewEntries.Count -gt 0) {
+            $markerLines += 'Legal-review items (not legal clearance):'
+            foreach ($review in $legalReviewEntries) {
+                if ($review.package) {
+                    $markerLines += "- $($review.package) $($review.version): $($review.item)"
+                } else {
+                    $markerLines += "- General: $($review.item)"
+                }
+            }
+            $markerLines += ''
+        }
         [System.IO.File]::WriteAllText(
             (Join-Path $stage 'LOCAL-SMOKE-ONLY.txt'),
             (($markerLines -join "`n") + "`n"),
@@ -167,7 +188,7 @@ try {
         $lock.Dispose()
     }
     if ($LocalSmokeOnly) {
-        Write-Output 'Built a LOCAL SMOKE ONLY artifact (not for distribution; includes LOCAL-SMOKE-ONLY.txt and desktop-crates/manifest.json with explicit gaps).'
+        Write-Output 'Built a LOCAL SMOKE ONLY artifact (not for distribution; includes LOCAL-SMOKE-ONLY.txt and desktop-crates/manifest.json with explicit gaps/legal-review items).'
     }
     Write-Output "Built $(Join-Path $OutputDirectory $zipName)"
     Write-Output "Wrote $(Join-Path $OutputDirectory "$zipName.sha256") ($hash)"

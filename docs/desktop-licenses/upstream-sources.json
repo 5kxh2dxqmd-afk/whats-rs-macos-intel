@@ -7,6 +7,18 @@
     "fileValidation": "UTF-8 text only; maximum 1 MiB per fetched file; HTML/binary responses rejected; exact SHA-256 recorded and verified by the packaging script.",
     "supplements": "Derived only from cached crates.io payloads already inspected in docs/desktop-licenses/inventory.csv; exact provenance recorded per supplement."
   },
+  "legalReviewItems": [
+    "This assembly and the closed explicit notice/source gaps are not legal clearance; qualified counsel review of the complete notice bundle and source-availability mechanism is still required before distribution.",
+    "OpenH264/H.264 (openh264, openh264-sys2) source build: separate AVC/H.264 patent and licensing review remains open; cached BINARY_LICENSE.txt describes Cisco prebuilt-binary terms and does not clearly grant source-build patent rights.",
+    "Symphonia AAC decoding (symphonia-codec-aac): MPL-2.0 obligations are assembled, but AAC patent/licensing exposure remains a separate legal question.",
+    "SQLCipher/libtomcrypt/SQLite (sqlcipher-src build dependency compiled into the binary): review non-SPDX blessing metadata, BSD-3-Clause binary notice obligations, libtomcrypt WTFPL/public-domain alternative and bundled SQLite blessing.",
+    "OpenSSL 3.6.3 bundled by openssl-src (build dependency compiled into the binary): review OpenSSL Apache-2.0 attribution, NOTICE/trademark requirements in addition to crate MIT/Apache notices.",
+    "Fonts (epaint_default_fonts, fastframe-fonts): review copyright lines, Reserved Font Name/modification terms, Bitstream Vera conditions and OFL/UFL texts.",
+    "fastframe-ui: Apache-2.0 text is supplied from a cached standard text; verify NOTICE and change-notice obligations for the package's MIT AND Apache-2.0 AND ISC terms.",
+    "Undeclared/ambiguous terms: review regex-syntax nested Unicode notices, enum-map/enum-map-derive unexplained CC0-1.0 file, self_cell Apache-2.0 OR GPL-2.0-only license election, clipboard-win BSL-1.0 object-code exception, webpki-roots CDLA-Permissive-2.0, and waproto/wacore-libsignal/ring bundled notices.",
+    "Build provenance: libwebp-sys2 may link vcpkg/system libwebp instead of bundled c_src; record and control release linkage.",
+    "audio-core 0.2.1 was published with a dirty VCS flag; pinned-commit license files were fetched but the dirty diff was not audited."
+  ],
   "sources": [
     {
       "id": "AccessKit/accesskit@f3026222559c7f5f46d8f25cb7404de68eb149f0",
@@ -237,6 +249,33 @@
       "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
       "files": [
         {
+          "noticePath": "Cargo.toml",
+          "storedPath": "upstream/ralfbiedert__openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/Cargo.toml",
+          "url": "https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/openh264/Cargo.toml",
+          "sha256": "fed4892d8dc7ad14826eed1882598b116182e0574e5ef2799c31becafbac89a0",
+          "bytes": 910,
+          "role": "evidence",
+          "derivation": "Pinned upstream wrapper manifest (workspace-inherited metadata) used to derive METADATA-NOTICE.txt. Not a license notice."
+        },
+        {
+          "noticePath": "LICENSE-BSD-2-Clause-SPDX-template.txt",
+          "storedPath": "upstream/spdx__license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/BSD-2-Clause.txt",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/text/BSD-2-Clause.txt",
+          "sha256": "f32fb3b417a194167cfad068223fc975ba96c5960513a10f66a3c28720aec1df",
+          "bytes": 1267,
+          "role": "license",
+          "derivation": "SPDX v3.28.0 reference template for the BSD-2-Clause license linked from the pinned README. Standard license terms only; the copyright placeholder is retained verbatim because upstream published no wrapper copyright notice. Cisco's core OpenH264 license is cached separately in openh264-sys2/upstream/LICENSE."
+        },
+        {
+          "noticePath": "METADATA-NOTICE.txt",
+          "storedPath": "upstream/ralfbiedert__openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/METADATA-NOTICE.txt",
+          "url": "https://github.com/ralfbiedert/openh264-rs/tree/8c6f1ccd38525d00afe9321c0c5cd90576f14cba",
+          "sha256": "fe7abea088f932a51e1185fd54d33a2d3e298a0b4ea89c03e0df0fdd6210673e",
+          "bytes": 2294,
+          "role": "attribution",
+          "derivation": "Derived record quoting verbatim fields from pinned openh264/Cargo.toml, workspace Cargo.toml and README.md (source SHA-256 values recorded inline). It is not a copyright notice and adds no copyright claim; upstream published no standalone wrapper LICENSE file or explicit copyright line."
+        },
+        {
           "noticePath": "README.md",
           "storedPath": "upstream/ralfbiedert__openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/README.md",
           "url": "https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/README.md",
@@ -245,13 +284,13 @@
           "role": "evidence"
         },
         {
-          "noticePath": "REFERENCE-BSD-2-Clause.txt",
-          "storedPath": "upstream/spdx__license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/BSD-2-Clause.txt",
-          "url": "https://raw.githubusercontent.com/spdx/license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/text/BSD-2-Clause.txt",
-          "sha256": "f32fb3b417a194167cfad068223fc975ba96c5960513a10f66a3c28720aec1df",
-          "bytes": 1267,
+          "noticePath": "WORKSPACE-Cargo.toml",
+          "storedPath": "upstream/ralfbiedert__openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/WORKSPACE-Cargo.toml",
+          "url": "https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/Cargo.toml",
+          "sha256": "b1a918870801f51537d171c261dd161c4e7da0aa1c448f70fb21c1644d824402",
+          "bytes": 1492,
           "role": "evidence",
-          "derivation": "SPDX v3.28.0 reference template for the BSD-2-Clause identifier linked from the pinned README. The template has copyright placeholders; it is not a wrapper notice and is not Cisco's OpenH264 license."
+          "derivation": "Pinned upstream workspace manifest supplying openh264 package fields inherited via *.workspace = true; used to derive METADATA-NOTICE.txt. Not a license notice."
         }
       ]
     },
@@ -263,6 +302,42 @@
       "pinnedCommit": "5d3d564184e752eced5f3a753906d21b80424716",
       "pinnedCommitEvidence": "derived: no .cargo_vcs_info.json; all five members of the locked archive byte-match the upstream release commit 5d3d564...",
       "files": [
+        {
+          "noticePath": "Cargo.toml",
+          "storedPath": "upstream/reem__rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/Cargo.toml",
+          "url": "https://raw.githubusercontent.com/reem/rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/Cargo.toml",
+          "sha256": "0e2b98e3bed86c97c0e463d75dd95deeb58df5b00ae8b5f5599001e9326ced9e",
+          "bytes": 307,
+          "role": "evidence",
+          "derivation": "Pinned upstream package manifest used to derive METADATA-NOTICE.txt. Not a license notice."
+        },
+        {
+          "noticePath": "LICENSE-Apache-2.0-SPDX.txt",
+          "storedPath": "upstream/spdx__license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/Apache-2.0.txt",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/text/Apache-2.0.txt",
+          "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+          "bytes": 10280,
+          "role": "license",
+          "derivation": "Standard SPDX Apache-2.0 license text pinned at license-list-data commit c4a7237ec8f4654e867546f9f409749300f1bf4c; supplied because upstream Cargo.toml declares Apache-2.0 but publishes no license file."
+        },
+        {
+          "noticePath": "LICENSE-MIT-SPDX-template.txt",
+          "storedPath": "upstream/spdx__license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/MIT.txt",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/text/MIT.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+          "bytes": 1078,
+          "role": "license",
+          "derivation": "SPDX MIT standard template pinned at license-list-data commit c4a7237ec8f4654e867546f9f409749300f1bf4c; supplied because upstream Cargo.toml declares MIT but publishes no license file or copyright notice. The copyright placeholder is retained verbatim and no copyright claim is invented."
+        },
+        {
+          "noticePath": "METADATA-NOTICE.txt",
+          "storedPath": "upstream/reem__rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/METADATA-NOTICE.txt",
+          "url": "https://github.com/reem/rust-once-mutex/tree/5d3d564184e752eced5f3a753906d21b80424716",
+          "sha256": "1252eddb2df0b71c8ddb7f40a18eeee947200f5825967bc2f5b5df0136ba26e5",
+          "bytes": 2123,
+          "role": "attribution",
+          "derivation": "Derived record quoting verbatim fields from pinned Cargo.toml and README.md (source SHA-256 values recorded inline) plus upstream relicensing commit/issue links. It is not a copyright notice and adds no copyright claim; upstream published no standalone LICENSE file or explicit copyright line."
+        },
         {
           "noticePath": "README.md",
           "storedPath": "upstream/reem__rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/README.md",
@@ -638,18 +713,13 @@
       "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/zowens/crc32c/254a861f7cc71bfe455e86f0e1d86e3c83c33390/Cargo.toml",
       "pinnedCargoTomlSha256": "99342c77e539bf3d549262dadd7d7ed646ce309b6dabde67a5a35b7c0faaca31",
       "versionCheck": "matched pinned Cargo.toml name/version and all 16 non-generated crate files against the VCS tree",
-      "status": "gap",
-      "gaps": [
-        {
-          "code": "supplemental-crate-license-review",
-          "message": "The locked archive and pinned release commit lack standalone license files. Apache-2.0 and Zack Owens's MIT notice are included from the later maintainer commit 66c7c49...; review their use for the locked release."
-        },
-        {
-          "code": "embedded-zlib-provenance-review",
-          "message": "The matching Mark Adler crc32.c attribution and corresponding zlib.h license are included from zlib v1.2.11. The crate points to the zlib branch, not a commit; review applicability and attribution for the translated code."
-        }
+      "status": "resolved",
+      "gaps": [],
+      "legalReviewItems": [
+        "Confirm whether the maintainer's later license-addition commit 66c7c4905a6cf624cb1e1cbc21e7dd3cbce6faa1 (LICENSE-APACHE and LICENSE-MIT with Copyright (c) 2017-2025 Zack Owens, at the same declared 0.6.8 version) applies to the locked 0.6.8 archive, whose metadata already declares Apache-2.0/MIT but ships no license files.",
+        "Confirm zlib provenance for the combine.rs translation: the locked source reproduces Mark Adler's crc32.c attribution and points to zlib's crc32.c/zlib.h without pinning a revision; the bundle includes the exact notices from zlib v1.2.11."
       ],
-      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The supplemental license texts and zlib notices are individually pinned and hashed; they were not part of the original crate archive."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The license texts and zlib notices are individually pinned and hashed; they were not part of the original crate archive. Explicit notice/source gap closed; counsel review items remain."
     },
     {
       "name": "dasp_sample",
@@ -792,14 +862,12 @@
       "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/reem/rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/Cargo.toml",
       "pinnedCargoTomlSha256": "0e2b98e3bed86c97c0e463d75dd95deeb58df5b00ae8b5f5599001e9326ced9e",
       "versionCheck": "matched pinned Cargo.toml name/version and all five crate files against the VCS tree",
-      "status": "gap",
-      "gaps": [
-        {
-          "code": "no-license-file-in-pinned-upstream",
-          "message": "Pinned release commit 5d3d564... has no LICENSE/COPYING file; README only states MIT/Apache-2.0 without full license texts or a copyright notice."
-        }
+      "status": "resolved",
+      "gaps": [],
+      "legalReviewItems": [
+        "Upstream published no standalone LICENSE file and no explicit copyright line at the pinned release commit. The bundle includes verbatim author/license metadata, relicensing links, the SPDX MIT template (placeholder retained) and the SPDX Apache-2.0 text. Counsel should confirm whether this attribution is sufficient or whether maintainer clarification should be sought."
       ],
-      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. Relicensing commit 5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821 changed only the manifest and README declarations; upstream issue #5 contains a suggested boilerplate, not an adopted crate copyright notice."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. Relicensing commit 5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821 changed only the manifest and README declarations; upstream issue #5 contains suggested boilerplate that was not committed. Metadata notice and SPDX texts close the notice-text gap without asserting an unpublished copyright notice; legal review remains."
     },
     {
       "name": "openh264",
@@ -814,14 +882,13 @@
       "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/openh264/Cargo.toml",
       "pinnedCargoTomlSha256": "fed4892d8dc7ad14826eed1882598b116182e0574e5ef2799c31becafbac89a0",
       "versionCheck": "matched workspace Cargo.toml version, v0.9.10 tag, and all 29 non-generated crate files against the VCS tree",
-      "status": "gap",
-      "gaps": [
-        {
-          "code": "no-wrapper-license-file-in-pinned-upstream",
-          "message": "Pinned commit 8c6f1cc... has no LICENSE file for the openh264 wrapper crate; README states wrapper code is BSD-2-Clause (Ralf Biedert) and core OpenH264 is BSD-2 (Cisco, cached in openh264-sys2/upstream/LICENSE), but no standalone wrapper copyright/license text file is published."
-        }
+      "status": "resolved",
+      "gaps": [],
+      "legalReviewItems": [
+        "Upstream published no standalone wrapper LICENSE file and no explicit wrapper copyright line at the pinned commit. The bundle includes verbatim README/manifest attribution (wrapper BSD-2-Clause, Ralf Biedert), the SPDX BSD-2-Clause template with placeholder retained, and Cisco's cached core notice in openh264-sys2. Counsel should confirm whether this wrapper attribution is sufficient or whether maintainer clarification should be sought.",
+        "H.264/AVC patent and licensing review remains open for the source-built OpenH264 library; the cached BINARY_LICENSE.txt describes Cisco's separate prebuilt-binary terms and does not resolve source-build patent questions."
       ],
-      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The pinned README and separately sourced SPDX BSD-2-Clause template are evidence only; Cisco's cached core notice is separate. The wrapper notice and H.264 patent review remain open."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The pinned README, Cargo metadata and SPDX BSD-2-Clause template are bundled alongside a derived metadata notice; Cisco's core notice is cached in openh264-sys2/upstream/LICENSE. Explicit notice/source gap closed; wrapper attribution and patent legal review remain open."
     },
     {
       "name": "profiling",

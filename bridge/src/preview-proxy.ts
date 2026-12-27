@@ -2,16 +2,20 @@ import { Agent } from 'node:https';
 import type { AgentOptions } from 'node:https';
 
 export const PREVIEW_PROXY_MODE = 'http-connect-v1';
+export const PREVIEW_PROXY_NODE = '26.3.1';
+export const PREVIEW_PROXY_BAILEYS = '7.3.1';
 
 /** The packaged Node runtime was audited for explicit HTTPS CONNECT agents.
  * Older runtimes may silently ignore the proxyEnv option. */
 export function previewProxyAgent(endpoint: unknown, nodeVersion = process.versions.node): Agent {
-  if (nodeVersion !== '26.3.1') throw new Error('The preview proxy requires Node.js 26.3.1.');
+  if (nodeVersion !== PREVIEW_PROXY_NODE) throw new Error(`The preview proxy requires Node.js ${PREVIEW_PROXY_NODE}.`);
   const invalid = () => new Error('Use an HTTP CONNECT proxy address without credentials.');
-  if (typeof endpoint !== 'string' || !/^http:\/\/[^\s/@?#\\]+\/?$/.test(endpoint)) throw invalid();
+  if (typeof endpoint !== 'string' || /[\u0000-\u001f\u007f]/.test(endpoint)
+    || !/^http:\/\/[^\s/@?#\\]+\/?$/.test(endpoint)) throw invalid();
   let url: URL;
   try { url = new URL(endpoint); } catch { throw invalid(); }
-  if (!url.hostname || url.port === '0') throw invalid();
+  if (url.protocol !== 'http:' || !url.hostname || url.username || url.password
+    || url.port === '0' || url.pathname !== '/' || url.search || url.hash) throw invalid();
 
   // A private environment, with no inherited NO_PROXY or other bypass.
   // Use this HTTPS agent for WSS and HTTPS only; HTTP redirects fail instead

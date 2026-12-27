@@ -114,8 +114,8 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
             }
         }
         Pending::Send(mut message) => {
-            let sent_at = ok["ts"].as_i64();
-            if let Some(ts) = sent_at.filter(|ts| *ts > 0) {
+            let sent_at = confirmed_send_timestamp(value);
+            if let Some(ts) = sent_at {
                 message["ts"] = json!(ts);
             }
             w.finish_send(message, sent_at.is_some())?;

@@ -710,6 +710,8 @@ fn file_call(w: &Worker<'_>, call: &LiveCall) -> crate::archive::Result<()> {
         || w.archive
             .message(chat, id)?
             .is_some_and(|row| matches!(row.content, Content::Call { .. }))
+        || w.archive.message_removed(chat, &local_id)?
+        || w.archive.message_removed(chat, id)?
     {
         return Ok(());
     }
@@ -724,7 +726,7 @@ fn file_call(w: &Worker<'_>, call: &LiveCall) -> crate::archive::Result<()> {
             .ensure_chat(chat, crate::model::phone_of(chat).unwrap_or(chat))?;
     }
     let message = Message {
-        id: local_id,
+        id: local_id.clone(),
         chat: chat.to_owned(),
         sender: if from_me {
             me
@@ -761,6 +763,12 @@ fn file_call(w: &Worker<'_>, call: &LiveCall) -> crate::archive::Result<()> {
     };
     w.archive
         .insert_with_call_log_state(&message, None, false)?;
+    // A durable barrier can also be written between the check above and the
+    // insert (for example by a synced chat clear); never announce a row that
+    // was not stored.
+    if w.archive.message(chat, &local_id)?.is_none() {
+        return Ok(());
+    }
     if !link {
         w.ui.emit(Event::Messages {
             chat: chat.to_owned(),
@@ -1176,5 +1184,34 @@ mod tests {
             received.try_recv().unwrap(),
             Event::CallVideo { local: None, remote: Some(image), from: None } if image.size() == [2, 2]
         ));
+    }
+
+    #[test]
+    fn a_removed_call_message_barrier_keeps_live_filing_from_recreating_or_announcing_it() {
+        let (ui, received) = fixture();
+        let mut w = worker(&ui);
+        let local = format!("{CALL_ENTRY_PREFIX}blocked");
+        w.archive.delete_message(PEER, &local).unwrap();
+        let mut call = LiveCall::new(CallUpdate::placing(calls::next_generation(), PEER.to_owned(), false));
+        call.id = Some("blocked".to_owned());
+        call.update.outcome = Some(CallOutcome::Missed);
+        file_call(&w, &call).unwrap();
+        assert!(w.archive.chat(PEER).unwrap().is_none());
+        assert!(w.archive.message(PEER, &local).unwrap().is_none());
+        assert!(w.archive.call_log(10).unwrap().is_empty());
+        assert!(received.try_recv().is_err());
+
+        w.archive.delete_message(PEER, "phone-first").unwrap();
+        call.id = Some("phone-first".to_owned());
+        file_call(&w, &call).unwrap();
+        assert!(w.archive.message(PEER, "phone-first").unwrap().is_none());
+        assert!(
+            w.archive
+                .message(PEER, &format!("{CALL_ENTRY_PREFIX}phone-first"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(w.archive.call_log(10).unwrap().is_empty());
+        assert!(received.try_recv().is_err());
     }
 }
