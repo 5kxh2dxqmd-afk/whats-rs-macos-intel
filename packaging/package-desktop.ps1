@@ -3,15 +3,21 @@
 # Build the desktop with cargo build --locked --release in desktop/.
 # Run with PowerShell 7 and Node.js 26.3.1 x64 (the version covered by the bundled notices).
 # Extract the ZIP before running whats-rs.exe; keep the sibling directories in place.
+# Default builds strictly reject unresolved desktop crate notice/source gaps before
+# publishing an artifact. -LocalSmokeOnly permits explicit gaps and produces a
+# distinctly named, non-distributable smoke ZIP with LOCAL-SMOKE-ONLY.txt and the
+# desktop-crates/manifest.json gap manifest included.
 # Usage: .\packaging\package-desktop.ps1 [-DesktopExe <file>] [-BridgeDist <dir>]
-#          [-NodeExe <file>] [-OutputDirectory <dir>]
+#          [-NodeExe <file>] [-OutputDirectory <dir>] [-LocalSmokeOnly]
 # Default output: target\desktop-preview\whats-rs-desktop-preview-windows-x64.zip[.sha256]
+# Local smoke output: whats-rs-desktop-preview-windows-x64-local-smoke-only.zip[.sha256]
 [CmdletBinding()]
 param(
     [string]$DesktopExe = (Join-Path $PSScriptRoot '..\desktop\target\release\zapfast.exe'),
     [string]$BridgeDist = (Join-Path $PSScriptRoot '..\bridge\dist'),
     [string]$NodeExe,
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\target\desktop-preview')
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\target\desktop-preview'),
+    [switch]$LocalSmokeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,12 +52,59 @@ foreach ($file in $bridgeFiles) {
 }
 
 $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory, (Get-Location).ProviderPath)
-$zipName = 'whats-rs-desktop-preview-windows-x64.zip'
+$zipName = if ($LocalSmokeOnly) {
+    'whats-rs-desktop-preview-windows-x64-local-smoke-only.zip'
+} else {
+    'whats-rs-desktop-preview-windows-x64.zip'
+}
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("whats-rs-package-" + [guid]::NewGuid())
 $stage = Join-Path $temp 'stage'
 try {
     # Keep the notice paths at the archive root so their relative links still work.
     & "$PSScriptRoot\desktop-notices.ps1" -OutputDirectory $stage
+
+    # Assemble Rust crate notices/sources before any artifact is published.
+    # By default explicit gaps are fatal unless -LocalSmokeOnly was requested.
+    $crateNotices = Join-Path $stage 'desktop-crates'
+    try {
+        if ($LocalSmokeOnly) {
+            & "$PSScriptRoot\desktop-crate-notices.ps1" -OutputDirectory $crateNotices
+        } else {
+            & "$PSScriptRoot\desktop-crate-notices.ps1" -OutputDirectory $crateNotices -FailOnGaps
+        }
+    } catch {
+        if ($LocalSmokeOnly) { throw }
+        throw "Desktop crate notice assembly rejected packaging: $($_.Exception.Message) Use -LocalSmokeOnly to create a distinct non-distributable smoke ZIP."
+    }
+
+    if ($LocalSmokeOnly) {
+        $crateManifestPath = Join-Path $crateNotices 'manifest.json'
+        if (!(Test-Path -LiteralPath $crateManifestPath -PathType Leaf)) {
+            throw 'Desktop crate notice assembly did not produce manifest.json.'
+        }
+        $crateManifest = Get-Content -LiteralPath $crateManifestPath -Raw | ConvertFrom-Json
+        $gapEntries = @($crateManifest.gaps)
+        $markerLines = @(
+            'LOCAL SMOKE TEST ONLY - NOT FOR DISTRIBUTION',
+            '',
+            'This archive was produced by packaging/package-desktop.ps1 -LocalSmokeOnly.',
+            'It is an isolated smoke-test artifact, not a distribution preview or release.',
+            '',
+            "Desktop crate notice/source gap entries included in this archive: $($gapEntries.Count)",
+            'See desktop-crates/manifest.json and desktop-crates/CRATE-NOTICES.md for the complete',
+            'manifest, notice texts, MPL sources and explicit gaps.',
+            ''
+        )
+        foreach ($gap in $gapEntries) {
+            $markerLines += "- $($gap.package) $($gap.version) [$($gap.code)] $($gap.message)"
+        }
+        if ($gapEntries.Count -gt 0) { $markerLines += '' }
+        [System.IO.File]::WriteAllText(
+            (Join-Path $stage 'LOCAL-SMOKE-ONLY.txt'),
+            (($markerLines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false))
+    }
+
     $runtime = Join-Path $stage 'runtime'
     New-Item -ItemType Directory -Path $runtime | Out-Null
     $stagedNode = Join-Path $runtime 'node.exe'
@@ -90,6 +143,9 @@ try {
         Move-Item -LiteralPath $zip, $checksum -Destination $OutputDirectory -Force
     } finally {
         $lock.Dispose()
+    }
+    if ($LocalSmokeOnly) {
+        Write-Output 'Built a LOCAL SMOKE ONLY artifact (not for distribution; includes LOCAL-SMOKE-ONLY.txt and desktop-crates/manifest.json with explicit gaps).'
     }
     Write-Output "Built $(Join-Path $OutputDirectory $zipName)"
     Write-Output "Wrote $(Join-Path $OutputDirectory "$zipName.sha256") ($hash)"

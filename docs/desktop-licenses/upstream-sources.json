@@ -1,0 +1,1107 @@
+{
+  "schemaVersion": 1,
+  "description": "Pinned upstream license texts and supplemental notices resolving desktop Cargo crate license-text gaps. Packaging/desktop-crate-notices.ps1 consumes these stored files offline and verifies every sha256.",
+  "retrievalPolicy": {
+    "networkAtPackagingTime": false,
+    "method": "HTTPS GET of public raw.githubusercontent.com files at the committed revision recorded per source; no credentials or secrets used; no downloaded code was executed during curation.",
+    "fileValidation": "UTF-8 text only; maximum 1 MiB per fetched file; HTML/binary responses rejected; exact SHA-256 recorded and verified by the packaging script.",
+    "supplements": "Derived only from cached crates.io payloads already inspected in docs/desktop-licenses/inventory.csv; exact provenance recorded per supplement."
+  },
+  "sources": [
+    {
+      "id": "AccessKit/accesskit@f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "owner": "AccessKit",
+      "repo": "accesskit",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "pinnedCommit": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "AUTHORS",
+          "storedPath": "upstream/AccessKit__accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/AUTHORS",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/AUTHORS",
+          "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+          "bytes": 346,
+          "role": "attribution"
+        },
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/AccessKit__accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "bytes": 9723,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/AccessKit__accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "bytes": 1023,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE.chromium",
+          "storedPath": "upstream/AccessKit__accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE.chromium",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE.chromium",
+          "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+          "bytes": 1559,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "DoumanAsh/clipboard-win@ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
+      "owner": "DoumanAsh",
+      "repo": "clipboard-win",
+      "repository": "https://github.com/DoumanAsh/clipboard-win",
+      "pinnedCommit": "ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/DoumanAsh__clipboard-win/ed27008ae5d1f10cfbb266de039f0fb35fd05a56/LICENSE",
+          "url": "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/ed27008ae5d1f10cfbb266de039f0fb35fd05a56/LICENSE",
+          "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+          "bytes": 1338,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "aclysma/profiling@8271551172eb6fa4cba47369aedd93790c623df9",
+      "owner": "aclysma",
+      "repo": "profiling",
+      "repository": "https://github.com/aclysma/profiling",
+      "pinnedCommit": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/aclysma__profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+          "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+          "bytes": 10818,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/aclysma__profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+          "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+          "bytes": 1093,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "brendanzab/gl-rs@ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+      "owner": "brendanzab",
+      "repo": "gl-rs",
+      "repository": "https://github.com/brendanzab/gl-rs",
+      "pinnedCommit": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/brendanzab__gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE",
+          "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "brendanzab/gl-rs@f150967b1c44ae888e6676f93f639ebc82771bdc",
+      "owner": "brendanzab",
+      "repo": "gl-rs",
+      "repository": "https://github.com/brendanzab/gl-rs",
+      "pinnedCommit": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/brendanzab__gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE",
+          "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "diesel-rs/diesel@f01af46c267ad842db2f3140ba76ac993910eda3",
+      "owner": "diesel-rs",
+      "repo": "diesel",
+      "repository": "https://github.com/diesel-rs/diesel",
+      "pinnedCommit": "f01af46c267ad842db2f3140ba76ac993910eda3",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/diesel-rs__diesel/f01af46c267ad842db2f3140ba76ac993910eda3/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/diesel-rs/diesel/f01af46c267ad842db2f3140ba76ac993910eda3/LICENSE-APACHE",
+          "sha256": "d548bb26eee0834237e749540368a9cbbd19174fd59b0b119f1daaecb912057d",
+          "bytes": 10790,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/diesel-rs__diesel/f01af46c267ad842db2f3140ba76ac993910eda3/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/diesel-rs/diesel/f01af46c267ad842db2f3140ba76ac993910eda3/LICENSE-MIT",
+          "sha256": "05f6aab1f9adf1e248e11a2734f9554d1220fa18f31773eb60e61cc7a283d99a",
+          "bytes": 1098,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "dignifiedquire/sonora@a024d6ef8351add55be5e8b1d6cc35f555787660",
+      "owner": "dignifiedquire",
+      "repo": "sonora",
+      "repository": "https://github.com/dignifiedquire/sonora",
+      "pinnedCommit": "a024d6ef8351add55be5e8b1d6cc35f555787660",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/dignifiedquire__sonora/a024d6ef8351add55be5e8b1d6cc35f555787660/LICENSE",
+          "url": "https://raw.githubusercontent.com/dignifiedquire/sonora/a024d6ef8351add55be5e8b1d6cc35f555787660/LICENSE",
+          "sha256": "d130affc26760004865ad4fb009f8daf7f6d4b1b738f01fb7623e99c1a275a4a",
+          "bytes": 1641,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "l1npengtul/nokhwa@2ea0883136a9d28361a4a72c0afbeb08b6d130c9",
+      "owner": "l1npengtul",
+      "repo": "nokhwa",
+      "repository": "https://github.com/l1npengtul/nokhwa",
+      "pinnedCommit": "2ea0883136a9d28361a4a72c0afbeb08b6d130c9",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/l1npengtul__nokhwa/2ea0883136a9d28361a4a72c0afbeb08b6d130c9/LICENSE",
+          "url": "https://raw.githubusercontent.com/l1npengtul/nokhwa/2ea0883136a9d28361a4a72c0afbeb08b6d130c9/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "l1npengtul/nokhwa@fa5a19208ade2b22113bfaa48f20dfdd3758b751",
+      "owner": "l1npengtul",
+      "repo": "nokhwa",
+      "repository": "https://github.com/l1npengtul/nokhwa",
+      "pinnedCommit": "fa5a19208ade2b22113bfaa48f20dfdd3758b751",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/l1npengtul__nokhwa/fa5a19208ade2b22113bfaa48f20dfdd3758b751/LICENSE",
+          "url": "https://raw.githubusercontent.com/l1npengtul/nokhwa/fa5a19208ade2b22113bfaa48f20dfdd3758b751/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "owner": "pdeljanov",
+      "repo": "Symphonia",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/pdeljanov__Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+          "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+          "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+          "bytes": 16725,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "ralfbiedert/openh264-rs@8c6f1ccd38525d00afe9321c0c5cd90576f14cba",
+      "owner": "ralfbiedert",
+      "repo": "openh264-rs",
+      "repository": "https://github.com/ralfbiedert/openh264-rs",
+      "pinnedCommit": "8c6f1ccd38525d00afe9321c0c5cd90576f14cba",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "README.md",
+          "storedPath": "upstream/ralfbiedert__openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/README.md",
+          "url": "https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/README.md",
+          "sha256": "0d0543f21eccd301aaac17dd47e31e15e8bdbeb2be4bbd5645eb2355b33433ea",
+          "bytes": 9293,
+          "role": "evidence"
+        }
+      ]
+    },
+    {
+      "id": "reem/rust-once-mutex@5d3d564184e752eced5f3a753906d21b80424716",
+      "owner": "reem",
+      "repo": "rust-once-mutex",
+      "repository": "https://github.com/reem/rust-once-mutex",
+      "pinnedCommit": "5d3d564184e752eced5f3a753906d21b80424716",
+      "pinnedCommitEvidence": "derived: no .cargo_vcs_info.json in crate; matched Cargo.toml name/version 0.1.1 at upstream release commit 5d3d564... (GitHub API commits list)",
+      "files": [
+        {
+          "noticePath": "README.md",
+          "storedPath": "upstream/reem__rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/README.md",
+          "url": "https://raw.githubusercontent.com/reem/rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/README.md",
+          "sha256": "b45b55f4358e7df8c0ec4a446f37c5efd41145c4c6d0cdccd2b1d9a8b9bbe522",
+          "bytes": 384,
+          "role": "evidence"
+        }
+      ]
+    },
+    {
+      "id": "rerun-io/egui_crates@5e68f409fbfecca16dc3f298918a08d6c9cb9a71",
+      "owner": "rerun-io",
+      "repo": "egui_crates",
+      "repository": "https://github.com/rerun-io/egui_crates",
+      "pinnedCommit": "5e68f409fbfecca16dc3f298918a08d6c9cb9a71",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/rerun-io__egui_crates/5e68f409fbfecca16dc3f298918a08d6c9cb9a71/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/rerun-io/egui_crates/5e68f409fbfecca16dc3f298918a08d6c9cb9a71/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "bytes": 10850,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/rerun-io__egui_crates/5e68f409fbfecca16dc3f298918a08d6c9cb9a71/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/rerun-io/egui_crates/5e68f409fbfecca16dc3f298918a08d6c9cb9a71/LICENSE-MIT",
+          "sha256": "3dedec8a09b1844fab7e18532859d69ab87867ec0409d07349d8900423f2eb17",
+          "bytes": 1087,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "rust-bakery/nom@2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1",
+      "owner": "rust-bakery",
+      "repo": "nom",
+      "repository": "https://github.com/rust-bakery/nom",
+      "pinnedCommit": "2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE",
+          "storedPath": "upstream/rust-bakery__nom/2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1/LICENSE",
+          "url": "https://raw.githubusercontent.com/rust-bakery/nom/2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1/LICENSE",
+          "sha256": "4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0",
+          "bytes": 1065,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "rustaudio/sample@97c3bb9b2363c0b46ac1633858bf1054fd02a980",
+      "owner": "rustaudio",
+      "repo": "sample",
+      "repository": "https://github.com/rustaudio/sample",
+      "pinnedCommit": "97c3bb9b2363c0b46ac1633858bf1054fd02a980",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/rustaudio__sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/rustaudio/sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-APACHE",
+          "sha256": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512",
+          "bytes": 561,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/rustaudio__sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/rustaudio/sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-MIT",
+          "sha256": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0",
+          "bytes": 1087,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "rusticata/asn1-rs@a20e5f7319c896737ad0f2557037817b91ad854f",
+      "owner": "rusticata",
+      "repo": "asn1-rs",
+      "repository": "https://github.com/rusticata/asn1-rs",
+      "pinnedCommit": "a20e5f7319c896737ad0f2557037817b91ad854f",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/rusticata__asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "bytes": 10847,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/rusticata__asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513",
+          "bytes": 1060,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "udoprog/audio@10489fc46bea493755dcd0195b7d7d605e5b72a8",
+      "owner": "udoprog",
+      "repo": "audio",
+      "repository": "https://github.com/udoprog/audio",
+      "pinnedCommit": "10489fc46bea493755dcd0195b7d7d605e5b72a8",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1 (dirty=true)",
+      "files": [
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/udoprog__audio/10489fc46bea493755dcd0195b7d7d605e5b72a8/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/udoprog/audio/10489fc46bea493755dcd0195b7d7d605e5b72a8/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "bytes": 10847,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/udoprog__audio/10489fc46bea493755dcd0195b7d7d605e5b72a8/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/udoprog/audio/10489fc46bea493755dcd0195b7d7d605e5b72a8/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "bytes": 1023,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "webrtc-rs/rtc@2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "owner": "webrtc-rs",
+      "repo": "rtc",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "pinnedCommit": "2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/webrtc-rs__rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/webrtc-rs/rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "bytes": 10847,
+          "role": "license"
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/webrtc-rs__rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/webrtc-rs/rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/LICENSE-MIT",
+          "sha256": "56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d",
+          "bytes": 1066,
+          "role": "license"
+        }
+      ]
+    },
+    {
+      "id": "woboq/tr@0070206fb355917595e76229932ff96da25c9565",
+      "owner": "woboq",
+      "repo": "tr",
+      "repository": "https://github.com/woboq/tr",
+      "pinnedCommit": "0070206fb355917595e76229932ff96da25c9565",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "LICENSE-MIT-Olivier-Goffart.txt",
+          "storedPath": "upstream/woboq__tr/0070206fb355917595e76229932ff96da25c9565/LICENSE-MIT-Olivier-Goffart.txt",
+          "url": "https://raw.githubusercontent.com/woboq/tr/0070206fb355917595e76229932ff96da25c9565/tr/src/lib.rs",
+          "sha256": "71d7ff8278dfd9cbce550cc491ad55e4048609cab2c88a8f896ce34898841eb5",
+          "bytes": 1086,
+          "role": "license",
+          "derivation": "exact leading /* ... */ MIT license header extracted from pinned tr/src/lib.rs; source file sha256 42ceae80826f6936807ee375b2b7b267b9cb6e421c4f11805d15fca542e26ba1; stored header includes trailing newline"
+        },
+        {
+          "noticePath": "LICENSE-MIT-SixtyFPS-GmbH.txt",
+          "storedPath": "upstream/woboq__tr/0070206fb355917595e76229932ff96da25c9565/LICENSE-MIT-SixtyFPS-GmbH.txt",
+          "url": "https://raw.githubusercontent.com/woboq/tr/0070206fb355917595e76229932ff96da25c9565/tr/src/rspolib_translator.rs",
+          "sha256": "b7c1c4ad04b873167ad3cba99083d4bdca05120cda6fdbce34318e92c48f944f",
+          "bytes": 1080,
+          "role": "license",
+          "derivation": "exact leading /* ... */ MIT license header extracted from pinned tr/src/rspolib_translator.rs; source file sha256 1213d498998ee842bd08bb0ee4e4e8fd820a7338b1318815e6fc680911f2290e; stored header includes trailing newline"
+        },
+        {
+          "noticePath": "README.md",
+          "storedPath": "upstream/woboq__tr/0070206fb355917595e76229932ff96da25c9565/README.md",
+          "url": "https://raw.githubusercontent.com/woboq/tr/0070206fb355917595e76229932ff96da25c9565/README.md",
+          "sha256": "cca16393fbbd472c0cd990a3831b34b4b07367599660c7c62cad81f60f74a78d",
+          "bytes": 5182,
+          "role": "evidence"
+        }
+      ]
+    },
+    {
+      "id": "zowens/crc32c@254a861f7cc71bfe455e86f0e1d86e3c83c33390",
+      "owner": "zowens",
+      "repo": "crc32c",
+      "repository": "https://github.com/zowens/crc32c",
+      "pinnedCommit": "254a861f7cc71bfe455e86f0e1d86e3c83c33390",
+      "pinnedCommitEvidence": "crate .cargo_vcs_info.json sha1",
+      "files": [
+        {
+          "noticePath": "README.md",
+          "storedPath": "upstream/zowens__crc32c/254a861f7cc71bfe455e86f0e1d86e3c83c33390/README.md",
+          "url": "https://raw.githubusercontent.com/zowens/crc32c/254a861f7cc71bfe455e86f0e1d86e3c83c33390/README.md",
+          "sha256": "cdacc34974a954ea9ddb5da1a2ad19bcefaead7dfa9df6fd9421671ea5d19300",
+          "bytes": 1394,
+          "role": "evidence"
+        }
+      ]
+    }
+  ],
+  "packageResolutions": [
+    {
+      "name": "accesskit",
+      "version": "0.25.2",
+      "sourceId": "AccessKit/accesskit@f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "pinnedCommit": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "vcsPath": "accesskit",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/accesskit/Cargo.toml",
+      "pinnedCargoTomlSha256": "2e73c86d320ac6a3e8555f69154c6fff34726326f43ad06e817a967a60e4f9b6",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Pinned repo root also contains LICENSE.chromium and AUTHORS; included as additional upstream notices."
+    },
+    {
+      "name": "accesskit_consumer",
+      "version": "0.39.2",
+      "sourceId": "AccessKit/accesskit@f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "pinnedCommit": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "vcsPath": "accesskit_consumer",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/accesskit_consumer/Cargo.toml",
+      "pinnedCargoTomlSha256": "2fb18bc8ba2c6edb3a710c9ce43b6e5d2e12bb5fa5de6a4932adbf3981f89fd2",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Pinned repo root also contains LICENSE.chromium and AUTHORS; included as additional upstream notices."
+    },
+    {
+      "name": "accesskit_windows",
+      "version": "0.35.2",
+      "sourceId": "AccessKit/accesskit@f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "pinnedCommit": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "vcsPath": "adapters/windows",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/adapters/windows/Cargo.toml",
+      "pinnedCargoTomlSha256": "685a7ac3cc66cece284777f2fd18b3b56c77e1fb1e04a24f293f837968318fe7",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Pinned repo root also contains LICENSE.chromium and AUTHORS; included as additional upstream notices."
+    },
+    {
+      "name": "accesskit_winit",
+      "version": "0.34.2",
+      "sourceId": "AccessKit/accesskit@f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "pinnedCommit": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "vcsPath": "adapters/winit",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/adapters/winit/Cargo.toml",
+      "pinnedCargoTomlSha256": "9c7bc570fe076f2ac35e3f6aec93556537135b9d39bfa9ed957a4e71b611ddaa",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Pinned repo root also contains LICENSE.chromium and AUTHORS; included as additional upstream notices."
+    },
+    {
+      "name": "asn1-rs-impl",
+      "version": "0.2.0",
+      "sourceId": "rusticata/asn1-rs@a20e5f7319c896737ad0f2557037817b91ad854f",
+      "repository": "https://github.com/rusticata/asn1-rs",
+      "pinnedCommit": "a20e5f7319c896737ad0f2557037817b91ad854f",
+      "vcsPath": "impl",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/impl/Cargo.toml",
+      "pinnedCargoTomlSha256": "f4d839a0543fac286eb3be3b6c56cb75bb5910f3cb8a98f44a448ff36a8e50ec",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "audio-core",
+      "version": "0.2.1",
+      "sourceId": "udoprog/audio@10489fc46bea493755dcd0195b7d7d605e5b72a8",
+      "repository": "https://github.com/udoprog/audio",
+      "pinnedCommit": "10489fc46bea493755dcd0195b7d7d605e5b72a8",
+      "vcsPath": "audio-core",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1 (dirty=true)",
+      "vcsDirty": true,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/udoprog/audio/10489fc46bea493755dcd0195b7d7d605e5b72a8/audio-core/Cargo.toml",
+      "pinnedCargoTomlSha256": "435d4452b05eb969603c47f7f21a4b98bf7db350509f77d67b87d5956bbdcd90",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Crate .cargo_vcs_info.json reports dirty=true; pinned commit license files were fetched, but local dirty diff could not be verified."
+    },
+    {
+      "name": "clipboard-win",
+      "version": "5.4.3",
+      "sourceId": "DoumanAsh/clipboard-win@ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
+      "repository": "https://github.com/DoumanAsh/clipboard-win",
+      "pinnedCommit": "ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
+      "vcsPath": "",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/ed27008ae5d1f10cfbb266de039f0fb35fd05a56/Cargo.toml",
+      "pinnedCargoTomlSha256": "e805923f16aa563f35e0d9999527d20224cbb5dceb82dd0bc8f0401771e512e4",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "crc32c",
+      "version": "0.6.8",
+      "sourceId": "zowens/crc32c@254a861f7cc71bfe455e86f0e1d86e3c83c33390",
+      "repository": "https://github.com/zowens/crc32c",
+      "pinnedCommit": "254a861f7cc71bfe455e86f0e1d86e3c83c33390",
+      "vcsPath": "",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/zowens/crc32c/254a861f7cc71bfe455e86f0e1d86e3c83c33390/Cargo.toml",
+      "pinnedCargoTomlSha256": "99342c77e539bf3d549262dadd7d7ed646ce309b6dabde67a5a35b7c0faaca31",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "gap",
+      "gaps": [
+        {
+          "code": "no-license-file-in-pinned-upstream",
+          "message": "Pinned upstream commit 254a861... has no LICENSE/COPYING file; README states Apache-2.0 OR MIT but does not publish either full license text or a copyright notice."
+        },
+        {
+          "code": "embedded-zlib-notice-unresolved",
+          "message": "Cached src/combine.rs states it is based on zlib crc32.c with Mark Adler copyright and refers to the zlib license; zlib license text and attribution are not included in the crate or pinned repo."
+        }
+      ],
+      "notes": "README.md from the pinned commit is retained as license-declaration evidence only; explicit gaps remain."
+    },
+    {
+      "name": "dasp_sample",
+      "version": "0.11.0",
+      "sourceId": "rustaudio/sample@97c3bb9b2363c0b46ac1633858bf1054fd02a980",
+      "repository": "https://github.com/rustaudio/sample",
+      "pinnedCommit": "97c3bb9b2363c0b46ac1633858bf1054fd02a980",
+      "vcsPath": "",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/rustaudio/sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/dasp_sample/Cargo.toml",
+      "pinnedCargoTomlSha256": "a9debe8da6eca434f82d04bc9ba0df2b84a5ae18b1981ecc7d0781a3c6d5bab3",
+      "versionCheck": "matched Cargo.toml name/version in package subdirectory (old crate has no path_in_vcs)",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Old crate .cargo_vcs_info.json omits path_in_vcs; package Cargo.toml found at workspace subdirectory dasp_sample/Cargo.toml."
+    },
+    {
+      "name": "diesel_attribute_parser",
+      "version": "0.1.0",
+      "sourceId": "diesel-rs/diesel@f01af46c267ad842db2f3140ba76ac993910eda3",
+      "repository": "https://github.com/diesel-rs/diesel",
+      "pinnedCommit": "f01af46c267ad842db2f3140ba76ac993910eda3",
+      "vcsPath": "diesel_attribute_parser",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/diesel-rs/diesel/f01af46c267ad842db2f3140ba76ac993910eda3/diesel_attribute_parser/Cargo.toml",
+      "pinnedCargoTomlSha256": "db794b23cf4c41729dd835332f43edf36246202f55f39afaadeefb8be95a3e1e",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "egui_table",
+      "version": "0.12.0",
+      "sourceId": "rerun-io/egui_crates@5e68f409fbfecca16dc3f298918a08d6c9cb9a71",
+      "repository": "https://github.com/rerun-io/egui_crates",
+      "pinnedCommit": "5e68f409fbfecca16dc3f298918a08d6c9cb9a71",
+      "vcsPath": "crates/egui_table",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/rerun-io/egui_crates/5e68f409fbfecca16dc3f298918a08d6c9cb9a71/crates/egui_table/Cargo.toml",
+      "pinnedCargoTomlSha256": "b38e88c73bd0a8441d90c8cd523de43e7a20230cc5214632be4d9baf2b7db562",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "gl_generator",
+      "version": "0.14.0",
+      "sourceId": "brendanzab/gl-rs@ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+      "repository": "https://github.com/brendanzab/gl-rs",
+      "pinnedCommit": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+      "vcsPath": "",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/brendanzab/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/gl_generator/Cargo.toml",
+      "pinnedCargoTomlSha256": "4daaaac088657de6c5b6223ca9f890b8b5621f073068c65c0d759b0625d36280",
+      "versionCheck": "matched Cargo.toml name/version in package subdirectory (old crate has no path_in_vcs)",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Repository has separate commits for different published package versions; each resolution is pinned to its own crate .cargo_vcs_info.json commit. Old crate .cargo_vcs_info.json omits path_in_vcs; package Cargo.toml found at workspace subdirectory gl_generator/Cargo.toml."
+    },
+    {
+      "name": "khronos_api",
+      "version": "3.1.0",
+      "sourceId": "brendanzab/gl-rs@f150967b1c44ae888e6676f93f639ebc82771bdc",
+      "repository": "https://github.com/brendanzab/gl-rs",
+      "pinnedCommit": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+      "vcsPath": "",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/brendanzab/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/khronos_api/Cargo.toml",
+      "pinnedCargoTomlSha256": "4a1ac66b226935a2ce69cca4c1c56be36cea83a5da382514db5ea967568e3ca9",
+      "versionCheck": "matched Cargo.toml name/version in package subdirectory (old crate has no path_in_vcs)",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Repository has separate commits for different published package versions; each resolution is pinned to its own crate .cargo_vcs_info.json commit. Old crate .cargo_vcs_info.json omits path_in_vcs; package Cargo.toml found at workspace subdirectory khronos_api/Cargo.toml."
+    },
+    {
+      "name": "nokhwa-bindings-windows",
+      "version": "0.4.6",
+      "sourceId": "l1npengtul/nokhwa@fa5a19208ade2b22113bfaa48f20dfdd3758b751",
+      "repository": "https://github.com/l1npengtul/nokhwa",
+      "pinnedCommit": "fa5a19208ade2b22113bfaa48f20dfdd3758b751",
+      "vcsPath": "nokhwa-bindings-windows",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/l1npengtul/nokhwa/fa5a19208ade2b22113bfaa48f20dfdd3758b751/nokhwa-bindings-windows/Cargo.toml",
+      "pinnedCargoTomlSha256": "a29e41fad7d2e83ba2c3f3a697a5307249b367efdcac7a117846aba9a04581fd",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Repository has separate commits for different published package versions; each resolution is pinned to its own crate .cargo_vcs_info.json commit."
+    },
+    {
+      "name": "nokhwa-core",
+      "version": "0.1.9",
+      "sourceId": "l1npengtul/nokhwa@2ea0883136a9d28361a4a72c0afbeb08b6d130c9",
+      "repository": "https://github.com/l1npengtul/nokhwa",
+      "pinnedCommit": "2ea0883136a9d28361a4a72c0afbeb08b6d130c9",
+      "vcsPath": "nokhwa-core",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/l1npengtul/nokhwa/2ea0883136a9d28361a4a72c0afbeb08b6d130c9/nokhwa-core/Cargo.toml",
+      "pinnedCargoTomlSha256": "9dfaa1c7d013a3e96f55b311f0ed10727ad18616ca6410d8055fdddef5657102",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Repository has separate commits for different published package versions; each resolution is pinned to its own crate .cargo_vcs_info.json commit."
+    },
+    {
+      "name": "nom-language",
+      "version": "0.1.0",
+      "sourceId": "rust-bakery/nom@2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1",
+      "repository": "https://github.com/rust-bakery/nom",
+      "pinnedCommit": "2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1",
+      "vcsPath": "nom-language",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/rust-bakery/nom/2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1/nom-language/Cargo.toml",
+      "pinnedCargoTomlSha256": "b5a35572e79e9645bc8e2d676ba8e1eaba7301ab864a906960adf9684addc249",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "oncemutex",
+      "version": "0.1.1",
+      "sourceId": "reem/rust-once-mutex@5d3d564184e752eced5f3a753906d21b80424716",
+      "repository": "https://github.com/reem/rust-once-mutex",
+      "pinnedCommit": "5d3d564184e752eced5f3a753906d21b80424716",
+      "vcsPath": "",
+      "vcsEvidence": "derived: no .cargo_vcs_info.json in crate; matched Cargo.toml name/version 0.1.1 at upstream release commit 5d3d564... (GitHub API commits list)",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/reem/rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/Cargo.toml",
+      "pinnedCargoTomlSha256": "0e2b98e3bed86c97c0e463d75dd95deeb58df5b00ae8b5f5599001e9326ced9e",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "gap",
+      "gaps": [
+        {
+          "code": "no-license-file-in-pinned-upstream",
+          "message": "Pinned release commit 5d3d564... has no LICENSE/COPYING file; README only states MIT/Apache-2.0 without full license texts or a copyright notice."
+        }
+      ],
+      "notes": "README.md from the pinned commit is retained as license-declaration evidence only; explicit gap remains. Upstream commit was derived (crate payload lacks .cargo_vcs_info.json)."
+    },
+    {
+      "name": "openh264",
+      "version": "0.9.10",
+      "sourceId": "ralfbiedert/openh264-rs@8c6f1ccd38525d00afe9321c0c5cd90576f14cba",
+      "repository": "https://github.com/ralfbiedert/openh264-rs",
+      "pinnedCommit": "8c6f1ccd38525d00afe9321c0c5cd90576f14cba",
+      "vcsPath": "openh264",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/openh264/Cargo.toml",
+      "pinnedCargoTomlSha256": "fed4892d8dc7ad14826eed1882598b116182e0574e5ef2799c31becafbac89a0",
+      "versionCheck": "workspace Cargo.toml version matches",
+      "status": "gap",
+      "gaps": [
+        {
+          "code": "no-wrapper-license-file-in-pinned-upstream",
+          "message": "Pinned commit 8c6f1cc... has no LICENSE file for the openh264 wrapper crate; README states wrapper code is BSD-2-Clause (Ralf Biedert) and core OpenH264 is BSD-2 (Cisco, cached in openh264-sys2/upstream/LICENSE), but no standalone wrapper copyright/license text file is published."
+        }
+      ],
+      "notes": "README.md from the pinned commit is retained as evidence only; core OpenH264 BSD-2 text is separately cached in openh264-sys2/upstream/LICENSE; wrapper notice gap remains."
+    },
+    {
+      "name": "profiling",
+      "version": "1.0.18",
+      "sourceId": "aclysma/profiling@8271551172eb6fa4cba47369aedd93790c623df9",
+      "repository": "https://github.com/aclysma/profiling",
+      "pinnedCommit": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "vcsPath": "profiling",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/profiling/Cargo.toml",
+      "pinnedCargoTomlSha256": "5c2cc51af406c9e636730400d7fd1293c3cc3ef294421113c6af826bb2d47c1b",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "rtc-crypto",
+      "version": "0.21.1",
+      "sourceId": "webrtc-rs/rtc@2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "pinnedCommit": "2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "vcsPath": "rtc-crypto",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/webrtc-rs/rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/rtc-crypto/Cargo.toml",
+      "pinnedCargoTomlSha256": "ace153cb16e373bb46624db44d32f8e735f8b817bdb53947184de909eb675ca9",
+      "versionCheck": "workspace Cargo.toml version matches",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "rtc-datachannel",
+      "version": "0.21.1",
+      "sourceId": "webrtc-rs/rtc@2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "pinnedCommit": "2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "vcsPath": "rtc-datachannel",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/webrtc-rs/rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/rtc-datachannel/Cargo.toml",
+      "pinnedCargoTomlSha256": "2fab7e48a9bd336d5a8013629d32db3a8018e057c85dc2f9f3b953a78933284d",
+      "versionCheck": "workspace Cargo.toml version matches",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "rtc-dtls",
+      "version": "0.21.1",
+      "sourceId": "webrtc-rs/rtc@2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "pinnedCommit": "2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "vcsPath": "rtc-dtls",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/webrtc-rs/rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/rtc-dtls/Cargo.toml",
+      "pinnedCargoTomlSha256": "c2162c717051417bfb4dd013ae4218874cbc90e08e4e56796c2a352215fdaca8",
+      "versionCheck": "workspace Cargo.toml version matches",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "rtc-sctp",
+      "version": "0.21.1",
+      "sourceId": "webrtc-rs/rtc@2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "pinnedCommit": "2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "vcsPath": "rtc-sctp",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/webrtc-rs/rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/rtc-sctp/Cargo.toml",
+      "pinnedCargoTomlSha256": "7115a70b0fa6e99e655c8585cedcda045815d76f4a88dbd20726aa1f822233f7",
+      "versionCheck": "workspace Cargo.toml version matches",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "rtc-shared",
+      "version": "0.21.1",
+      "sourceId": "webrtc-rs/rtc@2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "repository": "https://github.com/webrtc-rs/rtc",
+      "pinnedCommit": "2a732df55ca4bcf26b80914fa0f570cfaf74cfcb",
+      "vcsPath": "rtc-shared",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/webrtc-rs/rtc/2a732df55ca4bcf26b80914fa0f570cfaf74cfcb/rtc-shared/Cargo.toml",
+      "pinnedCargoTomlSha256": "63ef8e18032d88c370544edcea0d75ea83931a8a6539e20efc31569bd3ebf108",
+      "versionCheck": "workspace Cargo.toml version matches",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "sonora-aec3",
+      "version": "0.2.0",
+      "sourceId": "dignifiedquire/sonora@a024d6ef8351add55be5e8b1d6cc35f555787660",
+      "repository": "https://github.com/dignifiedquire/sonora",
+      "pinnedCommit": "a024d6ef8351add55be5e8b1d6cc35f555787660",
+      "vcsPath": "crates/sonora-aec3",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/dignifiedquire/sonora/a024d6ef8351add55be5e8b1d6cc35f555787660/crates/sonora-aec3/Cargo.toml",
+      "pinnedCargoTomlSha256": "92d73ed46319ab294188e899f5395ad56ec6ff936dbf35d62d74bd0341c8b43c",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia/Cargo.toml",
+      "pinnedCargoTomlSha256": "4b70825a31e1532fc3498e7337ef784d71d509bd6fcc03934d642e033a00796e",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-bundle-mp3",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-bundle-mp3",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-bundle-mp3/Cargo.toml",
+      "pinnedCargoTomlSha256": "6feaf01b6ea4eaebfa7c5e9ca5687765b5be84322ef8637801547e7b7bdce7ad",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-codec-aac",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-codec-aac",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-codec-aac/Cargo.toml",
+      "pinnedCargoTomlSha256": "4650d47d694111b92669c392fc0cf8dcece465068f610255d68e5221caf0c16b",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-codec-pcm",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-codec-pcm",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-codec-pcm/Cargo.toml",
+      "pinnedCargoTomlSha256": "1decf0af8942655916bff6bbafb38bf90f7c568c67d6815feb0ce5245578d7f0",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-codec-vorbis",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-codec-vorbis",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-codec-vorbis/Cargo.toml",
+      "pinnedCargoTomlSha256": "7a201cbaec89619ffbd51d05c6f8c0405c900f05544dcec71fc976ef8ce6ace1",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-core",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-core",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-core/Cargo.toml",
+      "pinnedCargoTomlSha256": "71257fae3cfb0301afe43ad4a01ad53c8e603c802153728ad2073844a1323e6b",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-format-isomp4",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-format-isomp4",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-format-isomp4/Cargo.toml",
+      "pinnedCargoTomlSha256": "5c6a911d07a8d0303bd318f15719256ede1faffa3e82f2cc2eeb6d3c373b6646",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-format-ogg",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-format-ogg",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-format-ogg/Cargo.toml",
+      "pinnedCargoTomlSha256": "16f03a061cbda0800b0a26a2966a99bed1ae08efe2001626c15e8a04f64b922f",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-format-riff",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-format-riff",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-format-riff/Cargo.toml",
+      "pinnedCargoTomlSha256": "e938331d1178b7ca22fc894e9265ca14652bb5c392c07dc2edcf5ac47e55e05b",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-metadata",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-metadata",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-metadata/Cargo.toml",
+      "pinnedCargoTomlSha256": "fa1a5d332bae78422f4f1c1e10e686bf9e6b5903fc7f9bb1878f806e509425bf",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "symphonia-utils-xiph",
+      "version": "0.5.5",
+      "sourceId": "pdeljanov/Symphonia@6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "pinnedCommit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "vcsPath": "symphonia-utils-xiph",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/symphonia-utils-xiph/Cargo.toml",
+      "pinnedCargoTomlSha256": "c126be82e3b34d18980f514dfb46770ca9c613b984839f45a9bde9a4754a3eed",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": ""
+    },
+    {
+      "name": "tr",
+      "version": "0.1.11",
+      "sourceId": "woboq/tr@0070206fb355917595e76229932ff96da25c9565",
+      "repository": "https://github.com/woboq/tr",
+      "pinnedCommit": "0070206fb355917595e76229932ff96da25c9565",
+      "vcsPath": "tr",
+      "vcsEvidence": "crate .cargo_vcs_info.json sha1",
+      "vcsDirty": false,
+      "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/woboq/tr/0070206fb355917595e76229932ff96da25c9565/tr/Cargo.toml",
+      "pinnedCargoTomlSha256": "fdc22bc37ebdac170b790d630b06057d2476146528f65a542035c54b9496aae3",
+      "versionCheck": "matched Cargo.toml name/version",
+      "status": "resolved",
+      "gaps": [],
+      "notes": "Upstream has no standalone LICENSE file; MIT text/copyright notices were extracted verbatim from leading headers of pinned tr/src/lib.rs (Olivier Goffart) and tr/src/rspolib_translator.rs (SixtyFPS GmbH); README retained as evidence."
+    }
+  ],
+  "supplements": [
+    {
+      "name": "fastframe-ui",
+      "version": "0.20.0",
+      "noticePath": "Apache-2.0.txt",
+      "storedPath": "upstream/reference/Apache-2.0.txt",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "bytes": 10847,
+      "role": "supplemental-license",
+      "provenance": "Copied byte-for-byte from cached crate openssl-src 300.6.1+3.6.3 LICENSE-APACHE (standard Apache License 2.0 text); package fastframe-ui NOTICE attributes gpui-kit components under Apache-2.0 but omits the full text.",
+      "reason": "NOTICE attributes gpui-kit (Apache-2.0) but package and fastframe checkout contain no full Apache-2.0 text."
+    },
+    {
+      "name": "sqlcipher-src",
+      "version": "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2",
+      "noticePath": "SQLite-blessing.txt",
+      "storedPath": "upstream/reference/SQLite-blessing.txt",
+      "sha256": "85806d613cfda5901f848b3b5b4b04396c8c64e89c97c0af3706c42b0c44bb47",
+      "bytes": 1485,
+      "role": "supplemental-notice",
+      "provenance": "Exact opening SQLite C comment block containing the public-domain blessing, extracted from cached sqlcipher-src sqlcipher/sqlite3.h (source file sha256 e36eb6ed4de77e56a633866a8f84ed339785662d0cf79cf099f420b638bf28ec; stored comment includes trailing newline).",
+      "reason": "sqlcipher-src Cargo metadata names SQLite \"blessing\"; no standalone blessing file is shipped in the crate."
+    }
+  ]
+}
