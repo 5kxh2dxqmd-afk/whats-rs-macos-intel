@@ -1,0 +1,26 @@
+name: Desktop preview offline checks
+on:
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'bridge/**'
+      - 'packaging/desktop-preview-fixtures/**'
+      - 'packaging/soak-desktop-preview.ps1'
+      - '.github/workflows/desktop-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.3.1
+      - name: Check account proof, replay and reconnect fixtures
+        shell: pwsh
+        run: ./packaging/soak-desktop-preview.ps1 -FixtureOnly
