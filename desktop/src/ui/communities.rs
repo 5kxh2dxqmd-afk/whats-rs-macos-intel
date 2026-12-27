@@ -1189,13 +1189,14 @@ mod tests {
         }];
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        let output = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
                 ..Default::default()
             },
             |ui| show(&mut app, ui),
         );
+        output.textures_delta.clear();
         fn contains(shape: &egui::Shape, label: &str) -> bool {
             match shape {
                 egui::Shape::Text(text) => text.galley.text() == label,

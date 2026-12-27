@@ -31,7 +31,7 @@ whats-rs is a free, open source, non-commercial project to learn how far a small
 
 ## Get started
 
-1. **Download** `whats-rs.exe` from a [GitHub release](https://github.com/parthkhxndelwal/whats-rs/releases) for Windows 10 or 11 x64. Published releases contain the default iced client described here, not the isolated `desktop/` preview. If the build you want has no published asset yet, [build it locally](#build-from-source).
+1. **Download** `whats-rs.exe` from a [GitHub release](https://github.com/parthkhxndelwal/whats-rs/releases) for Windows 10 or 11 x64. Published releases contain the default iced client described here, not the experimental `desktop/` preview. If the build you want has no published asset yet, [build it locally](#build-from-source).
 2. **Open the executable.** The app unpacks its own runtime on first launch. You can start chatting without installing Node.js.
 3. **Link your phone.** In WhatsApp, open **Linked devices → Link a device** and scan the QR code. You can also choose phone-number pairing in the desktop app.
 
@@ -86,7 +86,8 @@ flowchart LR
 | [Bridge](bridge/src/wa.ts) · [Protocol](bridge/src/protocol.ts) | WhatsApp events and the TypeScript ↔ Rust contract |
 | [Performance notes](docs/PERFORMANCE.md) | Memory measurements and rendering benchmarks |
 | [Release notes](docs/releases/) · [Release checklist](docs/DESKTOP-V1.md) · [Baileys notes](docs/BAILEYS.md) | Release metadata, compatibility and remaining device tests |
-| [Desktop preview notes](docs/releases/desktop-preview.md) | Isolated `desktop/` preview status, verification, packaging gate and limits |
+| [Desktop preview notes](docs/releases/desktop-preview.md) | Experimental `desktop/` preview status, verification, packaging gate and limits |
+| [Desktop Baileys port matrix](docs/desktop-port-matrix.md) | Desktop preview coverage, synthetic vs live status and remaining gaps |
 
 ## Build from source
 
@@ -128,13 +129,13 @@ The live check requests a QR code without pairing. The release check compares th
 The [Windows workflow](.github/workflows/windows.yml) builds and tests version tags. Stable `v*` tags trigger publication after those checks pass. Release candidates (`-rc.*`) are published as prereleases with reviewed notes.
 </details>
 
-### Isolated desktop preview (`desktop/`)
+### Experimental desktop preview (`desktop/`)
 
-`desktop/` combines a partial import of [ZapFast](https://github.com/crmne/zapfast) at `3e8b862` with our Baileys bridge. This Windows x64 preview uses a separate `whats-rs-preview` profile and has no migration from the supported client in `crates/dak`. It is excluded from the root workspace, CI and public releases.
+`desktop/` is an experimental, unreleased preview at commit `587f006` combining a partial import of [ZapFast](https://github.com/crmne/zapfast) at `3e8b862` with our Baileys bridge. Existing published `whats-rs.exe` releases remain the default iced client in `crates/dak`; the preview is excluded from the root workspace, CI and public releases, uses a separate `whats-rs-preview` profile, has no migration from the default client, and has no MCP or in-app updates. See the [desktop Baileys port matrix](docs/desktop-port-matrix.md) for coverage and remaining gaps.
 
-Local checks passed: 133 bridge tests and 3,473 desktop library tests (27 ignored). The optimized Windows ZIP passed an offline launch, simulated bridge handshake and shutdown. Live WhatsApp operation remains unverified.
+Local synthetic checks for `587f006`: 197 bridge tests passed and production `cargo check` passed. The local-only smoke ZIP under `target/desktop-proof/` (SHA-256 `a5ae0a1c113d9542435f160eb452063c6a6c9aafff47811d9dbcf01829a42430`) passed the offline simulated `hello`/`connect` handshake, responsive window and graceful shutdown. The optimized build used for that smoke was started before the final subgroup UX and translation edits, so it is not exact `587f006`. Live WhatsApp operation remains unverified.
 
-Default desktop packaging is blocked by a license gate until three crate notice/source gaps (`crc32c`, `oncemutex`, `openh264`) are resolved; `-LocalSmokeOnly` only creates a distinctly named, non-distributable local smoke ZIP. The preview has no MCP, media, or calls parity. See [desktop preview notes](docs/releases/desktop-preview.md) for reproducible PowerShell steps, the license gate and full limitations, and [UPSTREAM.md](UPSTREAM.md) for provenance, attribution, notices, and the refresh procedure.
+Default desktop packaging is blocked by a license gate until three crate notice/source gaps (`crc32c`, `oncemutex`, `openh264`) are resolved; `-LocalSmokeOnly` only creates a distinctly named, non-distributable local smoke ZIP. See [desktop preview notes](docs/releases/desktop-preview.md) for reproducible PowerShell steps, the license gate and full limitations, and [UPSTREAM.md](UPSTREAM.md) for provenance, attribution, notices, and the refresh procedure.
 
 ## Contribute
 
