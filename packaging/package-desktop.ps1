@@ -2,6 +2,7 @@
 # Build the bridge with npm ci and npm run build in bridge/ (include optional dependencies).
 # Build the desktop with cargo build --locked --release in desktop/.
 # Run with PowerShell 7 and Node.js 26.3.1 x64 (the version covered by the bundled notices).
+# Reuses the pinned FFmpeg tools from target\ffmpeg (fetched on demand).
 # Extract the ZIP before running whats-rs.exe; keep the sibling directories in place.
 # Default builds strictly reject unresolved desktop crate notice/source gaps before
 # publishing an artifact. -LocalSmokeOnly permits explicit gaps and produces a
@@ -112,6 +113,27 @@ try {
     Copy-Item -LiteralPath $NodeExe -Destination $stagedNode
     Copy-Item -LiteralPath $DesktopExe -Destination (Join-Path $stage 'whats-rs.exe')
     Copy-Item -LiteralPath $BridgeDist -Destination $stagedBridge -Recurse
+
+    # The fetch script changes location; restore it for callers using relative paths.
+    Push-Location
+    try {
+        & "$PSScriptRoot\fetch-ffmpeg.ps1"
+    } finally {
+        Pop-Location
+    }
+    $ffmpeg = Join-Path $PSScriptRoot '..\target\ffmpeg'
+    foreach ($file in @(
+        'ffmpeg.exe', 'ffplay.exe',
+        'avcodec-62.dll', 'avdevice-62.dll', 'avfilter-11.dll', 'avformat-62.dll',
+        'avutil-60.dll', 'swresample-6.dll', 'swscale-9.dll',
+        'LICENSE.txt', 'source.txt'
+    )) {
+        $source = Join-Path $ffmpeg $file
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "The pinned FFmpeg cache is incomplete: $source is missing. Remove target\ffmpeg\source.txt and rerun packaging\fetch-ffmpeg.ps1."
+        }
+    }
+    Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $stage 'media') -Recurse
 
     # Exercise the same module resolution and native binding the bundle will use.
     $platform = & $stagedNode -p 'process.platform + "/" + process.arch + "/" + process.version'

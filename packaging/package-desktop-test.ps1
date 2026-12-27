@@ -3,6 +3,7 @@
 # Validates strict default rejection of desktop crate notice gaps before artifact
 # publication, and successful -LocalSmokeOnly packaging with its distinct ZIP name,
 # non-distributable marker, and included desktop-crates/manifest.json gap manifest.
+# Runs the extracted FFmpeg tools with no third-party programs on PATH.
 $ErrorActionPreference = 'Stop'
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("whats-rs preview test " + [guid]::NewGuid())
@@ -84,6 +85,10 @@ try {
         'bridge/baileys_voip_bg.wasm',
         'bridge/wasm/simd.wasm',
         'bridge/node_modules/@node-datachannel/win32-x64-msvc/node_datachannel.node',
+        'media/ffmpeg.exe',
+        'media/ffplay.exe',
+        'media/LICENSE.txt',
+        'media/source.txt',
         'LOCAL-SMOKE-ONLY.txt',
         'desktop-crates/CRATE-NOTICES.md',
         'desktop-crates/SOURCE-AVAILABILITY.md',
@@ -143,6 +148,38 @@ try {
         if ($noticeChecked -ge 12) { break }
     }
     if ($noticeChecked -eq 0) { throw 'No crate notices were checked in the smoke ZIP.' }
+
+    # Compare the extracted files with the pinned cache and exercise the shipped tools.
+    $media = Join-Path $unpacked 'media'
+    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $repository 'target/ffmpeg') -File) {
+        $extracted = Join-Path $media $file.Name
+        if (!(Test-Path -LiteralPath $extracted -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $extracted).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            throw "The extracted media file does not match the pinned FFmpeg cache: $($file.Name)"
+        }
+    }
+    $ffmpeg = Join-Path $media 'ffmpeg.exe'
+    $originalPath = $env:PATH
+    try {
+        $env:PATH = "$env:SystemRoot\System32"
+        foreach ($tool in 'ffmpeg', 'ffplay') {
+            & (Join-Path $media "$tool.exe") -hide_banner -version | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "The extracted $tool does not run without a global install." }
+        }
+        $encoders = & $ffmpeg -hide_banner -encoders | Out-String
+        if ($LASTEXITCODE -ne 0 -or $encoders -notmatch 'libopus' -or $encoders -notmatch 'libopenh264') {
+            throw 'The extracted FFmpeg lacks a required Opus or H.264 encoder.'
+        }
+
+        $voice = Join-Path $temp 'synthetic-voice.ogg'
+        & $ffmpeg -hide_banner -loglevel error -f lavfi -i 'anullsrc=r=48000:cl=mono' -t 1 -c:a libopus $voice
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $voice -PathType Leaf) -or
+            (Get-Item -LiteralPath $voice).Length -eq 0) {
+            throw 'The extracted FFmpeg did not encode the synthetic Opus voice fixture.'
+        }
+    } finally {
+        $env:PATH = $originalPath
+    }
 
     # Call only hello, using the extracted runtime and an empty synthetic profile.
     $node = Join-Path $unpacked 'runtime/node.exe'
