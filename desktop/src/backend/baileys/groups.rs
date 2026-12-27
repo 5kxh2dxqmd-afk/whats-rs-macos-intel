@@ -4,7 +4,8 @@
 use super::*;
 use crate::group_admin::{Added, Failure, InviteLink, MemberChange, Permission, Refusal};
 use crate::model::{
-    GROUP_DESCRIPTION_LIMIT, GROUP_NAME_LIMIT, GroupSettings, InviteInfo, InviteTarget,
+    CommunityInfo, CommunitySubgroup, GROUP_DESCRIPTION_LIMIT, GROUP_NAME_LIMIT, GroupSettings,
+    InviteInfo, InviteTarget,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -15,6 +16,7 @@ const GROUP_PHOTO_MAX: usize = 1024 * 1024;
 
 pub(super) enum Pending {
     Metadata { chat: String, rejoined: bool },
+    Communities { owner: String, interactive: bool },
     Edit { chat: String, edit: Edit },
     Link { chat: String, reset: bool },
     Preview(InviteTarget),
@@ -148,11 +150,48 @@ pub(super) fn command(
                 });
             }
         }
-        Command::PreviewInvite(target) => send_invite(w, bridge, target, false),
-        Command::JoinInvite(target) => send_invite(w, bridge, target, true),
+        Command::PreviewInvite(target) => send_invite(w, bridge, target, false)?,
+        Command::JoinInvite(target) => send_invite(w, bridge, target, true)?,
+        Command::RefreshCommunities => refresh_communities(w, bridge, true)?,
         unhandled => return Ok(Some(unhandled)),
     }
     Ok(None)
+}
+
+pub(super) fn refresh_communities(
+    w: &Worker<'_>,
+    bridge: &mut Bridge,
+    interactive: bool,
+) -> crate::archive::Result<()> {
+    let Some(owner) = w.me.as_ref().filter(|_| w.link.is_connected()) else {
+        if interactive {
+            w.ui.emit(Event::Communities(w.archive.communities()?));
+        }
+        return Ok(());
+    };
+    // Share an in-flight refresh so a later response cannot replace newer
+    // state. An explicit request still needs a UI result if that read fails.
+    for (request, _) in bridge.pending.values_mut() {
+        if let Request::Groups(pending) = request
+            && let Pending::Communities {
+                owner: active,
+                interactive: report,
+            } = pending.as_mut()
+            && active.as_str() == owner.as_str()
+        {
+            *report |= interactive;
+            return Ok(());
+        }
+    }
+    bridge.ask(
+        "communities",
+        json!({}),
+        Request::Groups(Box::new(Pending::Communities {
+            owner: owner.clone(),
+            interactive,
+        })),
+    );
+    Ok(())
 }
 
 /// Called before showing the local chooser. The send path checks again, and
@@ -280,22 +319,71 @@ fn send_edit(
     Ok(())
 }
 
-fn send_invite(w: &Worker<'_>, bridge: &mut Bridge, target: InviteTarget, joining: bool) {
-    if let InviteTarget::Link(code) = &target
-        && !code.is_empty()
-        && code.len() <= 128
-        && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+fn private_invite_source(
+    w: &Worker<'_>,
+    chat: &str,
+    id: &str,
+) -> crate::archive::Result<Option<String>> {
+    if !person_id(chat)
+        || id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
+        return Ok(None);
+    }
+    let Some(me) = &w.me else { return Ok(None) };
+    let aliases = w.archive.lids()?.into_iter().collect();
+    let original = chat;
+    let chat = canonical(chat, &aliases);
+    if chat == canonical(me, &aliases) {
+        return Ok(None);
+    }
+    let mut row = w.archive.message(&chat, id)?;
+    if row.is_none() && original != chat {
+        row = w.archive.message(original, id)?;
+    }
+    Ok(row
+        .filter(|message| {
+            !message.from_me
+                && !message.forwarded
+                && !message.edited
+                && person_id(&message.sender)
+                && canonical(&message.sender, &aliases) == chat
+                && matches!(message.content, crate::model::Content::GroupInvitation {
+                expires: Some(expires), missing_join_fields: false, ..
+            } if expires > now())
+        })
+        .map(|_| chat))
+}
+
+fn send_invite(
+    w: &Worker<'_>,
+    bridge: &mut Bridge,
+    target: InviteTarget,
+    joining: bool,
+) -> crate::archive::Result<()> {
+    let params = match &target {
+        InviteTarget::Link(code)
+            if !code.is_empty()
+                && code.len() <= 128
+                && code.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+        {
+            Some(json!({ "code": code }))
+        }
+        InviteTarget::Message { chat, id } => {
+            private_invite_source(w, chat, id)?.map(|chat| json!({ "chat": chat, "id": id }))
+        }
+        _ => None,
+    };
+    if let Some(params) = params {
         let (method, result) = if joining {
             ("groupInviteJoin", Pending::Join(target.clone()))
         } else {
             ("groupInvitePreview", Pending::Preview(target.clone()))
         };
-        bridge.ask(
-            method,
-            json!({ "code": code }),
-            Request::Groups(Box::new(result)),
-        );
+        bridge.ask(method, params, Request::Groups(Box::new(result)));
     } else {
         let error = gettext(w.locale, "This group invite is unavailable.").into_owned();
         w.ui.emit(if joining {
@@ -310,6 +398,7 @@ fn send_invite(w: &Worker<'_>, bridge: &mut Bridge, target: InviteTarget, joinin
             }
         });
     }
+    Ok(())
 }
 
 fn pending_metadata(request: &Request, chat: &str) -> bool {
@@ -416,6 +505,25 @@ pub(super) fn response(
                 save_snapshot(w, snapshot, rejoined)?;
             }
         }
+        Pending::Communities { owner, interactive } => {
+            if w.me.as_deref() == Some(owner.as_str()) {
+                let saved = if let Ok(value) = result
+                    && w.link.is_connected()
+                {
+                    save_communities(w, value)?
+                } else {
+                    false
+                };
+                if !saved && interactive {
+                    let error = if w.link.is_connected() {
+                        gettext(w.locale, "WhatsApp did not return a community list.")
+                    } else {
+                        gettext(w.locale, "Not connected to WhatsApp")
+                    };
+                    w.ui.emit(Event::CommunitiesRefreshFailed(error.into_owned()));
+                }
+            }
+        }
         Pending::Edit { chat, edit } => complete_edit(w, chat, edit, result, true)?,
         Pending::Link { chat, reset } => {
             let member = w
@@ -454,6 +562,135 @@ pub(super) fn response(
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct CommunityReply {
+    communities: Vec<CommunityRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommunityRow {
+    id: String,
+    name: Option<String>,
+    description: Option<String>,
+    participant_count: Option<u32>,
+    subgroups: Option<Vec<SubgroupRow>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubgroupRow {
+    id: String,
+    name: Option<String>,
+    participant_count: Option<u32>,
+    is_default_subgroup: Option<bool>,
+    is_general_chat: Option<bool>,
+    is_hidden_group: Option<bool>,
+}
+
+fn save_communities(w: &Worker<'_>, value: &Value) -> crate::archive::Result<bool> {
+    let Ok(reply) = CommunityReply::deserialize(value) else {
+        return Ok(false);
+    };
+    let rows = reply.communities;
+    let mut parents = HashSet::new();
+    let mut children = HashSet::new();
+    if rows
+        .iter()
+        .any(|row| !group_id(&row.id) || !parents.insert(row.id.as_str()))
+        || rows
+            .iter()
+            .filter_map(|row| row.subgroups.as_ref())
+            .flatten()
+            .any(|child| {
+                !group_id(&child.id)
+                    || parents.contains(child.id.as_str())
+                    || !children.insert(child.id.as_str())
+            })
+    {
+        return Ok(false);
+    }
+
+    let previous: HashMap<_, _> = w
+        .archive
+        .communities()?
+        .into_iter()
+        .map(|community| (community.id.clone(), community))
+        .collect();
+    let mut snapshot = Vec::with_capacity(rows.len());
+    for row in rows {
+        let old = previous.get(&row.id);
+        let mut subgroups = Vec::new();
+        let subgroups_loaded = row.subgroups.is_some();
+        for child in row.subgroups.into_iter().flatten() {
+            let prior = old.and_then(|old| old.subgroups.iter().find(|entry| entry.id == child.id));
+            let archived = w.archive.chat(&child.id)?;
+            let is_default_sub_group = child.is_default_subgroup.unwrap_or_else(|| {
+                prior.is_some_and(|entry| entry.is_default_sub_group)
+                    || archived.as_ref().is_some_and(|chat| {
+                        chat.parent_group_jid.as_deref() == Some(row.id.as_str())
+                            && chat.is_default_sub_group
+                    })
+            });
+            let name = child
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| prior.map(|entry| entry.name.clone()))
+                .or_else(|| archived.map(|chat| chat.name))
+                .unwrap_or_else(|| {
+                    if is_default_sub_group {
+                        gettext(w.locale, "Announcements").into_owned()
+                    } else {
+                        group_number(&child.id).to_owned()
+                    }
+                });
+            subgroups.push(CommunitySubgroup {
+                id: child.id,
+                name,
+                participant_count: child
+                    .participant_count
+                    .or_else(|| prior.and_then(|entry| entry.participant_count)),
+                is_default_sub_group,
+                is_general_chat: child
+                    .is_general_chat
+                    .unwrap_or_else(|| prior.is_some_and(|entry| entry.is_general_chat)),
+                is_hidden_group: child
+                    .is_hidden_group
+                    .unwrap_or_else(|| prior.is_some_and(|entry| entry.is_hidden_group)),
+            });
+        }
+        let name = row
+            .name
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| old.map(|entry| entry.name.clone()))
+            .unwrap_or_else(|| group_number(&row.id).to_owned());
+        snapshot.push((
+            CommunityInfo {
+                id: row.id,
+                name,
+                description: row
+                    .description
+                    .or_else(|| old.and_then(|entry| entry.description.clone()))
+                    .filter(|text| !text.trim().is_empty()),
+                participant_count: row
+                    .participant_count
+                    .or_else(|| old.and_then(|entry| entry.participant_count)),
+                subgroups,
+            },
+            subgroups_loaded,
+        ));
+    }
+    // Fills existing chat relationships only. Discovery is not a join.
+    w.archive.save_communities(&snapshot)?;
+    w.ui.emit(Event::Chats(w.archive.chats()?));
+    w.ui.emit(Event::Communities(w.archive.communities()?));
+    Ok(true)
+}
+
+fn group_number(id: &str) -> &str {
+    id.strip_suffix("@g.us").unwrap_or(id)
 }
 
 fn complete_edit(
@@ -787,6 +1024,9 @@ mod tests {
     use super::*;
 
     const GROUP: &str = "123-456@g.us";
+    const COMMUNITY: &str = "1001@g.us";
+    const NEW_PARENT: &str = "1002@g.us";
+    const DISCOVERED: &str = "1003@g.us";
     const ME: &str = "10000001@s.whatsapp.net";
     const OTHER: &str = "10000002@s.whatsapp.net";
     const EXTRA: &str = "10000003@s.whatsapp.net";
@@ -817,6 +1057,165 @@ mod tests {
         assert!(!row.left);
         assert!(row.is_group_creator(ME));
         assert_eq!(row.group_description.as_deref(), Some("Description"));
+    }
+
+    #[test]
+    fn a_private_invite_requires_the_original_incoming_contact_card() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        w.me = Some(ME.into());
+        let wire = |id: &str, sender: &str, expires, can_join| {
+            json!({
+                "event": "messages", "origin": "history", "messages": [{
+                    "chat": OTHER, "id": id, "sender": sender, "fromMe": false, "ts": 1,
+                    "kind": "groupInvite", "text": "Fixture caption", "status": 3,
+                    "groupInvite": { "name": "Fixture group", "expiresAt": expires, "canJoin": can_join }
+                }]
+            })
+        };
+        for (index, (sender, expires, can_join, accepted)) in [
+            (OTHER, now() + 60, true, true),
+            (OTHER, 0, true, false),
+            (OTHER, now() + 60, false, false),
+            (EXTRA, now() + 60, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("invite-{index}");
+            w.archive.ensure_chat(OTHER, "Peer").unwrap();
+            for event in baileys_mapping::events(&wire(&id, sender, expires, can_join)) {
+                if let Event::Messages { messages, .. } = event {
+                    w.archive.insert_message(&messages[0], None).unwrap();
+                }
+            }
+            assert_eq!(
+                private_invite_source(&w, OTHER, &id).unwrap().is_some(),
+                accepted
+            );
+            assert!(private_invite_source(&w, EXTRA, &id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn community_snapshots_preserve_roles_and_move_only_confirmed_links() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        save_snapshot(&w, snapshot(&group()).unwrap(), false).unwrap();
+        w.archive
+            .set_group_community_meta(GROUP, Some(COMMUNITY), false, true)
+            .unwrap();
+        let initial = json!({ "communities": [{
+            "id": COMMUNITY, "name": "Fixture", "subgroups": [
+                { "id": GROUP, "name": "Announcements" }, { "id": DISCOVERED, "name": "Discoverable" }
+            ]
+        }] });
+        assert!(save_communities(&w, &initial).unwrap());
+        let row = w.archive.chat(GROUP).unwrap().unwrap();
+        assert!(row.admin);
+        assert!(row.is_default_sub_group);
+        assert_eq!(row.participants, [ME, OTHER]);
+        assert_eq!(row.group_description.as_deref(), Some("Description"));
+        assert!(w.archive.chat(DISCOVERED).unwrap().is_none());
+
+        assert!(save_communities(&w, &json!({ "communities": [{ "id": COMMUNITY }] })).unwrap());
+        assert_eq!(w.archive.communities().unwrap()[0].subgroups.len(), 2);
+        assert!(
+            save_communities(
+                &w,
+                &json!({ "communities": [
+            { "id": COMMUNITY }, { "id": NEW_PARENT, "subgroups": [{ "id": GROUP }] }
+        ] })
+            )
+            .unwrap()
+        );
+        let cached = w.archive.communities().unwrap();
+        let old = cached.iter().find(|entry| entry.id == COMMUNITY).unwrap();
+        assert_eq!(
+            old.subgroups
+                .iter()
+                .map(|group| group.id.as_str())
+                .collect::<Vec<_>>(),
+            [DISCOVERED]
+        );
+        let moved = w.archive.chat(GROUP).unwrap().unwrap();
+        assert_eq!(moved.parent_group_jid.as_deref(), Some(NEW_PARENT));
+        assert!(!moved.is_default_sub_group);
+        assert!(moved.admin);
+
+        assert!(
+            save_communities(
+                &w,
+                &json!({ "communities": [
+            { "id": COMMUNITY }, { "id": NEW_PARENT, "subgroups": [] }
+        ] })
+            )
+            .unwrap()
+        );
+        assert!(
+            w.archive
+                .chat(GROUP)
+                .unwrap()
+                .unwrap()
+                .parent_group_jid
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_and_cross_account_community_replies_do_not_replace_the_cache() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        w.me = Some(ME.into());
+        w.link = LinkStatus::Connected;
+        assert!(save_communities(&w, &json!({ "communities": [{ "id": COMMUNITY }] })).unwrap());
+        assert!(
+            !save_communities(
+                &w,
+                &json!({ "communities": [
+            { "id": COMMUNITY, "subgroups": [{ "id": GROUP }] },
+            { "id": NEW_PARENT, "subgroups": [{ "id": GROUP }] }
+        ] })
+            )
+            .unwrap()
+        );
+        response(
+            &mut w,
+            Pending::Communities {
+                owner: OTHER.into(),
+                interactive: true,
+            },
+            &json!({ "ok": { "communities": [] } }),
+        )
+        .unwrap();
+        assert_eq!(w.archive.communities().unwrap()[0].id, COMMUNITY);
+        response(
+            &mut w,
+            Pending::Communities {
+                owner: ME.into(),
+                interactive: true,
+            },
+            &json!({ "ok": false }),
+        )
+        .unwrap();
+        assert!(
+            received
+                .try_iter()
+                .any(|event| matches!(event, Event::CommunitiesRefreshFailed(_)))
+        );
+        assert_eq!(w.archive.communities().unwrap()[0].id, COMMUNITY);
     }
 
     #[test]

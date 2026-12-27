@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { log } from './log.ts';
 import { PROTOCOL_VERSION } from './protocol.ts';
-import type { Method, Outgoing } from './protocol.ts';
+import type { Method, Methods, Outgoing } from './protocol.ts';
 import { Store } from './store.ts';
 import { WhatsApp } from './wa.ts';
 
@@ -33,7 +33,17 @@ const flush = () => {
   }
 };
 
-const wa = new WhatsApp(dir, store, write, flush);
+let proofMode = false;
+let proofAccepted = false;
+const wa = new WhatsApp(dir, store, event => {
+  write(event);
+  if (!proofMode || event.event !== 'connection') return;
+  if (event.state === 'unlinked') ready = false;
+  if (event.state === 'open') {
+    ready = !!event.user;
+    flush();
+  }
+}, flush, () => ready);
 
 let closing = false;
 const shutdown = async (code = 0) => {
@@ -47,20 +57,47 @@ const shutdown = async (code = 0) => {
 
 const call = async (method: Method, params: never): Promise<unknown> => {
   switch (method) {
-    case 'hello':
-      if ((params as { protocol: number }).protocol !== PROTOCOL_VERSION) throw new Error(`protocol ${PROTOCOL_VERSION} required`);
-      ready = true;
+    case 'hello': {
+      const request = params as Methods['hello']['params'];
+      if (request.protocol !== PROTOCOL_VERSION) throw new Error(`protocol ${PROTOCOL_VERSION} required`);
+      if (proofMode) throw new Error('Account proof has already been requested.');
+      const hello = { protocol: PROTOCOL_VERSION, store: store.id, bridge: BRIDGE_VERSION, baileys: BAILEYS_VERSION, node: process.versions.node, lockedChats: store.lockedChats() };
+      // Protocol 1 callers that do not opt in keep their original replay ordering.
+      if (!request.accountProof) {
+        ready = true;
+        queueMicrotask(flush);
+        return hello;
+      }
+      proofMode = true;
+      ready = false;
+      const account = await wa.accountProof();
+      const { owner, store: expectedStore } = request.accountProof;
+      if (account ? !owner || !account.includes(owner) || expectedStore !== store.id : owner !== null) {
+        throw new Error('Could not verify the owner of the local WhatsApp history.');
+      }
+      if (!account && (hello.lockedChats.length || store.pending(0).length || store.rawAfter('', '', 1).length)) {
+        throw new Error('Could not verify the owner of the local WhatsApp history.');
+      }
+      proofAccepted = true;
+      ready = account !== null;
       queueMicrotask(flush);
-      return { protocol: PROTOCOL_VERSION, store: store.id, bridge: BRIDGE_VERSION, baileys: BAILEYS_VERSION, node: process.versions.node };
+      return { ...hello, account };
+    }
     case 'ack': {
       const seq = (params as { seq?: unknown } | null | undefined)?.seq;
       if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) throw new Error('Invalid acknowledgement sequence.');
+      if (proofMode && !ready) {
+        if (seq === 0) return null;
+        throw new Error('The local WhatsApp account has not been verified.');
+      }
       acked = Math.max(acked, seq);
       store.ack(acked);
       flush();
       return null;
     }
-    case 'connect': return wa.connect();
+    case 'connect':
+      if (proofMode && !proofAccepted) throw new Error('The local WhatsApp account has not been verified.');
+      return wa.connect();
     case 'pair': return wa.pair(params);
     case 'checkContact': return wa.checkContact(params);
     case 'saveContact': return wa.saveContact(params);
@@ -79,6 +116,8 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'pin': return wa.pin(params);
     case 'remove': return wa.remove(params);
     case 'read': return wa.read(params);
+    case 'replyInteractive': return wa.replyInteractive(params);
+    case 'markPlayed': return wa.markPlayed(params);
     case 'postStatus': return wa.postStatus(params);
     case 'statusMedia': return wa.statusMedia(params);
     case 'viewStatus': return wa.viewStatus(params);
@@ -89,8 +128,10 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'profilePhoto': return wa.profilePhoto(params);
     case 'fullPhoto': return wa.fullPhoto(params);
     case 'modify': return wa.modify(params);
+    case 'chatLockState': return wa.chatLockState(params);
     case 'disappearing': return wa.disappearing(params);
     case 'block': return wa.block(params);
+    case 'fetchBlocklist': return wa.fetchBlocklist();
     case 'clear': return wa.clear(params);
     case 'deleteChat': return wa.deleteChat(params);
     case 'leave': return wa.leave(params);
@@ -101,6 +142,9 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'decline': return wa.decline(params);
     case 'hangup': return wa.hangup(params);
     case 'callMute': return wa.callMute(params);
+    case 'callSpeakerMute': return wa.callSpeakerMute(params);
+    case 'callDevices': return wa.callDevices();
+    case 'callDevice': return wa.callDevice(params);
     case 'callVideo': return wa.callVideo(params);
     case 'account': return wa.account();
     case 'setPrivacy': return wa.setPrivacy(params);
@@ -109,6 +153,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'setPhoto': return wa.setPhoto(params);
     case 'createGroup': return wa.createGroup(params);
     case 'groupMetadata': return wa.groupMetadata(params);
+    case 'communities': return wa.communities();
     case 'groupEdit': return wa.groupEdit(params);
     case 'groupInviteLink': return wa.groupInviteLink(params);
     case 'groupInvitePreview': return wa.groupInvitePreview(params);

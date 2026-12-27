@@ -2901,19 +2901,6 @@ fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
         app.actions
             .push(Action::SetPinned(chat.id.clone(), !chat.pinned));
     }
-    // Channels cannot be favorites, as on the phone.
-    if !chat.is_channel() {
-        // Bound before the call so the translated text outlives the borrow.
-        let favorite_label = if chat.favorite {
-            crate::i18n::gettext(locale, "Remove from favorites")
-        } else {
-            crate::i18n::gettext(locale, "Add to favorites")
-        };
-        if super::menu::item(ui, Some(Icon::Heart), favorite_label.as_ref()) {
-            app.actions
-                .push(Action::SetFavorite(chat.id.clone(), !chat.favorite));
-        }
-    }
     let archive_label = if chat.archived {
         crate::i18n::gettext(locale, "Unarchive")
     } else {
@@ -2952,26 +2939,6 @@ fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
     sound_menu(app, ui, chat);
     voice_speed_menu(app, ui, chat);
     labels::chat_menu(app, ui, chat);
-    let lock_label = if chat.locked {
-        crate::i18n::gettext(locale, "Unlock chat")
-    } else {
-        crate::i18n::gettext(locale, "Lock chat")
-    };
-    if super::menu::item(
-        ui,
-        Some(if chat.locked {
-            Icon::LockOpen
-        } else {
-            Icon::Lock
-        }),
-        lock_label.as_ref(),
-    ) {
-        app.actions.push(if chat.locked {
-            Action::SetLocked(chat.id.clone(), false)
-        } else {
-            Action::ShowDialog(Dialog::ConfirmLockChat(chat.id.clone()))
-        });
-    }
     ui.separator();
     if let Some(phone) = chat.phone()
         && super::menu::item(
@@ -3463,7 +3430,7 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, vec![]);
         }
-        // "Add to favorites", then "Archive".
+        // "Archive" is reachable without offering unsupported favorites edits.
         for _ in 0..2 {
             frame(&mut app, vec![egui::Event::Text("a".into())]);
         }

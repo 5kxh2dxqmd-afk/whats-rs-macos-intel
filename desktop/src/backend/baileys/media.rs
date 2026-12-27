@@ -1,6 +1,6 @@
 use super::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 
@@ -11,6 +11,9 @@ use tempfile::TempDir;
 use crate::archive::Result;
 use crate::backend::worker::{gif_path, giphy_media_uri, safe_giphy_id, valid_gif_cache};
 use crate::model::{ATTACHMENT_DOWNLOAD_LIMIT, Content, Gif, Message};
+use baileys_mapping::expiry::State as Expiry;
+
+const STICKER_AUDIO_LIMIT: u64 = 1_000_000;
 
 pub(super) enum Pending {
     Send {
@@ -26,25 +29,105 @@ pub(super) enum Pending {
         account: String,
         limit: Option<u64>,
         staging: TempDir,
+        identity: AttachmentIdentity,
+        destination: Option<utilities::DownloadDestination>,
+    },
+    Motion {
+        chat: String,
+        id: String,
+        account: String,
+        staging: TempDir,
+        identity: AttachmentIdentity,
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AttachmentIdentity {
+    sender: String,
+    timestamp: i64,
+    from_me: bool,
+    kind: std::mem::Discriminant<Content>,
+    mime: String,
+    size: u64,
+    name: Option<String>,
+}
+
+impl AttachmentIdentity {
+    fn of(row: &Message) -> Option<Self> {
+        let media = row.content.media()?;
+        Some(Self {
+            sender: row.sender.clone(),
+            timestamp: row.timestamp,
+            from_me: row.from_me,
+            kind: std::mem::discriminant(&row.content),
+            mime: media.mime.clone(),
+            size: media.size,
+            name: row.content.document_name().map(str::to_owned),
+        })
+    }
+}
+
+type Target = (String, String);
+
 #[derive(Default)]
-pub(super) struct Cleanup(BTreeSet<PathBuf>);
+pub(super) struct MediaFacts {
+    expiry: BTreeMap<Target, (AttachmentIdentity, Expiry)>,
+    view_once: BTreeSet<Target>,
+    motion: BTreeMap<Target, MotionLease>,
+}
+
+struct MotionLease {
+    path: PathBuf,
+    _staging: TempDir,
+}
+
+#[derive(Clone, Copy)]
+struct Observation {
+    expiry: Expiry,
+    timestamp: Option<i64>,
+}
+
+impl Observation {
+    const UNKNOWN: Self = Self {
+        expiry: Expiry::Unknown,
+        timestamp: None,
+    };
+}
+
+#[derive(Default)]
+pub(super) struct Cleanup {
+    files: BTreeSet<PathBuf>,
+    observations: BTreeMap<Target, Observation>,
+    cleared_chats: BTreeSet<String>,
+    locked_chats: BTreeSet<String>,
+    view_once: BTreeSet<Target>,
+}
 
 pub(super) fn before_event(w: &Worker<'_>, value: &Value) -> Result<Cleanup> {
     let mut cleanup = Cleanup::default();
-    let Some(root) = cache_path(w).and_then(|path| cache_root(&path, false).ok()) else {
-        return Ok(cleanup);
-    };
-    let mut add_message = |chat: &str, id: &str| -> Result<()> {
-        if let Some(path) = w
-            .archive
-            .message(chat, id)?
-            .and_then(|row| row.content.media()?.path.clone())
-            .filter(|path| owned_cache_file(&root, path).is_some())
-        {
-            cleanup.0.insert(path);
+    let root = cache_path(w).and_then(|path| cache_root(&path, false).ok());
+    let add_message = |chat: &str, id: &str, paths: &mut BTreeSet<PathBuf>| -> Result<()> {
+        let Some(root) = &root else { return Ok(()) };
+        if let Some(row) = w.archive.message(chat, id)? {
+            let normal = row.content.media().and_then(|media| media.path.as_ref());
+            let motion = match &row.content {
+                Content::Image {
+                    motion: Some(motion),
+                    ..
+                }
+                | Content::Sticker {
+                    audio: Some(motion),
+                    ..
+                } => motion.path.as_ref(),
+                _ => None,
+            };
+            paths.extend(
+                normal
+                    .into_iter()
+                    .chain(motion)
+                    .filter(|path| owned_cache_file(root, path).is_some())
+                    .cloned(),
+            );
         }
         Ok(())
     };
@@ -53,35 +136,107 @@ pub(super) fn before_event(w: &Worker<'_>, value: &Value) -> Result<Cleanup> {
             if value["event"] == "delete" || value["gone"].as_bool() == Some(true) =>
         {
             if let (Some(chat), Some(id)) = (value["chat"].as_str(), value["id"].as_str()) {
-                add_message(chat, id)?;
+                add_message(chat, id, &mut cleanup.files)?;
+                cleanup
+                    .observations
+                    .insert((chat.into(), id.into()), Observation::UNKNOWN);
             }
         }
         Some("chatCleared" | "chatGone") => {
             if let Some(chat) = value["chat"].as_str() {
-                cleanup.0.extend(
-                    w.archive
-                        .media_paths()?
-                        .into_iter()
-                        .filter(|(owner, _, path)| {
-                            owner == chat && owned_cache_file(&root, path).is_some()
-                        })
-                        .map(|(_, _, path)| path),
-                );
+                cleanup.cleared_chats.insert(chat.into());
+                if let Some(root) = &root {
+                    cleanup.files.extend(
+                        w.archive
+                            .media_paths()?
+                            .into_iter()
+                            .chain(w.archive.motion_paths()?)
+                            .filter(|(owner, _, path)| {
+                                owner == chat && owned_cache_file(root, path).is_some()
+                            })
+                            .map(|(_, _, path)| path),
+                    );
+                }
             }
         }
-        Some("messages") => {
+        Some("chatLock") => {
+            if let Some(chat) = value["chat"].as_str() {
+                cleanup.locked_chats.insert(chat.into());
+            }
+        }
+        Some("messages")
+            if matches!(
+                value["origin"].as_str(),
+                Some("history" | "offline" | "live")
+            ) =>
+        {
             for row in value["messages"].as_array().into_iter().flatten() {
-                if matches!(row["kind"].as_str(), Some("deleted" | "viewOnce"))
-                    && let (Some(chat), Some(id)) = (row["chat"].as_str(), row["id"].as_str())
-                {
-                    add_message(chat, id)?;
+                // A deadline may pass while the frame is being applied. Take
+                // the old path before the transaction; after_commit checks
+                // whether the archive still references it.
+                let Some(chat) = row["chat"].as_str() else {
+                    continue;
+                };
+                let Some(id) = row["id"].as_str() else {
+                    continue;
+                };
+                let kind = row["kind"].as_str();
+                let restricted = matches!(kind, Some("deleted" | "viewOnce"));
+                if kind == Some("viewOnce") {
+                    cleanup.view_once.insert((chat.into(), id.into()));
                 }
+                let expiry = Expiry::from_row(row);
+                if restricted
+                    || kind == Some("sticker")
+                    || matches!(expiry, Expiry::Disappearing(Some(_)))
+                {
+                    add_message(chat, id, &mut cleanup.files)?;
+                }
+                let media = matches!(
+                    kind,
+                    Some(
+                        "image"
+                            | "video"
+                            | "gif"
+                            | "audio"
+                            | "voice"
+                            | "document"
+                            | "sticker"
+                            | "interactive"
+                    )
+                );
+                let observation = if restricted || (expiry == Expiry::Permanent && !media) {
+                    Observation::UNKNOWN
+                } else {
+                    Observation {
+                        expiry,
+                        timestamp: row["ts"].as_i64(),
+                    }
+                };
+                cleanup
+                    .observations
+                    .entry((chat.into(), id.into()))
+                    .and_modify(|old| {
+                        if old.timestamp != observation.timestamp {
+                            *old = Observation::UNKNOWN;
+                        } else if old.expiry != observation.expiry {
+                            old.expiry = conservative_expiry(old.expiry, observation.expiry);
+                            if old.expiry == Expiry::Permanent {
+                                old.expiry = Expiry::Unknown;
+                            }
+                        }
+                    })
+                    .or_insert(observation);
             }
         }
         Some("forwarded") => {
             for row in value["viewOnce"].as_array().into_iter().flatten() {
                 if let (Some(chat), Some(id)) = (row["chat"].as_str(), row["id"].as_str()) {
-                    add_message(chat, id)?;
+                    add_message(chat, id, &mut cleanup.files)?;
+                    cleanup.view_once.insert((chat.into(), id.into()));
+                    cleanup
+                        .observations
+                        .insert((chat.into(), id.into()), Observation::UNKNOWN);
                 }
             }
         }
@@ -91,13 +246,59 @@ pub(super) fn before_event(w: &Worker<'_>, value: &Value) -> Result<Cleanup> {
 }
 
 pub(super) fn after_commit(w: &Worker<'_>, cleanup: Cleanup) {
-    if cleanup.0.is_empty() {
+    let mut facts = w.utilities.media_facts.borrow_mut();
+    facts.motion.retain(|(chat, id), _| {
+        !cleanup.locked_chats.contains(chat)
+            && (!cleanup.cleared_chats.contains(chat)
+                || w.archive.message(chat, id).is_ok_and(|row| row.is_some()))
+    });
+    if !cleanup.cleared_chats.is_empty() {
+        facts
+            .expiry
+            .retain(|(chat, _), _| !cleanup.cleared_chats.contains(chat));
+        facts
+            .view_once
+            .retain(|(chat, _)| !cleanup.cleared_chats.contains(chat));
+    }
+    facts.view_once.extend(cleanup.view_once);
+    for (target, observation) in cleanup.observations {
+        // A replay can replace a sound without changing the parent sticker.
+        // Require a fresh bridge verification before using it again.
+        facts.motion.remove(&target);
+        let prior = facts.expiry.remove(&target);
+        if prior.is_none() && observation.expiry == Expiry::Unknown {
+            continue;
+        }
+        let identity = w
+            .archive
+            .message(&target.0, &target.1)
+            .ok()
+            .flatten()
+            .as_ref()
+            .and_then(AttachmentIdentity::of);
+        if let Some(identity) = identity {
+            let evidence = if observation.timestamp == Some(identity.timestamp) {
+                observation.expiry
+            } else {
+                Expiry::Unknown
+            };
+            let expiry = match prior {
+                Some((previous, old)) if previous == identity => conservative_expiry(old, evidence),
+                _ => evidence,
+            };
+            if expiry != Expiry::Unknown {
+                facts.expiry.insert(target, (identity, expiry));
+            }
+        }
+    }
+    drop(facts);
+    if cleanup.files.is_empty() {
         return;
     }
     let Some(root) = cache_path(w).and_then(|path| cache_root(&path, false).ok()) else {
         return;
     };
-    for path in cleanup.0 {
+    for path in cleanup.files {
         // Check after commit: forwards, aliases and surviving messages may
         // still use this exact file. Do not delete when that check fails.
         if owned_cache_file(&root, &path).is_some()
@@ -111,8 +312,64 @@ pub(super) fn after_commit(w: &Worker<'_>, cleanup: Cleanup) {
 }
 
 pub(super) fn reset(w: &Worker<'_>) {
+    *w.utilities.media_facts.borrow_mut() = MediaFacts::default();
     if let Some(path) = cache_path(w).and_then(|path| cache_root(&path, false).ok()) {
         let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn conservative_expiry(old: Expiry, new: Expiry) -> Expiry {
+    match (old, new) {
+        (_, Expiry::Kept) | (Expiry::Kept, _) => Expiry::Kept,
+        (Expiry::Disappearing(Some(a)), Expiry::Disappearing(Some(b))) => {
+            Expiry::Disappearing(Some(a.min(b)))
+        }
+        (expiry @ Expiry::Disappearing(Some(_)), _)
+        | (_, expiry @ Expiry::Disappearing(Some(_))) => expiry,
+        (Expiry::Disappearing(None), _) | (_, Expiry::Disappearing(None)) => {
+            Expiry::Disappearing(None)
+        }
+        (_, expiry) => expiry,
+    }
+}
+
+fn expiry(w: &Worker<'_>, chat: &str, id: &str, identity: &AttachmentIdentity) -> Expiry {
+    w.utilities
+        .media_facts
+        .borrow()
+        .expiry
+        .get(&(chat.into(), id.into()))
+        .filter(|(known, _)| known == identity)
+        .map_or(Expiry::Unknown, |(_, expiry)| *expiry)
+}
+
+fn download_blocked(w: &Worker<'_>, chat: &str, id: &str, expiry: Expiry) -> bool {
+    expiry.expired_at(now())
+        || w.utilities
+            .media_facts
+            .borrow()
+            .view_once
+            .contains(&(chat.into(), id.into()))
+}
+
+fn may_export(w: &Worker<'_>, chat: &str, expiry: Expiry) -> Result<bool> {
+    Ok(expiry == Expiry::Permanent
+        && w.local.export_allowed
+        && w.archive.chat(chat)?.is_some_and(|chat| !chat.locked))
+}
+
+fn requested_destination(
+    w: &Worker<'_>,
+    chat: &str,
+    content: &Content,
+    manual: bool,
+    external_allowed: bool,
+) -> Option<utilities::DownloadDestination> {
+    // Background prefetch is a private cache fill, never an export.
+    if manual && external_allowed {
+        utilities::download_destination(w, chat, content)
+    } else {
+        None
     }
 }
 
@@ -392,6 +649,7 @@ pub(super) fn command(
         } => {
             download(w, bridge, chat, message, card, manual)?;
         }
+        Command::DownloadMotion { chat, message } => download_motion(w, bridge, chat, message)?,
         Command::AttachmentMissing {
             chat,
             message,
@@ -745,20 +1003,31 @@ fn download(
         media_event(w, chat, id, card, Err(unavailable()));
         return Ok(());
     };
-    let Some(mut row) = w.archive.message(&chat, &id)? else {
+    let Some(row) = w.archive.message(&chat, &id)? else {
         media_event(w, chat, id, card, Err(unavailable()));
         return Ok(());
     };
     // The RPC has no card selector. Phone-only, including view-once, never
     // has an ordinary downloadable media field in the desktop archive.
-    let Some(media) = row.content.media_at_mut(None).filter(|_| card.is_none()) else {
+    let (Some(media), Some(identity)) = (row.content.media(), AttachmentIdentity::of(&row)) else {
         media_event(w, chat, id, card, Err(unavailable()));
         return Ok(());
     };
-    if let Some(path) = media.path.take() {
-        if let Some(meta) = cached_file(&root, &path, &id) {
+    let expiry = expiry(w, &chat, &id, &identity);
+    if card.is_some() || download_blocked(w, &chat, &id, expiry) {
+        media_event(w, chat, id, card, Err(unavailable()));
+        return Ok(());
+    }
+    let external_allowed = may_export(w, &chat, expiry)?;
+    if let Some(path) = &media.path {
+        let metadata = cached_file(&root, path, &id).or_else(|| {
+            external_allowed
+                .then(|| utilities::saved_download_metadata(w, path))
+                .flatten()
+        });
+        if let Some(meta) = metadata {
             let result = if manual || meta.len() <= ATTACHMENT_DOWNLOAD_LIMIT {
-                Ok(path)
+                Ok(path.clone())
             } else {
                 Err(automatic_download_error(w.locale))
             };
@@ -787,6 +1056,7 @@ fn download(
         media_event(w, chat, id, card, Err(download_error(w.locale)));
         return Ok(());
     };
+    let destination = requested_destination(w, &chat, &row.content, manual, external_allowed);
     bridge.ask(
         "download",
         download_params(&chat, &id, staging.path(), limit),
@@ -796,6 +1066,8 @@ fn download(
             account,
             limit,
             staging,
+            identity,
+            destination,
         })),
     );
     Ok(())
@@ -808,6 +1080,96 @@ fn download_params(chat: &str, id: &str, dir: &Path, limit: Option<u64>) -> Valu
         Some(max) => json!({ "chat": chat, "id": id, "bounded": { "dir": dir, "maxBytes": max } }),
         None => json!({ "chat": chat, "id": id, "dir": dir }),
     }
+}
+
+fn motion_source(
+    w: &Worker<'_>,
+    chat: &str,
+    id: &str,
+) -> Result<Option<(Message, AttachmentIdentity)>> {
+    let Some(row) = w.archive.message(chat, id)? else {
+        return Ok(None);
+    };
+    let Some(identity) = AttachmentIdentity::of(&row) else {
+        return Ok(None);
+    };
+    let expiry = expiry(w, chat, id, &identity);
+    if row.content.sticker_audio().is_none()
+        || row.sender.is_empty()
+        || row.timestamp <= 0
+        || !w.archive.chat(chat)?.is_some_and(|chat| !chat.locked)
+        || matches!(expiry, Expiry::Disappearing(None))
+        || download_blocked(w, chat, id, expiry)
+    {
+        return Ok(None);
+    }
+    Ok(Some((row, identity)))
+}
+
+fn download_motion(
+    w: &mut Worker<'_>,
+    bridge: &mut Bridge,
+    chat: String,
+    id: String,
+) -> Result<()> {
+    let source = motion_source(w, &chat, &id)?;
+    let (Some(account), Some(root), Some((row, identity)), Some(_)) =
+        (w.me.clone(), cache_path(w), source, download_stem(&id))
+    else {
+        motion_event(w, chat, id, Err(motion_error(w.locale)));
+        return Ok(());
+    };
+    let cached = w
+        .utilities
+        .media_facts
+        .borrow()
+        .motion
+        .get(&(chat.clone(), id.clone()))
+        .filter(|lease| valid_motion_file(&root, &lease.path, &id))
+        .map(|lease| lease.path.clone());
+    if let Some(path) = cached {
+        motion_event(w, chat, id, Ok(path));
+        return Ok(());
+    }
+    if bridge.pending.values().any(|(request, _)| {
+        matches!(request, Request::Media(pending) if matches!(
+            pending.as_ref(), Pending::Motion { chat: pending_chat, id: pending_id, .. }
+                if pending_chat == &chat && pending_id == &id
+        ))
+    }) {
+        return Ok(());
+    }
+    let Ok(staging) = staging(&root, "download-") else {
+        motion_event(w, chat, id, Err(motion_error(w.locale)));
+        return Ok(());
+    };
+    // Both older download request shapes are absent. In particular, an
+    // older bounded-download bridge cannot substitute the sticker image.
+    let params = json!({
+        "chat": chat, "id": id,
+        "motion": { "dir": staging.path(), "maxBytes": STICKER_AUDIO_LIMIT,
+            "kind": "stickerAudio", "sender": row.sender, "timestamp": row.timestamp, "fromMe": row.from_me },
+    });
+    bridge.ask(
+        "download",
+        params,
+        Request::Media(Box::new(Pending::Motion {
+            chat,
+            id,
+            account,
+            staging,
+            identity,
+        })),
+    );
+    Ok(())
+}
+
+fn valid_motion_file(root: &Path, path: &Path, id: &str) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ogg" | "m4a")
+    ) && cached_file(root, path, id)
+        .is_some_and(|meta| (1..=STICKER_AUDIO_LIMIT).contains(&meta.len()))
 }
 
 pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> Result<()> {
@@ -840,6 +1202,8 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
             account,
             limit,
             staging,
+            identity,
+            destination,
         } => {
             if w.me.as_ref() != Some(&account) || matches!(w.link, LinkStatus::LoggedOut) {
                 return Ok(());
@@ -858,14 +1222,89 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
                     .is_some_and(|(_, size)| limit.is_some_and(|limit| *size > limit));
             if too_large {
                 media_event(w, chat, id, None, Err(automatic_download_error(w.locale)));
-            } else if let Some((path, _)) = completed
-                && w.archive.set_media_path(&chat, &id, &path)?.is_some()
-            {
-                staging.keep();
-                media_event(w, chat, id, None, Ok(path));
             } else {
-                media_event(w, chat, id, None, Err(download_error(w.locale)));
+                let expiry = expiry(w, &chat, &id, &identity);
+                let current = w
+                    .archive
+                    .message(&chat, &id)?
+                    .as_ref()
+                    .and_then(AttachmentIdentity::of);
+                let external_allowed = destination.is_some() && may_export(w, &chat, expiry)?;
+                let result = if let Some((path, _)) = completed
+                    && !download_blocked(w, &chat, &id, expiry)
+                    && current.as_ref() == Some(&identity)
+                    && w.archive.set_media_path(&chat, &id, &path)?.is_some()
+                {
+                    let saved = if let Some(destination) = destination
+                        && external_allowed
+                    {
+                        match utilities::save_download(&destination, &path) {
+                            Ok(saved) => Some(saved),
+                            Err(_) => {
+                                log::warn!("the download folder is unavailable; using the cache");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match saved {
+                        Some(saved) => match w.archive.set_media_path(&chat, &id, &saved) {
+                            Ok(Some(_)) => Ok(saved),
+                            result => {
+                                // The previous write handed the staged file to
+                                // the archive. Keep it if changing paths fails.
+                                let _ = staging.keep();
+                                result?;
+                                Ok(path)
+                            }
+                        },
+                        None => {
+                            let _ = staging.keep();
+                            Ok(path)
+                        }
+                    }
+                } else {
+                    Err(download_error(w.locale))
+                };
+                media_event(w, chat, id, None, result);
             }
+        }
+        Pending::Motion {
+            chat,
+            id,
+            account,
+            staging,
+            identity,
+        } => {
+            if w.me.as_ref() != Some(&account) || matches!(w.link, LinkStatus::LoggedOut) {
+                return Ok(());
+            }
+            let path = value["ok"]["path"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|path| {
+                    path.parent() == Some(staging.path())
+                        && cache_path(w).is_some_and(|root| valid_motion_file(&root, path, &id))
+                });
+            let result = if let Some(path) = path
+                && motion_source(w, &chat, &id)?.is_some_and(|(_, current)| current == identity)
+            {
+                // Playback derivatives are private cache files. They never use
+                // the attachment download destination or survive a restart
+                // without fresh lifecycle evidence.
+                w.utilities.media_facts.borrow_mut().motion.insert(
+                    (chat.clone(), id.clone()),
+                    MotionLease {
+                        path: path.clone(),
+                        _staging: staging,
+                    },
+                );
+                Ok(path)
+            } else {
+                Err(motion_error(w.locale))
+            };
+            motion_event(w, chat, id, result);
         }
     }
     Ok(())
@@ -901,6 +1340,23 @@ fn media_event(
 
 fn download_error(locale: Locale) -> String {
     gettext(locale, "Could not download the attachment").into_owned()
+}
+
+fn motion_event(
+    w: &Worker<'_>,
+    chat: String,
+    message: String,
+    result: std::result::Result<PathBuf, String>,
+) {
+    w.ui.emit(Event::Motion {
+        chat,
+        message,
+        result,
+    });
+}
+
+fn motion_error(locale: Locale) -> String {
+    gettext(locale, "The clip has not arrived").into_owned()
 }
 
 fn automatic_download_error(locale: Locale) -> String {
@@ -990,12 +1446,14 @@ fn cache_root(root: &Path, create: bool) -> io::Result<PathBuf> {
     }
     for dir in [media, root] {
         if create {
-            let mut builder = fs::DirBuilder::new();
+            let builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
                 builder.mode(0o700);
-            }
+                builder
+            };
             match builder.create(dir) {
                 Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
                 _ => {}
@@ -1266,12 +1724,16 @@ mod tests {
         let path = valid.path().join("fixture.png");
         fs::write(&path, b"fixture").unwrap();
         let unrelated = staging(&root, "download-").unwrap();
+        let identity =
+            AttachmentIdentity::of(&w.archive.message(CHAT, "fixture").unwrap().unwrap()).unwrap();
         let request = |staging, limit| Pending::Download {
             chat: CHAT.into(),
             id: "fixture".into(),
             account: "self@s.whatsapp.net".into(),
             limit,
             staging,
+            identity: identity.clone(),
+            destination: None,
         };
         w.me = Some("self@s.whatsapp.net".into());
 
@@ -1344,6 +1806,264 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_permanent_download_with_export_permission_is_saved_externally() {
+        let account = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        w.dirs = Some(AccountDirs {
+            id: crate::model::AccountId::first(),
+            cache: account.path().to_owned(),
+            state: account.path().to_owned(),
+        });
+        let owner = "15550000099@s.whatsapp.net";
+        w.me = Some(owner.into());
+        w.local.export_allowed = true;
+        utilities::command(
+            &mut w,
+            Command::SetDownloadFolder(Some(outside.path().into())),
+        )
+        .unwrap();
+
+        let permanent = json!({"kind": "permanent"});
+        let frame = |id: &str, kind: &str, expiry: Value| {
+            json!({
+                "event": "messages", "origin": "history", "messages": [{
+                    "id": id, "chat": CHAT, "kind": kind, "ts": 123, "text": "", "fromMe": false,
+                    "media": {"mime": "image/png"}, "ephemeral": expiry
+                }],
+            })
+        };
+        let ingest = |w: &Worker<'_>, frame: Value| {
+            let cleanup = before_event(w, &frame).unwrap();
+            persist(&w.archive, &frame).unwrap();
+            after_commit(w, cleanup);
+        };
+        let mut export_folder = None;
+
+        for name in [
+            "Allowed",
+            "Locked",
+            "AppLocked",
+            "Temporary",
+            "Expired",
+            "ViewOnce",
+            "Replaced",
+            "Unknown",
+            "WrongOwner",
+        ] {
+            let initial = if name == "Unknown" {
+                Value::Null
+            } else {
+                permanent.clone()
+            };
+            ingest(&w, frame(name, "image", initial));
+            let row = w.archive.message(CHAT, name).unwrap().unwrap();
+            let identity = AttachmentIdentity::of(&row).unwrap();
+            let state = expiry(&w, CHAT, name, &identity);
+            let external_allowed = may_export(&w, CHAT, state).unwrap();
+            assert_eq!(external_allowed, name != "Unknown");
+            assert!(
+                requested_destination(&w, CHAT, &row.content, false, external_allowed).is_none()
+            );
+            let destination = requested_destination(&w, CHAT, &row.content, true, external_allowed);
+            match name {
+                "Locked" => assert!(w.archive.set_locked(CHAT, true).is_ok()),
+                "AppLocked" => w.local.export_allowed = false,
+                "Temporary" => ingest(
+                    &w,
+                    frame(
+                        name,
+                        "image",
+                        json!({
+                            "kind": "disappearing", "expiresAt": now() + 600,
+                        }),
+                    ),
+                ),
+                "Expired" => ingest(
+                    &w,
+                    frame(
+                        name,
+                        "image",
+                        json!({
+                            "kind": "disappearing", "expiresAt": 1,
+                        }),
+                    ),
+                ),
+                "ViewOnce" => {
+                    ingest(&w, frame(name, "viewOnce", permanent.clone()));
+                    ingest(&w, frame(name, "image", permanent.clone()));
+                }
+                "Replaced" => {
+                    let mut replacement = frame(name, "image", permanent.clone());
+                    replacement["messages"][0]["media"]["mime"] = json!("image/jpeg");
+                    ingest(&w, replacement);
+                }
+                "WrongOwner" => w.me = Some("15550000098@s.whatsapp.net".into()),
+                _ => {}
+            }
+            let root = cache_path(&w).unwrap();
+            let stage = staging(&root, "download-").unwrap();
+            let path = stage.path().join(format!("{name}.png"));
+            fs::write(&path, b"synthetic").unwrap();
+            response(
+                &mut w,
+                Pending::Download {
+                    chat: CHAT.into(),
+                    id: name.into(),
+                    account: owner.into(),
+                    limit: None,
+                    staging: stage,
+                    identity,
+                    destination,
+                },
+                &json!({"ok": {"path": path}}),
+            )
+            .unwrap();
+
+            match name {
+                "Allowed" => {
+                    let Event::Media {
+                        result: Ok(saved), ..
+                    } = received.try_recv().unwrap()
+                    else {
+                        panic!("expected an external copy")
+                    };
+                    assert!(saved.starts_with(outside.path().canonicalize().unwrap()));
+                    assert!(utilities::saved_download_metadata(&w, &saved).is_some());
+                    assert!(!path.exists());
+                    reset(&w);
+                    export_folder = saved.parent().map(Path::to_path_buf);
+                    assert_eq!(fs::read(saved).unwrap(), b"synthetic");
+                }
+                "Expired" | "ViewOnce" | "Replaced" => {
+                    assert!(matches!(
+                        received.try_recv().unwrap(),
+                        Event::Media { result: Err(_), .. }
+                    ));
+                    assert!(!path.exists());
+                }
+                "WrongOwner" => {
+                    assert!(received.try_recv().is_err());
+                    assert!(!path.exists());
+                    w.me = Some(owner.into());
+                }
+                _ => {
+                    assert!(
+                        matches!(received.try_recv().unwrap(), Event::Media { result: Ok(saved), .. } if saved == path)
+                    );
+                    assert!(path.is_file());
+                }
+            }
+            if name == "Locked" {
+                w.archive.set_locked(CHAT, false).unwrap();
+            }
+            w.local.export_allowed = true;
+        }
+        assert_eq!(fs::read_dir(export_folder.unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sticker_audio_is_cached_only_for_the_current_unlocked_parent() {
+        let account = tempfile::tempdir().unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        w.dirs = Some(AccountDirs {
+            id: crate::model::AccountId::first(),
+            cache: account.path().to_owned(),
+            state: account.path().to_owned(),
+        });
+        let own = "self@s.whatsapp.net";
+        w.me = Some(own.into());
+        persist(
+            &w.archive,
+            &json!({
+                "event": "messages", "origin": "history", "messages": [{
+                    "id": "fixture", "chat": CHAT, "ts": 123, "kind": "sticker",
+                    "text": "", "fromMe": false, "media": { "mime": "image/webp" },
+                }],
+            }),
+        )
+        .unwrap();
+        assert!(motion_source(&w, CHAT, "fixture").unwrap().is_none());
+        let mut row = w.archive.message(CHAT, "fixture").unwrap().unwrap();
+        let Content::Sticker { audio, .. } = &mut row.content else {
+            panic!("not a sticker")
+        };
+        *audio = Some(crate::model::Motion::default());
+        assert!(
+            w.archive
+                .set_content(CHAT, "fixture", &row.content, row.edited)
+                .unwrap()
+        );
+        let (_, identity) = motion_source(&w, CHAT, "fixture").unwrap().unwrap();
+        let request = |staging| Pending::Motion {
+            chat: CHAT.into(),
+            id: "fixture".into(),
+            account: own.into(),
+            staging,
+            identity: identity.clone(),
+        };
+        let root = cache_path(&w).unwrap();
+        let prepare = || {
+            let staging = staging(&root, "download-").unwrap();
+            let path = staging.path().join("fixture.ogg");
+            fs::write(&path, b"synthetic sound").unwrap();
+            (staging, path)
+        };
+
+        let (locked, path) = prepare();
+        w.archive.set_locked(CHAT, true).unwrap();
+        response(&mut w, request(locked), &json!({ "ok": { "path": path } })).unwrap();
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Event::Motion { result: Err(_), .. }
+        ));
+        assert!(!path.exists());
+        w.archive.set_locked(CHAT, false).unwrap();
+
+        let (oversized, path) = prepare();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(STICKER_AUDIO_LIMIT + 1)
+            .unwrap();
+        response(
+            &mut w,
+            request(oversized),
+            &json!({ "ok": { "path": path } }),
+        )
+        .unwrap();
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Event::Motion { result: Err(_), .. }
+        ));
+        assert!(!path.exists());
+
+        let (valid, path) = prepare();
+        response(&mut w, request(valid), &json!({ "ok": { "path": path } })).unwrap();
+        assert!(
+            matches!(received.try_recv().unwrap(), Event::Motion { result: Ok(got), .. } if got == path)
+        );
+        assert!(path.is_file());
+        assert!(!w.archive.file_in_use(&path).unwrap());
+        let gone = json!({ "event": "mark", "chat": CHAT, "id": "fixture", "gone": true });
+        let cleanup = before_event(&w, &gone).unwrap();
+        persist(&w.archive, &gone).unwrap();
+        after_commit(&w, cleanup);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn replay_keeps_downloads_and_committed_deletion_keeps_shared_files() {
         let account = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -1364,7 +2084,7 @@ mod tests {
         let foreign = outside.path().join("fixture.png");
         fs::write(&path, b"fixture").unwrap();
         fs::write(&foreign, b"fixture").unwrap();
-        folder.keep();
+        let _ = folder.keep();
 
         let frame = json!({
             "event": "messages", "origin": "history", "messages": [{
@@ -1397,7 +2117,7 @@ mod tests {
         for event in ["chatCleared", "chatGone", "mark"] {
             let frame = json!({ "event": event, "chat": CHAT, "id": "fixture", "gone": true });
             let cleanup = before_event(&w, &frame).unwrap();
-            assert_eq!(cleanup.0, BTreeSet::from([path.clone()]));
+            assert_eq!(cleanup.files, BTreeSet::from([path.clone()]));
             persist(&w.archive, &frame).unwrap();
             after_commit(&w, cleanup);
             assert!(path.is_file());
@@ -1409,6 +2129,30 @@ mod tests {
         after_commit(&w, cleanup);
         assert!(!path.exists());
         assert!(foreign.is_file());
+
+        let mut temporary = frame.clone();
+        temporary["messages"][0]["id"] = json!("temporary");
+        persist(&w.archive, &temporary).unwrap();
+        let folder = staging(&root, "download-").unwrap();
+        let temporary_path = folder.path().join("temporary.png");
+        fs::write(&temporary_path, b"temporary").unwrap();
+        let _ = folder.keep();
+        w.archive
+            .set_media_path(CHAT, "temporary", &temporary_path)
+            .unwrap();
+        let mut expired = temporary.clone();
+        expired["messages"][0]["ephemeral"] = json!({"kind": "disappearing", "expiresAt": 1});
+        let cleanup = before_event(&w, &expired).unwrap();
+        let events = baileys_mapping::events(&expired);
+        let [Event::MessageDeleted { chat, id }] = &events[..] else {
+            panic!("expected an expiry removal: {events:?}");
+        };
+        assert_eq!((chat.as_str(), id.as_str()), (CHAT, "temporary"));
+        baileys_mapping::expiry::remove(&w.archive, chat, id).unwrap();
+        after_commit(&w, cleanup);
+        assert!(!temporary_path.exists());
+        persist(&w.archive, &temporary).unwrap();
+        assert!(w.archive.message(CHAT, "temporary").unwrap().is_none());
 
         reset(&w);
         assert!(!root.exists());

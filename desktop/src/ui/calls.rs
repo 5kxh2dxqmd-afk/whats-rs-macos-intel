@@ -167,8 +167,7 @@ fn visible_calls(app: &App) -> Vec<Message> {
 }
 
 fn call_is_visible(app: &App, message: &Message) -> bool {
-    app.chat(&message.chat)
-        .is_none_or(|chat| !chat.locked || app.locked_folder_open())
+    !app.chat_hidden_by_lock(&message.chat)
 }
 
 pub(super) fn has_visible_calls(app: &App) -> bool {

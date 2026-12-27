@@ -7,6 +7,7 @@ use crate::backend::ArchiveFailure;
 use crate::blocking::{self, Blocklist, Failure};
 
 const BLOCKLIST_KEY: &str = "baileys_blocklist";
+const KEEP_ARCHIVED_KEY: &str = "baileys_keep_chats_archived";
 const MUTE_FOREVER: i64 = 9_007_199_254_740_991;
 
 pub(super) enum Pending {
@@ -19,6 +20,7 @@ pub(super) enum Pending {
         chat: String,
         blocked: bool,
     },
+    FetchBlocklist,
     Disappearing {
         chat: String,
         seconds: u32,
@@ -104,6 +106,60 @@ impl Change {
     }
 }
 
+/// Handle saved preferences and offline chat commands before connected dispatch.
+pub(super) fn local_command(
+    w: &mut Worker<'_>,
+    connected: bool,
+    cmd: Command,
+) -> crate::archive::Result<Option<Command>> {
+    match cmd {
+        Command::SetKeepChatsArchived(keep) => {
+            w.archive
+                .set_meta(KEEP_ARCHIVED_KEY, if keep { "1" } else { "0" })?;
+        }
+        Command::FetchBlocklist if !connected => {
+            w.ui.emit(blocklist_event(blocklist(&w.archive)?, None));
+        }
+        Command::SetBlocked { .. } if !connected => {
+            w.ui.emit(blocklist_event(
+                blocklist(&w.archive)?,
+                Some(Failure::Offline),
+            ));
+        }
+        Command::SetArchived(chat, archived) if !connected => {
+            refuse_archive(w, &chat, archived, ArchiveFailure::Offline)?;
+        }
+        cmd => return Ok(Some(cmd)),
+    }
+    Ok(None)
+}
+
+/// Called for a newly filed live or offline message before publishing its chat.
+pub(super) fn unarchive_for_message(
+    archive: &Archive,
+    chat: &str,
+    timestamp: i64,
+) -> crate::archive::Result<()> {
+    let unarchive = match archive.unarchive_chats()? {
+        Some(unarchive) => unarchive,
+        None => archive.meta(KEEP_ARCHIVED_KEY)?.as_deref() == Some("0"),
+    };
+    if unarchive && timestamp > 0 {
+        archive.unarchive_for_message(chat, timestamp.saturating_mul(1000))?;
+    }
+    Ok(())
+}
+
+fn refuse_archive(
+    w: &Worker<'_>,
+    chat: &str,
+    archived: bool,
+    failure: ArchiveFailure,
+) -> crate::archive::Result<()> {
+    w.ui.emit(Event::ArchiveFailed { archived, failure });
+    w.emit_chat(chat)
+}
+
 pub(super) fn command(
     w: &mut Worker<'_>,
     bridge: &mut Bridge,
@@ -114,7 +170,15 @@ pub(super) fn command(
         Command::SetMuted(chat, until) if ChatKind::from_id(&chat) != ChatKind::Broadcast => {
             (chat, Change::Mute(until))
         }
-        Command::SetArchived(chat, archived) if ChatKind::from_id(&chat) != ChatKind::Broadcast => {
+        Command::SetArchived(chat, archived) => {
+            if ChatKind::from_id(&chat) == ChatKind::Broadcast {
+                refuse_archive(w, &chat, archived, ArchiveFailure::Sync)?;
+                return Ok(None);
+            }
+            if w.archive.chat(&chat)?.is_none() {
+                refuse_archive(w, &chat, archived, ArchiveFailure::Read)?;
+                return Ok(None);
+            }
             (chat, Change::Archive(archived))
         }
         Command::SetPinned(chat, pinned) if ChatKind::from_id(&chat) != ChatKind::Broadcast => {
@@ -130,14 +194,29 @@ pub(super) fn command(
         Command::FetchBlocklist => {
             let mut state = blocklist(&w.archive)?;
             state.pending = block_pending(bridge);
+            state.loading = blocklist_loading(bridge);
+            if !state.pending && !state.loading {
+                state.loading = true;
+                bridge.ask(
+                    "fetchBlocklist",
+                    json!({}),
+                    Request::Chats(Box::new(Pending::FetchBlocklist)),
+                );
+            }
             w.ui.emit(blocklist_event(state, None));
             return Ok(None);
         }
-        Command::SetBlocked { chat, blocked }
-            if blocking::eligible(&chat, w.me.as_deref(), None) =>
-        {
+        Command::SetBlocked { chat, blocked } => {
             let mut state = blocklist(&w.archive)?;
-            if state.ids.is_none() || block_pending(bridge) {
+            state.pending = block_pending(bridge);
+            state.loading = blocklist_loading(bridge);
+            state.failed = state.ids.is_none() && !state.loading;
+            if state.ids.is_none()
+                || state.pending
+                || state.loading
+                || !blocking::eligible(&chat, w.me.as_deref(), None)
+            {
+                w.ui.emit(blocklist_event(state, Some(Failure::Refused)));
                 return Ok(None);
             }
             state.pending = true;
@@ -217,7 +296,16 @@ pub(super) fn response(
     match pending {
         Pending::Modify { chat, change, at } => {
             if success {
-                change.save(&w.archive, &chat, at)?;
+                let archived = match &change {
+                    Change::Archive(archived) => Some(*archived),
+                    _ => None,
+                };
+                if let Err(error) = change.save(&w.archive, &chat, at) {
+                    if let Some(archived) = archived {
+                        return refuse_archive(w, &chat, archived, ArchiveFailure::Write);
+                    }
+                    return Err(error);
+                }
             } else {
                 change.failure(w);
             }
@@ -235,6 +323,13 @@ pub(super) fn response(
                 Some(Failure::Refused)
             };
             w.ui.emit(blocklist_event(state, error));
+        }
+        Pending::FetchBlocklist => {
+            let mut state = blocklist(&w.archive)?;
+            // The durable snapshot is the only writer. It may still be behind
+            // older outbox events when this reply arrives.
+            state.failed = !value["ok"]["chats"].is_array();
+            w.ui.emit(blocklist_event(state, None));
         }
         Pending::Disappearing { chat, seconds, at } => {
             w.ui.emit(Event::TimerSaving {
@@ -404,6 +499,12 @@ fn block_pending(bridge: &Bridge) -> bool {
     })
 }
 
+fn blocklist_loading(bridge: &Bridge) -> bool {
+    bridge.pending.values().any(|(request, _)| {
+        matches!(request, Request::Chats(pending) if matches!(pending.as_ref(), Pending::FetchBlocklist))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +613,73 @@ mod tests {
             )
             .unwrap();
             assert!(!blocklist(&worker.archive).unwrap().contains(CHAT));
+        });
+    }
+
+    #[test]
+    fn blocklist_refresh_replaces_the_cache_and_offline_reads_use_it() {
+        with_worker(|worker, received| {
+            let previous = "15550003333@s.whatsapp.net";
+            for chats in [json!([previous]), json!([CHAT])] {
+                persist_blocklist(
+                    &worker.archive,
+                    &json!({ "event": "blocklist", "chats": chats }),
+                )
+                .unwrap();
+            }
+            response(worker, Pending::FetchBlocklist, &json!({ "ok": false })).unwrap();
+            assert!(matches!(
+                received.try_recv(),
+                Ok(Event::Blocklist { state, .. })
+                    if state.failed && state.contains(CHAT) && !state.contains(previous)
+            ));
+            assert!(
+                local_command(worker, false, Command::FetchBlocklist)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                received.try_recv(),
+                Ok(Event::Blocklist { state, error: None })
+                    if state.contains(CHAT) && !state.loading
+            ));
+            assert!(
+                local_command(worker, true, Command::FetchBlocklist)
+                    .unwrap()
+                    .is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn offline_archive_rolls_back_and_keep_archived_respects_the_message_boundary() {
+        with_worker(|worker, received| {
+            worker.archive.set_archived_at(CHAT, true, 2_000).unwrap();
+            assert!(
+                local_command(worker, false, Command::SetArchived(CHAT.into(), false))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                received.try_recv(),
+                Ok(Event::ArchiveFailed {
+                    archived: false,
+                    failure: ArchiveFailure::Offline
+                })
+            ));
+            assert!(matches!(received.try_recv(), Ok(Event::ChatUpdated(row)) if row.archived));
+            unarchive_for_message(&worker.archive, CHAT, 3).unwrap();
+            assert!(worker.archive.chat(CHAT).unwrap().unwrap().archived);
+
+            assert!(
+                local_command(worker, false, Command::SetKeepChatsArchived(false))
+                    .unwrap()
+                    .is_none()
+            );
+            unarchive_for_message(&worker.archive, CHAT, 2).unwrap();
+            assert!(worker.archive.chat(CHAT).unwrap().unwrap().archived);
+            unarchive_for_message(&worker.archive, CHAT, 3).unwrap();
+            assert!(!worker.archive.chat(CHAT).unwrap().unwrap().archived);
         });
     }
 

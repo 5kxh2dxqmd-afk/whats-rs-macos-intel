@@ -638,6 +638,7 @@ pub struct App {
     pub locale: Locale,
     settings_dirty: bool,
     last_settings_save: Instant,
+    preview_proxy_startup_blocked: bool,
     pub roster: AccountRoster,
     pub accounts: Vec<Account>,
     pub active: usize,
@@ -772,6 +773,9 @@ pub struct App {
     pub locked_folder: bool,
     /// The verifier authenticated for this window session, never the code.
     chat_lock_session: Option<String>,
+    /// A removed or replaced row does not make stale notifications and media
+    /// actions safe. Keep the last positive evidence for this linked account.
+    known_chat_locks: HashMap<AccountId, HashSet<ChatId>>,
     pub chat_lock_entry: String,
     pub chat_lock_confirm: String,
     pub chat_lock_error: bool,
@@ -1749,13 +1753,30 @@ impl std::ops::DerefMut for App {
 }
 
 impl App {
+    pub(crate) fn preview_has_proxy_environment() -> bool {
+        // Preview cannot honor these routes. Even a malformed value must not
+        // turn an attempted proxy configuration into a direct connection.
+        [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+        .into_iter()
+        .any(|name| {
+            std::env::var_os(name)
+                .is_some_and(|value| value.to_str().is_none_or(|text| !text.trim().is_empty()))
+        })
+    }
+
     pub fn new(
         waker: &Waker,
         dirs: AppDirs,
         settings: Settings,
         options: AppOptions,
     ) -> std::io::Result<Self> {
-        crate::proxy::configure(&settings.proxy);
         let mut roster = AccountRoster::load(&dirs.accounts_file())?;
         if roster.order.is_empty() {
             roster = AccountRoster::default();
@@ -1778,7 +1799,10 @@ impl App {
             .unwrap_or(0)
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
-        app.clear_stale_call_proxy();
+        app.block_preview_proxy_startup(Self::preview_has_proxy_environment());
+        if !app.preview_proxy_startup_blocked {
+            app.clear_stale_call_proxy();
+        }
         app.pauses_media = true;
         app.call_tones = crate::call_tones::Tones::new(true);
         app.keep_awake = crate::keep_awake::KeepAwake::new(true);
@@ -1840,6 +1864,33 @@ impl App {
         app.login_item.read(move || login_waker.wake());
         let _ = app.roster.save_to(&app.files, &app.dirs.accounts_file());
         Ok(app)
+    }
+
+    fn block_preview_proxy_startup(&mut self, environment_proxy: bool) {
+        if self.settings.proxy.is_empty() && !environment_proxy {
+            return;
+        }
+        self.preview_proxy_startup_blocked = true;
+        let message = if environment_proxy {
+            crate::i18n::gettext(
+                self.locale,
+                "This preview cannot use a WhatsApp proxy. Clear any saved proxy in Settings, unset ALL_PROXY, HTTPS_PROXY, and HTTP_PROXY (including lowercase), and restart to connect directly.",
+            )
+        } else {
+            crate::i18n::gettext(
+                self.locale,
+                "This preview cannot use a WhatsApp proxy. Clear the saved proxy in Settings and restart to connect directly.",
+            )
+        }
+        .into_owned();
+        for account in &mut self.accounts {
+            // Both a visible window and a hidden launch can release this permit.
+            // Dropping it cancels the worker before it starts the bridge.
+            drop(account.backend.take_startup());
+            account.backend.set_offline(true);
+            account.link = LinkStatus::Failed(message.clone());
+        }
+        self.toast_error(message);
     }
 
     /// Single-instance guard used by later launches.
@@ -1973,6 +2024,7 @@ impl App {
             settings,
             locale,
             settings_dirty: theme_shown,
+            preview_proxy_startup_blocked: false,
             last_settings_save: Instant::now(),
             files: fastframe_file::Writer::new(),
             clipboard_reader: ClipboardReader::default(),
@@ -2038,6 +2090,7 @@ impl App {
             focus_chat_search: false,
             locked_folder: false,
             chat_lock_session: None,
+            known_chat_locks: HashMap::new(),
             chat_lock_entry: String::new(),
             chat_lock_confirm: String::new(),
             chat_lock_error: false,
@@ -2722,6 +2775,7 @@ impl App {
         self.accounts[index].backend.shutdown();
         // The backend ends its call on the way out; the surface goes with it.
         let removed = self.accounts[index].id.clone();
+        self.known_chat_locks.remove(&removed);
         self.forget_call_of(&removed);
         self.clear_account_notifications(&removed);
         let dirs = self.accounts[index].dirs.clone();
@@ -3087,6 +3141,9 @@ impl App {
                 .unwrap_or_else(|p| p.into_inner()),
         );
         for crate::notify::Click { target, activation } in opened {
+            if self.notification_chat_locked(&target) {
+                continue;
+            }
             if activation.is_some() {
                 self.window_activation.set(activation);
             }
@@ -3110,6 +3167,21 @@ impl App {
             }
             self.actions.push(Action::ShowWindow);
         }
+    }
+
+    fn notification_chat_locked(&self, target: &crate::notify::NotificationTarget) -> bool {
+        self.account_chat_known_locked(&target.account, &target.chat)
+    }
+
+    fn account_chat_known_locked(&self, account: &AccountId, chat: &str) -> bool {
+        self.known_chat_locks
+            .get(account)
+            .is_some_and(|chats| chats.contains(chat))
+            || self
+                .accounts
+                .iter()
+                .find(|owner| &owner.id == account)
+                .is_some_and(|owner| owner.chats.iter().any(|row| row.id == chat && row.locked))
     }
 
     /// The activation token for the window about to be made, once: the
@@ -3694,20 +3766,7 @@ impl App {
         if self.image_preview.as_ref().map(PreviewState::chat) == Some(id) {
             self.image_preview = None;
         }
-        if matches!(
-            &self.dialog,
-            Some(
-                Dialog::CreatePoll(chat)
-                    | Dialog::SendLocation(chat)
-                    | Dialog::SendContact(chat)
-                    | Dialog::ConfirmDeleteChat(chat)
-                    | Dialog::ConfirmClearChat(chat)
-            ) if chat == id
-        ) || matches!(
-            &self.dialog,
-            Some(Dialog::Forward { chat, .. } | Dialog::ConfirmDeleteMessage { chat, .. } | Dialog::ConfirmDeleteSelection { chat, .. })
-                if chat == id
-        ) {
+        if self.dialog.as_ref().and_then(Self::dialog_chat) == Some(id) {
             self.dialog = None;
             self.poll_creating = false;
         }
@@ -4387,7 +4446,50 @@ impl App {
     /// Search-code entry is retained for compatibility; the Locked tab uses
     /// a window-scoped session so the search field remains useful.
     pub fn locked_folder_open(&self) -> bool {
-        self.locked_folder && (self.chat_lock_authenticated() || self.secret_code_matched())
+        !self.events_hidden
+            && !self.app_lock.is_locked()
+            && self.page == Page::Chats
+            && self.locked_folder
+            && (self.chat_lock_authenticated() || self.secret_code_matched())
+    }
+
+    /// Whether a known chat needs the local folder authentication before its
+    /// contents can be shown by an independent surface.
+    pub(crate) fn chat_hidden_by_lock(&self, chat: &str) -> bool {
+        self.chat_known_locked(chat) && !self.locked_folder_open()
+    }
+
+    pub(crate) fn chat_known_locked(&self, chat: &str) -> bool {
+        self.account_chat_known_locked(&self.account().id, chat)
+    }
+
+    fn dialog_chat(dialog: &Dialog) -> Option<&str> {
+        match dialog {
+            Dialog::ConfirmLockChat(chat)
+            | Dialog::ConfirmDeleteChat(chat)
+            | Dialog::ConfirmClearChat(chat)
+            | Dialog::ConfirmLeaveGroup(chat)
+            | Dialog::CreatePoll(chat)
+            | Dialog::SendLocation(chat)
+            | Dialog::SendContact(chat)
+            | Dialog::AddGroupMembers(chat)
+            | Dialog::ConfirmResetInviteLink(chat)
+            | Dialog::ExportChat { chat, .. }
+            | Dialog::ConfirmDeleteMessage { chat, .. }
+            | Dialog::ConfirmDeleteSelection { chat, .. }
+            | Dialog::Forward { chat, .. }
+            | Dialog::PollResults { chat, .. }
+            | Dialog::InteractiveList { chat, .. }
+            | Dialog::MessageInfo { chat, .. }
+            | Dialog::ConfirmRemoveMember { chat, .. }
+            | Dialog::ConfirmCallWithoutProxy { chat, .. } => Some(chat),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dialog_allowed(&self, dialog: &Dialog) -> bool {
+        !matches!(dialog, Dialog::ConfirmLockChat(_))
+            && Self::dialog_chat(dialog).is_none_or(|chat| !self.chat_hidden_by_lock(chat))
     }
 
     pub fn locked_count(&self) -> usize {
@@ -5001,9 +5103,20 @@ impl App {
             Event::BlocklistMapped {
                 from,
                 to,
-                chats,
+                mut chats,
                 state,
             } => {
+                let linked_lock = self.chat_known_locked(&from)
+                    || self.chat_known_locked(&to)
+                    || chats.iter().any(|chat| chat.id == to && chat.locked);
+                if linked_lock {
+                    if let Some(chat) = chats.iter_mut().find(|chat| chat.id == to) {
+                        chat.locked = true;
+                    }
+                    self.clear_chat_notifications(&from);
+                    let account = self.account().id.clone();
+                    self.notifications.clear_call(&account, &from);
+                }
                 self.rekey_typing(&from, &to);
                 self.rekey_pending_notifications(&from, &to);
                 if !self.events_hidden
@@ -5238,13 +5351,17 @@ impl App {
                     self.backend.send(Command::LoadStarred);
                 }
             }
-            Event::StarredList(list) => self.starred = list,
+            Event::StarredList(list) => {
+                self.starred = list
+                    .into_iter()
+                    .filter(|entry| !self.chat_known_locked(&entry.message.chat))
+                    .collect();
+            }
             Event::Pins { chat, items } => {
                 // A pin carries the message's own words, so a locked chat
                 // keeps them off the window until its folder is open, the
                 // way its messages do.
-                if self.locked_folder_open() || !self.chat(&chat).is_some_and(|known| known.locked)
-                {
+                if !self.chat_hidden_by_lock(&chat) {
                     self.pins.insert(
                         chat.clone(),
                         items.iter().map(|item| item.id.clone()).collect(),
@@ -5280,33 +5397,31 @@ impl App {
                     self.toast(label);
                 }
             }
-            Event::Chats(chats) => {
-                for chat in &chats {
+            Event::Chats(mut chats) => {
+                let mut newly_locked = Vec::new();
+                for chat in &mut chats {
+                    // This backend cannot verify a WhatsApp unlock. A plain
+                    // false in a later chat snapshot must not reveal it.
+                    let known_locked = self.chat_known_locked(&chat.id);
+                    if chat.locked && !known_locked {
+                        newly_locked.push(chat.id.clone());
+                    }
+                    chat.locked |= known_locked;
                     if chat.unread == 0 {
                         self.clear_chat_notifications(&chat.id);
                     }
                 }
-                // Only a chat known unlocked: at startup nothing it left
-                // behind is here yet, its stored draft included.
-                let newly_locked: Vec<ChatId> = chats
-                    .iter()
-                    .filter(|chat| {
-                        chat.locked && self.chat(&chat.id).is_some_and(|known| !known.locked)
-                    })
-                    .map(|chat| chat.id.clone())
-                    .collect();
-                self.chats = chats;
                 if !self.locked_folder_open() {
                     for id in &newly_locked {
                         self.hide_locked_chat(id);
                     }
                 }
+                self.chats = chats;
                 self.drop_locked_rows(&newly_locked);
                 self.forward_titles.borrow_mut().clear();
                 if live {
                     self.info_members = None;
                     self.drop_locked_panel();
-                    // A chat the phone unlocked can be listed now.
                     self.request_info_media_if_unloaded();
                 }
                 if !self.events_hidden
@@ -5323,7 +5438,7 @@ impl App {
                     self.image_preview = None;
                 }
                 if let Some(open) = self.open_chat.clone() {
-                    if self.chat(&open).is_none_or(|chat| chat.locked) {
+                    if self.chat(&open).is_none() || self.chat_hidden_by_lock(&open) {
                         if live {
                             self.invalidate_composer_undo();
                         }
@@ -5357,7 +5472,10 @@ impl App {
             Event::ChatMedia { chat, items, .. } => {
                 // An album for a chat the viewer has already left, or from an
                 // account that is not on screen, arrives too late to matter.
-                if live && self.viewer_media_chat.as_deref() == Some(chat.as_str()) {
+                if live
+                    && self.viewer_media_chat.as_deref() == Some(chat.as_str())
+                    && !self.chat_hidden_by_lock(&chat)
+                {
                     self.viewer_media = items;
                 }
             }
@@ -5365,7 +5483,6 @@ impl App {
                 self.handle_chat_updated(*chat, live);
                 if live {
                     self.info_members = None;
-                    // A chat unlocked alone opens the way for its waiting panel.
                     self.request_info_media_if_unloaded();
                 }
             }
@@ -5541,7 +5658,7 @@ impl App {
                     // Locked chats' messages stay out of plain search.
                     self.search_hits = messages
                         .into_iter()
-                        .filter(|message| self.chat(&message.chat).is_none_or(|chat| !chat.locked))
+                        .filter(|message| !self.chat_known_locked(&message.chat))
                         .collect();
                 }
             }
@@ -5960,9 +6077,14 @@ impl App {
                 self.forget_star(&chat, &id);
             }
             Event::ChatRemoved { chat } => {
+                let locked = self.chat_known_locked(&chat);
                 self.forget_chat(&chat);
                 self.stars.remove(&chat);
-                self.reload_lists();
+                if locked {
+                    self.drop_locked_rows(&[chat]);
+                } else {
+                    self.reload_lists();
+                }
             }
             Event::ChatCleared {
                 chat,
@@ -6812,6 +6934,7 @@ impl App {
                 self.new_contact_dialog_request = None;
                 self.new_contact_pending = false;
                 let account = self.account().id.clone();
+                self.known_chat_locks.remove(&account);
                 self.poll_voting.clear();
                 self.interactive_sending.clear();
                 self.poll_creating = false;
@@ -6916,6 +7039,7 @@ impl App {
         let remembered = self.open_chat.as_deref() == Some(chat.id.as_str());
         let is_open = live && remembered && self.chat_view();
         let mut chat = chat;
+        chat.locked |= self.chat_known_locked(&chat.id);
         if chat.unread == 0 {
             self.clear_chat_notifications(&chat.id);
             // Read on another device: the chat's next message may notify at once.
@@ -6991,6 +7115,31 @@ impl App {
             .retain(|message| !locked.contains(&message.chat));
         self.starred
             .retain(|entry| !locked.contains(&entry.message.chat));
+        // Call notices and accessibility announcements may already contain
+        // names and have no chat identifier to remove them individually.
+        self.toasts.clear();
+        self.announcer.forget_private();
+        let account = self.account().id.clone();
+        self.known_chat_locks
+            .entry(account.clone())
+            .or_default()
+            .extend(locked.iter().cloned());
+        for id in locked {
+            self.clear_chat_notifications(id);
+            self.notifications.clear_call(&account, id);
+        }
+        if self.call_account.as_ref() == Some(&account)
+            && self
+                .call
+                .as_ref()
+                .is_some_and(|call| locked.contains(&call.chat))
+        {
+            self.call_notified = None;
+            if self.call_rings.take().is_some() {
+                self.call_tones.set(None);
+            }
+            self.hide_private_call();
+        }
         self.reload_lists();
     }
 
@@ -7025,6 +7174,15 @@ impl App {
         {
             self.hide_locked_chat(&id);
         }
+        if let Some(chat) = self
+            .image_preview
+            .as_ref()
+            .map(PreviewState::chat)
+            .map(str::to_owned)
+            && self.chat_hidden_by_lock(&chat)
+        {
+            self.hide_locked_chat(&chat);
+        }
         // A live call in a locked chat goes back behind the bar.
         self.hide_private_call();
         self.drop_locked_panel();
@@ -7044,6 +7202,26 @@ impl App {
         self.chat_lock_entry.clear();
         self.chat_lock_confirm.clear();
         self.chat_lock_error = false;
+    }
+
+    /// Settings can replace an existing local code only with that code.
+    pub(crate) fn change_chat_lock_code(&mut self, current: &str, code: Option<&str>) -> bool {
+        if self.app_lock.is_locked()
+            || (self.settings.chat_lock_code_hash.is_some()
+                && !self.settings.verifies_chat_lock_code(current.trim()))
+        {
+            return false;
+        }
+        self.save_chat_lock_code(code);
+        true
+    }
+
+    fn save_chat_lock_code(&mut self, code: Option<&str>) {
+        self.settings.set_chat_lock_code(code);
+        self.close_locked_folder();
+        self.search.clear();
+        self.search_hits.clear();
+        self.mark_settings_dirty();
     }
 
     fn enter_locked_folder(&mut self) {
@@ -7206,14 +7384,21 @@ impl App {
     /// Whether the info panel is on screen: it sits beside the open chat and
     /// only the chat view shows it.
     pub fn info_visible(&self) -> bool {
-        self.info.is_some() && self.chat_view() && self.open_chat.is_some()
+        self.info
+            .as_ref()
+            .is_some_and(|info| !self.chat_hidden_by_lock(&info.chat))
+            && self.chat_view()
+            && self
+                .open_chat
+                .as_ref()
+                .is_some_and(|chat| !self.chat_hidden_by_lock(chat))
     }
 
     /// Opens the info panel on a chat's overview, in the search pane's
     /// place. The listing is asked for once per chat shown; opening the
     /// same chat again only returns to the overview.
     fn open_info(&mut self, chat: ChatId) {
-        if self.open_chat.is_none() || !self.chat_view() {
+        if self.open_chat.is_none() || !self.chat_view() || self.chat_hidden_by_lock(&chat) {
             return;
         }
         self.close_chat_search();
@@ -7348,13 +7533,12 @@ impl App {
         }
     }
 
-    /// Whether the panel may list its chat's media: a locked chat's stays
-    /// in the locked folder, so a member's panel opened from an unlocked
-    /// group shows who they are and nothing shared with them.
+    /// Whether the panel may list its chat's media, including a late reply
+    /// to a request made before a chat was locked.
     pub fn info_media_allowed(&self) -> bool {
-        self.info.as_ref().is_some_and(|info| {
-            !self.chat(&info.chat).is_some_and(|chat| chat.locked) || self.locked_folder_open()
-        })
+        self.info
+            .as_ref()
+            .is_some_and(|info| !self.chat_hidden_by_lock(&info.chat))
     }
 
     fn request_info_media(&mut self) {
@@ -7529,11 +7713,36 @@ impl App {
             self.leave_chat(id);
             return;
         }
+        if self.image_preview.as_ref().map(PreviewState::chat) == Some(id) {
+            self.image_preview = None;
+            self.viewer_media.clear();
+            self.viewer_media_chat = None;
+            self.viewer_media_state.clear();
+        }
+        if self.video_chat.as_deref() == Some(id) {
+            self.video.stop();
+            self.video_chat = None;
+            self.video_wanted = None;
+        }
+        if self.voice_chat.as_deref() == Some(id) {
+            self.player.stop();
+            self.voice_chat = None;
+            self.voice_wanted = None;
+        }
         if self.open_chat.as_deref() == Some(id) {
+            self.sticker_view = None;
+            self.announcer.forget_private();
+            self.copy_rows
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             self.end_edit();
             self.save_attachment_draft(id);
         }
-        if self.open_chat.as_deref() == Some(id) && self.composer.is_empty() {
+        if self.open_chat.as_deref() == Some(id)
+            && self.composer.is_empty()
+            && self.chat(id).is_some()
+        {
             self.store_draft(id, "");
         }
         if self.open_chat.as_deref() == Some(id)
@@ -8230,7 +8439,7 @@ impl App {
         }
         // Notifications and stale actions must not open a locked chat from
         // outside the authenticated folder.
-        if self.chat(&id).is_some_and(|chat| chat.locked) && !self.locked_folder_open() {
+        if self.chat_hidden_by_lock(&id) {
             return;
         }
         if self.locked_folder && self.chat(&id).is_some_and(|chat| !chat.locked) {
@@ -9633,6 +9842,9 @@ impl App {
                 if page != Page::Settings && !self.app_lock.checking() {
                     self.app_lock.form = None;
                 }
+                if self.page == Page::Settings && page != Page::Settings {
+                    self.clear_chat_lock_entry();
+                }
                 if matches!(self.dialog, Some(Dialog::NewContact)) {
                     self.cancel_contact_dialog_request();
                 }
@@ -9642,6 +9854,9 @@ impl App {
                     self.open_message_menu = None;
                 }
                 self.page = page;
+                if !opens_chats {
+                    self.hide_private_call();
+                }
                 self.dialog = None;
                 self.emoji_start = None;
                 self.mention_start = None;
@@ -9691,6 +9906,9 @@ impl App {
             | Action::ReturnToCall
             | Action::ToggleCallFullscreen => {}
             Action::PickCall { chat, message } => {
+                if self.chat_hidden_by_lock(&chat) {
+                    return;
+                }
                 self.new_call = false;
                 self.picked_call = Some((chat.clone(), message.clone()));
                 if self.chat(&chat).is_some() {
@@ -9802,6 +10020,11 @@ impl App {
                 name,
                 dismiss_dialog,
             } => {
+                if self.chat_known_locked(&id)
+                    && (self.chat_hidden_by_lock(&id) || self.chat(&id).is_none())
+                {
+                    return;
+                }
                 if self.chat(&id).is_none() {
                     self.chats.push(Chat::new(id.clone(), name.clone()));
                     self.backend.send(Command::EnsureChat {
@@ -9856,7 +10079,7 @@ impl App {
             }
             Action::OpenMessage { chat, message } => {
                 // A stored cross-chat quote may outlive its locally deleted source.
-                if self.chat(&chat).is_none() {
+                if self.chat(&chat).is_none() || self.chat_hidden_by_lock(&chat) {
                     return;
                 }
                 // A result picked in the search pane keeps the keyboard in
@@ -10140,6 +10363,9 @@ impl App {
                 message,
                 card,
             } => {
+                if self.chat_hidden_by_lock(&chat) {
+                    return;
+                }
                 if crate::image_preview::can_view(&path) && path.is_file() {
                     self.open_viewer(
                         PreviewState::new(Some(path), chat, message).with_card(card),
@@ -10240,7 +10466,11 @@ impl App {
                 self.refocus_composer(ctx);
             }
             Action::ViewImage { message, card } => {
-                if self.image_preview.is_none() {
+                if self
+                    .image_preview
+                    .as_ref()
+                    .is_none_or(|preview| self.chat_hidden_by_lock(preview.chat()))
+                {
                     return;
                 }
                 let Some(item) = self
@@ -11065,16 +11295,7 @@ impl App {
                 }
                 self.backend.send(Command::SetMuted(chat, until));
             }
-            Action::SetLocked(chat, locked) => {
-                if let Some(known) = self.chat_mut(&chat) {
-                    known.locked = locked;
-                }
-                // Locking the open chat closes it, as the phone does.
-                if locked && self.open_chat.as_deref() == Some(chat.as_str()) {
-                    self.hide_locked_chat(&chat);
-                }
-                self.backend.send(Command::SetLocked(chat, locked));
-            }
+            Action::SetLocked(_, _) | Action::SetFavorite(_, _) => {}
             Action::TogglePicker(tab) => {
                 self.composer_tools_open = false;
                 self.emoji_start = None;
@@ -11564,15 +11785,10 @@ impl App {
                     });
                 }
             }
-            Action::SetFavorite(chat, favorite) => {
-                if let Some(known) = self.chat_mut(&chat) {
-                    known.favorite = favorite;
-                    // A new favorite joins the end until the archive numbers it.
-                    known.favorite_position = u32::MAX;
-                }
-                self.backend.send(Command::SetFavorite(chat, favorite));
-            }
             Action::ShowDialog(dialog) => {
+                if !self.dialog_allowed(&dialog) {
+                    return;
+                }
                 self.cancel_contact_dialog_request();
                 self.clear_chat_lock_entry();
                 if dialog == Dialog::BlockedContacts {
@@ -11875,11 +12091,26 @@ impl App {
                 community,
                 subgroup,
             } => {
-                if self.is_connected() && self.joining_subgroups.insert(subgroup.clone()) {
-                    self.backend.send(Command::JoinCommunitySubgroup {
-                        community,
-                        subgroup,
-                    });
+                let Some(group) = self
+                    .community(&community)
+                    .and_then(|community| {
+                        community.subgroups.iter().find(|group| group.id == subgroup)
+                    })
+                    .filter(|_| !self.chat_known_locked(&subgroup))
+                else {
+                    return;
+                };
+                if self
+                    .chat(&subgroup)
+                    .is_some_and(|chat| chat.is_group() && !chat.left && !chat.locked)
+                {
+                    self.apply(Action::OpenChat(subgroup), ctx);
+                } else if !group.is_hidden_group {
+                    // The preview can browse subgroups, but joining and any
+                    // required approval must happen in WhatsApp on the phone.
+                    self.toast(
+                        crate::i18n::gettext(self.locale, "Open WhatsApp on your phone").into_owned(),
+                    );
                 }
             }
             Action::SetChatLabels { chat, labels } => {
@@ -12334,11 +12565,9 @@ impl App {
                 self.search_hits.clear();
             }
             Action::SetChatLockCode(code) => {
-                self.settings.set_chat_lock_code(code.as_deref());
-                self.close_locked_folder();
-                self.search.clear();
-                self.search_hits.clear();
-                self.mark_settings_dirty();
+                if self.chat_lock_authenticated() {
+                    self.save_chat_lock_code(code.as_deref());
+                }
             }
             Action::SettingsChanged => self.mark_settings_dirty(),
             Action::SetAccountPrivacy { kind, choice } => {
@@ -12541,34 +12770,31 @@ impl App {
                 }
             }
             Action::SetProxy(value) => {
-                let value = value.trim().to_owned();
-                if value == self.settings.proxy {
+                if !value.is_empty() {
+                    self.toast_error(crate::i18n::gettext(
+                        self.locale,
+                        "This preview cannot use a WhatsApp proxy.",
+                    ));
                     return;
                 }
-                if !value.is_empty() {
-                    let refused = match crate::proxy::Proxy::parse(&value) {
-                        Ok(proxy) if proxy.carries_downloads() => None,
-                        Ok(_) => Some(
-                            crate::i18n::gettext(
-                                self.locale,
-                                "This proxy address can't be used for downloads. Check the user name and password.",
-                            )
-                            .into_owned(),
-                        ),
-                        Err(error) => Some(error),
-                    };
-                    if let Some(error) = refused {
-                        self.toast_error(error);
-                        return;
+                if self.settings.proxy.is_empty() {
+                    return;
+                }
+                self.settings.proxy.clear();
+                self.settings.remembered_call_proxy = None;
+                self.call_proxy_asked = None;
+                self.mark_settings_dirty();
+                let message = crate::i18n::gettext(
+                    self.locale,
+                    "Saved proxy cleared. Remove any proxy environment settings and restart this preview to connect directly.",
+                )
+                .into_owned();
+                if self.preview_proxy_startup_blocked {
+                    for account in &mut self.accounts {
+                        account.link = LinkStatus::Failed(message.clone());
                     }
                 }
-                self.settings.proxy = value.clone();
-                self.mark_settings_dirty();
-                crate::proxy::configure(&value);
-                self.clear_stale_call_proxy();
-                for account in &self.accounts {
-                    account.backend.send(Command::SetProxy(value.clone()));
-                }
+                self.toast(message);
             }
             Action::SetPreferredDevice(kind, device) => {
                 if self.settings.devices.get(kind) == device.as_deref() {
@@ -13538,6 +13764,7 @@ impl App {
     fn replay_deferred(&mut self, request: crate::app_lock::Deferred, here: &AccountId) {
         use crate::app_lock::Deferred;
         let account = match &request {
+            Deferred::Message(target) if self.notification_chat_locked(target) => return,
             Deferred::Message(target) => target.account.clone(),
             Deferred::Chat(_) | Deferred::Invite(_) => here.clone(),
         };
@@ -13829,6 +14056,9 @@ impl App {
     /// around it, so stepping through the chat's photos and clips works from
     /// the first frame.
     fn open_viewer(&mut self, preview: PreviewState, ctx: &egui::Context) {
+        if self.chat_hidden_by_lock(preview.chat()) {
+            return;
+        }
         // The viewer takes the screen: a clip playing in the chat behind it
         // would keep its sound over whatever opens here.
         if self.video.message() != Some(preview.message()) {
@@ -19977,21 +20207,87 @@ mod tests {
         );
     }
 
-    /// A saved address that downloads cannot use would leave the connection
-    /// proxied while media went direct, so it is refused like a parse error.
     #[test]
-    fn a_proxy_downloads_cannot_use_is_not_saved() {
-        let mut app = app();
-        app.apply(
-            Action::SetProxy("socks5h://aladdin:s3cret%FF@127.0.0.1:9050".into()),
-            &egui::Context::default(),
-        );
-        assert!(app.settings.proxy.is_empty(), "the value is not saved");
-        assert!(
-            app.toasts.iter().any(|toast| toast.kind == ToastKind::Error
-                && toast.message.contains("can't be used for downloads")),
-            "the window says why"
-        );
+    fn preview_rejects_new_proxies_without_changing_settings_or_notifying_workers() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = two_accounts(root.path());
+        let ctx = egui::Context::default();
+        app.locale = Locale::English;
+        for old in ["", "http://127.0.0.1:8080"] {
+            app.settings.proxy = old.into();
+            app.settings_dirty = false;
+            app.toasts.clear();
+            app.apply(
+                Action::SetProxy("socks5h://user:fake-password@127.0.0.1:9050".into()),
+                &ctx,
+            );
+            assert_eq!(app.settings.proxy, old);
+            assert!(!app.settings_dirty);
+            assert!(commands.try_recv().is_err());
+            assert_eq!(app.toasts.len(), 1);
+            assert_eq!(app.toasts[0].kind, ToastKind::Error);
+            assert_eq!(
+                app.toasts[0].message,
+                "This preview cannot use a WhatsApp proxy."
+            );
+        }
+    }
+
+    #[test]
+    fn preview_cancels_every_startup_permit_for_a_saved_or_environment_proxy() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for (saved, environment) in [("invalid saved proxy", false), ("", true)] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut app, _) = two_accounts(root.path());
+            let mut permits = Vec::new();
+            app.settings.proxy = saved.into();
+            for account in &mut app.accounts {
+                let (backend, permit) = Backend::detached_with_startup();
+                account.backend = backend;
+                permits.push(permit);
+            }
+            app.block_preview_proxy_startup(environment);
+            assert_eq!(app.settings.proxy, saved);
+            for account in &mut app.accounts {
+                assert!(account.backend.take_startup().is_none());
+                assert!(account.backend.is_offline());
+                assert!(matches!(account.link, LinkStatus::Failed(_)));
+            }
+            app.start_hidden();
+            for permit in &mut permits {
+                assert_eq!(permit.try_recv(), Err(TryRecvError::Closed));
+            }
+        }
+    }
+
+    #[test]
+    fn explicitly_clearing_a_saved_proxy_persists_without_starting_traffic() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let root = tempfile::tempdir().unwrap();
+        let (backend, mut permit) = Backend::detached_with_startup();
+        let settings = Settings {
+            proxy: "http://127.0.0.1:8080".into(),
+            remembered_call_proxy: Some([42; 32]),
+            ..Settings::default()
+        };
+        let dirs = AppDirs::under(root.path());
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        settings.save(&dirs.settings_file()).unwrap();
+        let mut app = App::with_backend(dirs, settings, backend, Waker::default());
+        app.block_preview_proxy_startup(false);
+        app.apply(Action::SetProxy(String::new()), &egui::Context::default());
+        assert!(app.settings_dirty);
+        app.save_settings();
+        assert!(app.files.flush(Duration::from_secs(10)));
+        let (saved, loaded) = Settings::load_checked(&app.dirs.settings_file());
+        assert!(loaded);
+        assert!(saved.proxy.is_empty());
+        assert!(saved.remembered_call_proxy.is_none());
+        app.start_hidden();
+        assert!(app.backend.is_offline());
+        assert_eq!(permit.try_recv(), Err(TryRecvError::Closed));
     }
 
     /// The worker's own words, its file dialog titles and failure texts,
@@ -23735,6 +24031,7 @@ mod tests {
             backend,
             Waker::default(),
         );
+        app.block_preview_proxy_startup(false);
         assert!(started.try_recv().is_err(), "nothing starts before asked");
         app.start_hidden();
         assert!(app.hide_intent);
@@ -26820,6 +27117,46 @@ mod tests {
 
         assert_eq!(app.open_chat, None);
         assert_eq!(app.scroll_anchor, None);
+    }
+
+    #[test]
+    fn a_late_lock_withdraws_queued_notifications_even_with_the_folder_open() {
+        let mut app = app();
+        let id = "1@s.whatsapp.net";
+        let now = Instant::now();
+        app.chats.push(Chat::new(id.into(), "Fixture".into()));
+        app.chats[0].unread = 1;
+        app.account_mut().settings.notifications = true;
+        app.queue_notification(id, &message(id, "secret", crate::util::now()), now);
+        assert_eq!(app.pending_notifications.len(), 1);
+        app.settings.set_chat_lock_code(Some("fixture-code"));
+        app.enter_locked_folder();
+        let mut locked = app.chats[0].clone();
+        locked.locked = true;
+        app.handle_chat_updated(locked, true);
+        assert!(app.pending_notifications.is_empty());
+        app.flush_pending_notifications(now + READ_SYNC_GRACE);
+        assert!(app.notifications.shown.is_empty());
+        app.close_locked_folder();
+        app.apply_backend_event(Event::ChatRemoved { chat: id.into() }, true);
+        app.apply_backend_event(
+            Event::StarredList(vec![crate::archive::Starred {
+                message: message(id, "secret", 1),
+                starred_at: 1,
+            }]),
+            true,
+        );
+        assert!(
+            app.starred.is_empty(),
+            "a late list cannot reopen a removed locked chat"
+        );
+        assert!(
+            app.notification_chat_locked(&crate::notify::NotificationTarget {
+                account: app.account().id.clone(),
+                chat: id.into(),
+                message: Some("secret".into()),
+            })
+        );
     }
 
     #[test]
@@ -30411,7 +30748,7 @@ mod tests {
         let mut unlocked = app.chat(group).unwrap().clone();
         unlocked.locked = false;
         app.handle_chat_updated(unlocked, true);
-        assert!(app.reply_preview(&target, sender).is_some());
+        assert!(app.reply_preview(&target, sender).is_none());
     }
 
     /// Every send preserves hidden private quotes and drafts until their source is authorized.
@@ -31463,10 +31800,9 @@ mod tests {
         assert!(app.info.is_none(), "unlinking closes the panel");
     }
 
-    /// A locked chat's media stays private: a member's panel opened from an
-    /// unlocked group shows who they are, not what was shared with them.
+    /// A locked member's chat does not open through an unlocked group's panel.
     #[test]
-    fn a_locked_members_media_stays_out_of_the_panel() {
+    fn a_locked_members_conversation_stays_out_of_an_unlocked_groups_panel() {
         let mut app = app();
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
@@ -31481,8 +31817,8 @@ mod tests {
         app.chats.push(private);
         app.apply(Action::OpenChat(group.into()), &ctx);
         app.apply(Action::OpenInfo(mira.into()), &ctx);
-        assert!(app.info.is_some(), "the identity still shows");
-        assert!(!app.info_media_allowed(), "the media section does not");
+        assert!(app.info.is_none(), "the private chat's panel is not opened");
+        assert!(!app.info_media_allowed());
         assert!(media_requests(&mut commands).is_empty(), "nothing is asked");
         assert!(!app.info_media_pending);
         // A change in that chat does not ask either.
@@ -32334,11 +32670,9 @@ mod tests {
         assert!(app.info_media.is_none());
     }
 
-    /// A locked member's panel opened before authentication asks for its
-    /// listing once the locked folder opens, or once the chat is unlocked;
-    /// opening the same panel again asks only while nothing is loaded.
+    /// A locked member's panel opens only from the authenticated folder.
     #[test]
-    fn a_locked_members_listing_loads_once_the_way_is_open() {
+    fn a_locked_members_panel_is_not_opened_or_queued_before_authentication() {
         let mut app = app();
         let (backend, mut commands, events) = Backend::recording_with_events();
         app.backend = backend;
@@ -32355,10 +32689,16 @@ mod tests {
         app.apply(Action::OpenChat(group.into()), &ctx);
         app.apply(Action::OpenInfo(mira.into()), &ctx);
         assert!(
+            app.info.is_none(),
+            "the overview can disclose the locked chat too"
+        );
+        assert!(
             media_requests(&mut commands).is_empty(),
             "locked: not asked"
         );
         app.enter_locked_folder();
+        assert!(media_requests(&mut commands).is_empty(), "no stale request");
+        app.apply(Action::OpenInfo(mira.into()), &ctx);
         let asked = media_requests(&mut commands);
         assert_eq!(asked.len(), 1, "authentication asks once");
         assert!(app.info_media_pending);
@@ -32371,24 +32711,10 @@ mod tests {
             media_requests(&mut commands).is_empty(),
             "reopening with a listing loaded asks nothing"
         );
-        // Opened again with nothing loaded: the chat was unlocked meanwhile.
         app.close_locked_folder();
         assert!(app.info.is_none());
-        app.chat_mut(mira).expect("chat").locked = true;
         app.apply(Action::OpenInfo(mira.into()), &ctx);
         assert!(media_requests(&mut commands).is_empty());
-        app.chat_mut(mira).expect("chat").locked = false;
-        app.apply(Action::OpenInfo(mira.into()), &ctx);
-        assert_eq!(
-            media_requests(&mut commands).len(),
-            1,
-            "reopening with nothing loaded asks once"
-        );
-        // The phone unlocking the chat opens the way too.
-        app.apply(Action::CloseInfo, &ctx);
-        app.chat_mut(mira).expect("chat").locked = true;
-        app.apply(Action::OpenInfo(mira.into()), &ctx);
-        media_requests(&mut commands);
         let mut unlocked = app.chats.clone();
         unlocked
             .iter_mut()
@@ -32397,17 +32723,13 @@ mod tests {
             .locked = false;
         events.send(Event::Chats(unlocked)).unwrap();
         app.handle_events();
-        assert_eq!(
-            media_requests(&mut commands).len(),
-            1,
-            "an unlocked chat is listed"
-        );
+        assert!(app.chat(mira).unwrap().locked);
+        assert!(app.info.is_none());
+        assert!(media_requests(&mut commands).is_empty());
     }
 
-    /// The phone unlocking one chat arrives as that chat's update, not as
-    /// a new chat list; a panel waiting for it asks once and shows the answer.
     #[test]
-    fn a_chat_the_phone_unlocks_alone_is_listed_in_its_waiting_panel() {
+    fn a_chat_update_does_not_treat_an_unverified_false_as_an_unlock() {
         let mut app = app();
         let (backend, mut commands, events) = Backend::recording_with_events();
         app.backend = backend;
@@ -32431,17 +32753,10 @@ mod tests {
         unlocked.locked = false;
         events.send(Event::ChatUpdated(Box::new(unlocked))).unwrap();
         app.handle_events();
-        let asked = media_requests(&mut commands);
-        assert_eq!(asked.len(), 1, "the unlocked chat is asked for once");
-        events
-            .send(media_listing(asked[0].1, mira, &["theirs"]))
-            .unwrap();
-        app.handle_events();
-        assert_eq!(
-            app.info_media.as_ref().map(|media| media.chat.as_str()),
-            Some(mira),
-            "and its answer is shown"
-        );
+        app.apply(Action::OpenInfo(mira.into()), &ctx);
+        assert!(app.chat(mira).unwrap().locked);
+        assert!(app.info.is_none() && app.info_media.is_none());
+        assert!(media_requests(&mut commands).is_empty());
     }
 
     /// Switching the panel to another chat invalidates the request still
@@ -32468,7 +32783,13 @@ mod tests {
         let groups = media_requests(&mut commands);
         assert_eq!(groups.len(), 1);
         app.apply(Action::OpenInfo(mira.into()), &ctx);
-        assert!(!app.info_media_pending, "nothing is due for the member");
+        assert_eq!(app.info.as_ref().map(|info| info.chat.as_str()), Some(group));
+        assert!(media_requests(&mut commands).is_empty());
+        app.enter_locked_folder();
+        assert!(media_requests(&mut commands).is_empty(), "no queued member request");
+        app.apply(Action::OpenInfo(mira.into()), &ctx);
+        let members = media_requests(&mut commands);
+        assert_eq!(members.len(), 1, "explicit authenticated open requests the member once");
         events
             .send(media_listing(groups[0].1, group, &["group-photo"]))
             .unwrap();
@@ -32477,10 +32798,7 @@ mod tests {
             app.info_media.is_none(),
             "the group's late answer is refused"
         );
-        assert!(!app.info_media_pending);
-        app.enter_locked_folder();
-        let members = media_requests(&mut commands);
-        assert_eq!(members.len(), 1, "authentication asks for the member once");
+        assert!(app.info_media_pending, "the member request is still outstanding");
         events
             .send(media_listing(members[0].1, mira, &["theirs"]))
             .unwrap();
@@ -33655,7 +33973,9 @@ mod tests {
         assert!(app.dialog.is_none());
         app.apply(Action::MessageYourself, &ctx);
         assert_eq!(app.chats.len(), 1);
-        app.apply(Action::SetLocked(app.me.clone().unwrap(), true), &ctx);
+        let mut locked = app.chat(app.me.as_deref().unwrap()).unwrap().clone();
+        locked.locked = true;
+        app.handle_chat_updated(locked, true);
         app.apply(Action::MessageYourself, &ctx);
         assert!(app.open_chat.is_none());
         assert_eq!(app.dialog, Some(Dialog::UnlockLockedChats));
@@ -33713,6 +34033,20 @@ mod tests {
             assert!(app.open_chat.is_none(), "{exit}");
             assert!(app.search.is_empty(), "{exit}");
         }
+    }
+
+    #[test]
+    fn settings_cannot_overwrite_or_clear_an_existing_code_without_authentication() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.settings.set_chat_lock_code(Some("original-code"));
+        app.apply(Action::SetChatLockCode(None), &ctx);
+        assert!(!app.change_chat_lock_code("", Some("replacement")));
+        assert!(!app.change_chat_lock_code("wrong-code", None));
+        assert!(app.settings.verifies_chat_lock_code("original-code"));
+        assert!(app.change_chat_lock_code("original-code", Some("replacement")));
+        assert!(app.settings.verifies_chat_lock_code("replacement"));
+        assert!(!app.locked_folder_open());
     }
 
     #[test]
@@ -33785,15 +34119,53 @@ mod tests {
     }
 
     #[test]
-    fn locking_the_open_chat_closes_it() {
+    fn unsupported_chat_mutations_leave_state_and_backend_untouched() {
         let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
         let id: ChatId = "2@s.whatsapp.net".into();
         app.chats = vec![Chat::new(id.clone(), "Bob".into())];
-        app.open_chat = Some(id.clone());
-        app.locked_folder = true;
-        app.apply(Action::SetLocked(id, true), &egui::Context::default());
-        assert!(app.open_chat.is_none());
+        let ctx = egui::Context::default();
+        app.apply(Action::SetLocked(id.clone(), true), &ctx);
+        app.apply(Action::SetFavorite(id.clone(), true), &ctx);
+        assert!(!app.chats[0].locked);
+        assert!(!app.chats[0].favorite);
+        app.chats[0].locked = true;
+        app.apply(Action::SetLocked(id, false), &ctx);
         assert!(app.chats[0].locked);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_preview_and_poll_actions_do_not_open_a_locked_chat_outside_its_folder() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let chat = "2@s.whatsapp.net".to_owned();
+        let mut locked = Chat::new(chat.clone(), "Fixture".into());
+        locked.locked = true;
+        app.chats.push(locked);
+        app.apply(
+            Action::PreviewImage {
+                path: PathBuf::from("private-fixture.pdf"),
+                chat: chat.clone(),
+                message: "secret".into(),
+                card: None,
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::ShowDialog(Dialog::PollResults {
+                chat,
+                message: "secret".into(),
+            }),
+            &ctx,
+        );
+        assert!(app.image_preview.is_none() && app.dialog.is_none());
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::OpenFile(_)))
+        );
     }
 
     #[test]
@@ -34665,6 +35037,77 @@ mod tests {
         assert_eq!(app.display_name("42@lid"), "+1 555 123 4567");
         app.chats.push(Chat::new("43@lid".into(), "43".into()));
         assert_eq!(app.display_name("43@lid"), "Unknown");
+    }
+
+    #[test]
+    fn community_selection_guides_nonmembers_to_the_phone_without_joining() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        app.backend.record_demo_commands();
+        app.link = LinkStatus::Connected;
+        app.locale = Locale::Spanish;
+        app.page = Page::Communities;
+        let ctx = egui::Context::default();
+        let community = "1001@g.us";
+        let announce = "1002@g.us";
+        let unjoined = "1003@g.us";
+        let hidden = "1004@g.us";
+        let locked = "1005@g.us";
+        let discoverable = "1006@g.us";
+        app.communities = vec![crate::model::CommunityInfo {
+            id: community.into(),
+            subgroups: [
+                (announce, false),
+                (unjoined, false),
+                (hidden, true),
+                (locked, false),
+                (discoverable, false),
+            ]
+            .into_iter()
+            .map(|(id, is_hidden_group)| crate::model::CommunitySubgroup {
+                id: id.into(),
+                is_hidden_group,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        }];
+        let mut announcements = Chat::new(announce.into(), "Announcements".into());
+        announcements.is_default_sub_group = true;
+        announcements.read_only = true;
+        let mut former = Chat::new(unjoined.into(), "Former group".into());
+        former.left = true;
+        let mut locked_group = Chat::new(locked.into(), "Locked group".into());
+        locked_group.locked = true;
+        app.chats = vec![announcements, former, locked_group];
+        let select = |subgroup: &str| Action::JoinCommunitySubgroup {
+            community: community.into(),
+            subgroup: subgroup.into(),
+        };
+
+        for subgroup in [unjoined, discoverable] {
+            app.toasts.clear();
+            app.apply(select(subgroup), &ctx);
+            assert!(app.open_chat.is_none());
+            assert!(app.backend.take_demo_commands().is_empty());
+            assert!(app.joining_subgroups.is_empty());
+            assert_eq!(app.toasts.len(), 1);
+            assert_eq!(app.toasts[0].message, "Abrir WhatsApp en tu teléfono");
+            assert_eq!(app.toasts[0].kind, ToastKind::Info);
+        }
+
+        app.apply(select(hidden), &ctx);
+        app.apply(select(locked), &ctx);
+        app.apply(select("1007@g.us"), &ctx);
+        assert_eq!(app.toasts.len(), 1, "private or unrelated groups stay silent");
+        assert!(app.open_chat.is_none());
+
+        app.apply(select(announce), &ctx);
+        assert_eq!(app.open_chat.as_deref(), Some(announce));
+        assert_eq!(app.page, Page::Communities);
+        assert!(app.backend.take_demo_commands().iter().all(|command| {
+            !matches!(command, Command::JoinCommunitySubgroup { .. })
+        }));
     }
 
     #[test]

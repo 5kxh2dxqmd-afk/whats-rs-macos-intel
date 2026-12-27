@@ -1,7 +1,5 @@
 use super::*;
-use crate::model::{Content, MentionRef, Message, PinDuration};
-
-const LEGACY_PIN_DURATION: PinDuration = PinDuration::Days30;
+use crate::model::{Content, Message, PinDuration};
 const STARRED_LIMIT: usize = 200;
 
 pub(super) enum Pending {
@@ -330,44 +328,16 @@ fn pins(archive: &Archive, chat: &str, at: i64) -> crate::archive::Result<Event>
     })
 }
 
-fn pin_duration(seconds: i64) -> Option<PinDuration> {
+pub(super) fn pin_duration(seconds: i64) -> Option<PinDuration> {
     PinDuration::ALL
         .into_iter()
         .find(|duration| duration.secs() == seconds)
 }
 
-fn persist_pin(
-    archive: &Archive,
-    chat: &str,
-    id: &str,
-    pinned: bool,
-    value: &Value,
-    now: i64,
-) -> crate::archive::Result<()> {
-    let pinned_at = value["pinnedAt"].as_i64().filter(|&at| at > 0);
-    let at = pinned_at.unwrap_or(now);
-    if !pinned {
-        archive.unpin(chat, id, at)?;
-        return Ok(());
-    }
-    let duration = value["pinDuration"].as_i64().and_then(pin_duration);
-    if duration.is_none()
-        && archive
-            .chat_pins(chat, at)?
-            .iter()
-            .any(|pin| pin.id == id && pinned_at.is_none_or(|at| at == pin.pinned_at))
-    {
-        // A legacy/timing-less echo must not extend an already recorded pin.
-        return Ok(());
-    }
-    let seconds = duration.unwrap_or(LEGACY_PIN_DURATION).secs();
-    archive.pin(chat, id, at, at.saturating_add(seconds))?;
-    Ok(())
-}
-
 /// Keep the last edit or revoke even if a later history frame brings the
-/// original body again.
+/// original body again. Keep previously backfilled forwarding status too.
 pub(super) fn preserve_body(message: &mut Message, existing: &Message) {
+    message.forwarded |= existing.forwarded;
     if existing.edited || matches!(existing.content, Content::Revoked) {
         message.content = existing.content.clone();
         message.edited = existing.edited;
@@ -376,139 +346,20 @@ pub(super) fn preserve_body(message: &mut Message, existing: &Message) {
     }
 }
 
-/// Applies action frames in the parent's durable bridge batch.
-pub(super) fn persist(
-    archive: &Archive,
-    value: &Value,
-) -> crate::archive::Result<Option<Vec<Event>>> {
-    let kind = value["event"].as_str();
-    if matches!(kind, Some("messages" | "forwarded")) {
-        for row in value["messages"].as_array().into_iter().flatten() {
-            let forward_score = row["forwarded"].as_u64().or_else(|| row["count"].as_u64());
-            if forward_score.is_some_and(|count| count >= 5)
-                && let (Some(chat), Some(id)) = (row["chat"].as_str(), row["id"].as_str())
-            {
-                archive.set_meta(&forwarding_key(chat, id), "1")?;
-            }
-        }
-        if kind == Some("messages") {
-            return Ok(None);
-        }
-        return Ok(Some(Vec::new()));
-    }
-    if !matches!(kind, Some("edit" | "reaction" | "mark" | "delete")) {
-        return Ok(None);
-    }
-    let mut events = Vec::new();
-    let (Some(chat), Some(id)) = (value["chat"].as_str(), value["id"].as_str()) else {
-        return Ok(Some(events));
+/// Keeps the exact forwarding-limit flag independently of the message's UI label.
+pub(super) fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<()> {
+    let score = match value["event"].as_str() {
+        Some("messages") => "forwarded",
+        Some("forwarded") => "count",
+        _ => return Ok(()),
     };
-    let at = now();
-    match kind {
-        Some("edit") => {
-            if let (Some(text), Some(message)) =
-                (value["text"].as_str(), archive.message(chat, id)?)
-            {
-                let mentions = if let Some(rows) = value["mentions"].as_array() {
-                    rows.iter()
-                        .filter_map(|row| {
-                            Some(MentionRef {
-                                id: string(&row["id"])?,
-                                user: string(&row["user"])?,
-                            })
-                        })
-                        .collect()
-                } else {
-                    message.mentions
-                };
-                if archive.set_edited_content(chat, id, &Content::text(text), &mentions)? {
-                    message_changed(archive, chat, id, at, &mut events)?;
-                }
-            }
+    for row in value["messages"].as_array().into_iter().flatten() {
+        if row[score].as_u64().is_some_and(|count| count >= 5)
+            && let (Some(chat), Some(id)) = (row["chat"].as_str(), row["id"].as_str())
+        {
+            archive.set_meta(&forwarding_key(chat, id), "1")?;
         }
-        Some("reaction") => {
-            if let (Some(sender), Some(emoji), Some(message)) = (
-                value["sender"].as_str().filter(|sender| !sender.is_empty()),
-                value["emoji"].as_str(),
-                archive.message(chat, id)?,
-            ) && !matches!(message.content, Content::Revoked)
-            {
-                let me = archive.meta(ACCOUNT_KEY)?;
-                if let Some(message) =
-                    archive.set_reaction(chat, id, sender, me.as_deref() == Some(sender), emoji)?
-                {
-                    events.push(Event::MessageUpdated(Box::new(message)));
-                }
-            }
-        }
-        Some("delete") => {
-            if archive.set_content(chat, id, &Content::Revoked, false)? {
-                archive.unstar(chat, id, at)?;
-                message_changed(archive, chat, id, at, &mut events)?;
-            } else {
-                // An original arriving after its revoke must not reappear.
-                archive.delete_message(chat, id)?;
-            }
-        }
-        Some("mark") if value["gone"].as_bool() == Some(true) => {
-            archive.delete_message(chat, id)?;
-            events.push(Event::MessageDeleted {
-                chat: chat.to_owned(),
-                id: id.to_owned(),
-            });
-            chat_changed(archive, chat, &mut events)?;
-            events.push(pins(archive, chat, at)?);
-        }
-        Some("mark") => {
-            if let Some(starred) = value["starred"].as_bool()
-                && (!starred
-                    || (!archive.message_removed(chat, id)?
-                        && !archive
-                            .message(chat, id)?
-                            .is_some_and(|message| matches!(message.content, Content::Revoked))))
-            {
-                archive.set_star(chat, id, starred, at, false)?;
-                events.push(Event::StarChanged {
-                    chat: chat.to_owned(),
-                    message: id.to_owned(),
-                    starred,
-                    local: false,
-                });
-            }
-            if let Some(pinned) = value["pinned"].as_bool() {
-                persist_pin(archive, chat, id, pinned, value, at)?;
-                events.push(pins(archive, chat, at)?);
-            }
-        }
-        _ => {}
     }
-    Ok(Some(events))
-}
-
-fn message_changed(
-    archive: &Archive,
-    chat: &str,
-    id: &str,
-    at: i64,
-    events: &mut Vec<Event>,
-) -> crate::archive::Result<()> {
-    if let Some(message) = archive.message(chat, id)? {
-        events.push(Event::MessageUpdated(Box::new(message)));
-    }
-    chat_changed(archive, chat, events)?;
-    events.push(pins(archive, chat, at)?);
-    Ok(())
-}
-
-fn chat_changed(
-    archive: &Archive,
-    chat: &str,
-    events: &mut Vec<Event>,
-) -> crate::archive::Result<()> {
-    if let Some(row) = archive.chat(chat)? {
-        events.push(Event::ChatUpdated(Box::new(row)));
-    }
-    events.push(Event::ChatSharedChanged(chat.to_owned()));
     Ok(())
 }
 
@@ -539,7 +390,7 @@ mod tests {
     }
 
     fn apply(archive: &Archive, event: Value) -> Vec<Event> {
-        persist(archive, &event).unwrap().unwrap()
+        super::super::persist(archive, &event).unwrap()
     }
 
     #[test]
@@ -601,12 +452,12 @@ mod tests {
         let pinned = archive.chat_pins(CHAT, now()).unwrap();
         assert_eq!(
             pinned[0].expires_at - pinned[0].pinned_at,
-            LEGACY_PIN_DURATION.secs()
+            PinDuration::Days30.secs()
         );
 
         let events = apply(
             &archive,
-            json!({ "event": "delete", "chat": CHAT, "id": ID }),
+            json!({ "event": "delete", "chat": CHAT, "id": ID, "reason": "revoke" }),
         );
         assert!(events.iter().any(|event| matches!(
             event, Event::MessageUpdated(message) if matches!(message.content, Content::Revoked)
@@ -736,6 +587,7 @@ mod tests {
     #[test]
     fn forwarding_limits_use_bridge_forwarding_scores() {
         let archive = fixture();
+        let stale = archive.message(CHAT, ID).unwrap().unwrap();
         apply(
             &archive,
             json!({ "event": "forwarded", "messages": [
@@ -744,9 +596,43 @@ mod tests {
             ] }),
         );
         assert_eq!(forward_limit(&archive, CHAT, &[ID.into()]).unwrap(), 1);
+        let updated = archive.message(CHAT, ID).unwrap().unwrap();
+        assert!(updated.forwarded);
+        let mut replay = stale;
+        preserve_body(&mut replay, &updated);
+        assert!(replay.forwarded);
+
+        apply(
+            &archive,
+            json!({ "event": "messages", "origin": "history", "messages": [{
+                "chat": CHAT, "id": "history", "kind": "text", "text": "Forwarded",
+                "fromMe": false, "ts": 124, "status": 2, "forwarded": 5,
+            }] }),
+        );
+        assert_eq!(
+            forward_limit(&archive, CHAT, &["history".into()]).unwrap(),
+            1
+        );
         assert_eq!(
             forward_limit(&archive, CHAT, &["once".into()]).unwrap(),
             crate::model::forward_limit(false)
         );
+    }
+
+    #[test]
+    fn deletes_without_a_revoke_reason_remove_the_bubble() {
+        for mut frame in [
+            json!({ "event": "delete" }),
+            json!({ "event": "delete", "reason": "unknown" }),
+        ] {
+            let archive = fixture();
+            frame["chat"] = json!(CHAT);
+            frame["id"] = json!(ID);
+            let events = apply(&archive, frame);
+            assert!(events.iter().any(|event| matches!(
+                event, Event::MessageDeleted { id, .. } if id == ID
+            )));
+            assert!(archive.message(CHAT, ID).unwrap().is_none());
+        }
     }
 }

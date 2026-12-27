@@ -56,6 +56,7 @@ impl App {
             .as_ref()
             .is_some_and(|call| call.phase.is_live() && call.phase != CallPhase::Incoming)
             && !self.call_surface_hidden
+            && !self.call_is_private()
     }
 
     /// Whether this chat of the account on screen has the live call, which is
@@ -93,10 +94,7 @@ impl App {
         let Some(owner) = self.accounts.iter().find(|owner| &owner.id == account) else {
             return false;
         };
-        let locked = owner
-            .chats
-            .iter()
-            .any(|chat| chat.id == call.chat && chat.locked);
+        let locked = self.account_chat_known_locked(account, &call.chat);
         let on_screen = !self.events_hidden && owner.id == self.account().id;
         locked && !(on_screen && self.locked_folder_open())
     }
@@ -422,6 +420,9 @@ impl App {
 
     /// Places a call from the chat after any required proxy confirmation.
     fn place_call(&mut self, chat: ChatId, video: bool) {
+        if self.chat_hidden_by_lock(&chat) {
+            return;
+        }
         if self.blocklist.contains(&chat) {
             self.toast_error(crate::i18n::gettext(
                 self.locale,
@@ -580,7 +581,7 @@ impl App {
         let Some(call) = self.call.clone() else {
             return;
         };
-        if !self.account().settings.notifications {
+        if !self.account().settings.notifications || self.chat_known_locked(&call.chat) {
             return;
         }
         let now = crate::util::now();
@@ -651,7 +652,7 @@ impl App {
         let now = crate::util::now();
         let chat = self.chat(&update.chat);
         // A locked chat's call says nothing, as a ringing one does.
-        if chat.is_some_and(|chat| chat.locked) {
+        if self.chat_known_locked(&update.chat) {
             return;
         }
         let eligible = chat.is_none_or(|chat| call_notification_eligible(chat, now));
@@ -789,7 +790,7 @@ impl App {
                     video,
                     proxy,
                 };
-                if self.dialog.as_ref() != Some(&asked) {
+                if self.dialog.as_ref() != Some(&asked) || self.chat_hidden_by_lock(&chat) {
                     return None;
                 }
                 self.dialog = None;
@@ -820,6 +821,7 @@ impl App {
                 if let Some(call) = &self.call
                     && call.phase == CallPhase::Incoming
                     && self.call_answering != Some(call.generation)
+                    && !self.call_is_private()
                 {
                     let generation = call.generation;
                     let can_answer =

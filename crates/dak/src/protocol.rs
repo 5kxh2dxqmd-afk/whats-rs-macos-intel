@@ -1,6 +1,6 @@
 //! The Rust side of bridge/src/protocol.ts. Unknown fields are ignored and
 //! unknown events are skipped, so a newer bridge keeps working with this app.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
 
@@ -9,6 +9,16 @@ pub struct Hello {
     pub protocol: u32,
     pub store: String,
     pub baileys: String,
+    #[serde(rename = "lockedChats")]
+    pub locked_chats: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatLockState {
+    Unknown,
+    Locked,
+    Unlocked,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -21,6 +31,40 @@ pub struct Media {
     pub seconds: Option<i64>,
     /// The loudness of a voice message, base64.
     pub waveform: Option<String>,
+    /// The sticker contains playable audio linked to the same message.
+    #[serde(rename = "stickerAudio")]
+    pub sticker_audio: Option<bool>,
+    #[serde(rename = "stickerPack")]
+    pub sticker_pack: Option<StickerPackInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StickerPackInfo {
+    pub name: String,
+    pub publisher: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendStickerPack {
+    pub dir: String,
+    pub name: String,
+    pub emojis: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedStickerPack {
+    pub tray: Option<String>,
+    pub stickers: Vec<DownloadedSticker>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedSticker {
+    pub file_name: String,
+    pub emojis: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +79,45 @@ pub struct Quote {
 pub struct Mention {
     pub id: String,
     pub user: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InteractiveOption {
+    pub title: String,
+    pub section: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum InteractiveButton {
+    Reply { label: String },
+    Select { label: String, options: Vec<InteractiveOption> },
+}
+
+/// Optional message fields newer clients can read without changing legacy message consumers.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InteractiveMessage {
+    #[serde(flatten)]
+    pub message: Message,
+    pub interactive: Option<Vec<InteractiveButton>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InteractiveReply {
+    pub chat: String,
+    pub message: String,
+    pub id: String,
+    pub button: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayedReceipt {
+    pub chat: String,
+    pub id: String,
+    pub receipts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -81,6 +164,34 @@ pub struct GroupParticipantResult {
     pub status: u16,
 }
 
+/// Reply to the participating community browse RPC.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommunityList {
+    pub communities: Vec<CommunityOverview>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommunityOverview {
+    pub id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub participant_count: Option<u32>,
+    /// `None` means the subgroup lookup did not produce an authoritative list.
+    pub subgroups: Option<Vec<CommunitySubgroup>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommunitySubgroup {
+    pub id: String,
+    pub name: Option<String>,
+    pub participant_count: Option<u32>,
+    pub is_default_subgroup: Option<bool>,
+    pub is_general_chat: Option<bool>,
+    pub is_hidden_group: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct GroupInvitePreview {
     pub chat: String,
@@ -88,6 +199,14 @@ pub struct GroupInvitePreview {
     pub description: Option<String>,
     pub members: Option<usize>,
     pub approval: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInviteCard {
+    pub name: Option<String>,
+    pub expires_at: Option<i64>,
+    pub can_join: bool,
 }
 
 /// Groups RPC consumers can opt in without changing the older engine's event handling.
@@ -139,6 +258,20 @@ pub struct MentionUpdate {
     pub mentions: Vec<Mention>,
 }
 
+/// Per-message state. Never infer permanence from a missing value.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MessageEphemeral {
+    Permanent,
+    Disappearing {
+        #[serde(rename = "expiresAt")]
+        expires_at: Option<i64>,
+    },
+    Kept,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -148,6 +281,7 @@ pub struct Message {
     pub sender_name: Option<String>,
     pub from_me: bool,
     pub ts: i64,
+    pub ephemeral: Option<MessageEphemeral>,
     pub kind: String,
     pub text: String,
     pub status: u8,
@@ -157,6 +291,7 @@ pub struct Message {
     pub album: Option<String>,
     pub thumb: Option<String>,
     pub link: Option<LinkCard>,
+    pub group_invite: Option<GroupInviteCard>,
     /// People mentioned in `text`, whose raw @number placeholders are shown as names.
     #[serde(default)]
     pub mentions: Option<Vec<Mention>>,
@@ -326,6 +461,40 @@ pub enum CallDirection {
     Outgoing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CallDeviceKind {
+    Microphone,
+    Speaker,
+    Camera,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CallDeviceChoices {
+    pub microphone: Option<String>,
+    pub speaker: Option<String>,
+    pub camera: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CallDeviceState {
+    pub selected: CallDeviceChoices,
+    pub unavailable: Vec<CallDeviceKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CallDevice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CallDeviceList {
+    pub microphones: Vec<CallDevice>,
+    pub speakers: Vec<CallDevice>,
+    pub cameras: Vec<CallDevice>,
+}
+
 /// A WhatsApp call. Live event; never stored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -341,6 +510,9 @@ pub struct CallInfo {
     pub video_on: bool,
     #[serde(default)]
     pub muted: bool,
+    /// Whether playback is muted locally.
+    pub speaker_muted: Option<bool>,
+    pub devices: Option<CallDeviceState>,
     pub phase: CallPhase,
     pub name: Option<String>,
     pub since: Option<i64>,
@@ -348,6 +520,14 @@ pub struct CallInfo {
     pub upgrade: bool,
     pub reason: Option<String>,
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeleteReason {
+    Revoke,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -359,11 +539,12 @@ pub enum Event {
     Status { updates: Vec<StatusUpdate> },
     Receipts { updates: Vec<Receipt> },
     Edit { chat: String, id: String, text: String, #[serde(default)] mentions: Option<Vec<Mention>> },
-    Delete { chat: String, id: String },
+    Delete { chat: String, id: String, reason: Option<DeleteReason> },
     Reaction { chat: String, id: String, sender: String, emoji: String },
     ChatGone { chat: String },
     ChatCleared { chat: String },
     Blocklist { chats: Vec<String> },
+    ChatLock { chat: String },
     Forwarded {
         messages: Vec<Forwarded>,
         #[serde(default, rename = "viewOnce")]
@@ -381,6 +562,7 @@ pub enum Event {
     Mark { chat: String, id: String, starred: Option<bool>, pinned: Option<bool>, #[serde(default)] gone: bool },
     Merge { from: String, to: String },
     Connection { state: Link, qr: Option<String>, user: Option<User> },
+    LinkPreviewsDisabled { disabled: bool },
     History { progress: f64 },
     PhotoChanged { chat: String, removed: bool },
     /// Someone in the chat is online, typing, or both, plus when they were last
@@ -434,6 +616,70 @@ pub fn parse(line: &str) -> Result<Line, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_preview_permission_is_live_and_requires_a_boolean() {
+        assert!(matches!(
+            parse(r#"{"event":"linkPreviewsDisabled","disabled":false}"#).unwrap(),
+            Line::Event { seq: None, event: Event::LinkPreviewsDisabled { disabled: false } }
+        ));
+        assert!(parse(r#"{"event":"linkPreviewsDisabled"}"#).is_err());
+    }
+
+    #[test]
+    fn missing_message_ephemeral_state_stays_unknown() {
+        let mut row = serde_json::json!({
+            "id": "fixture", "chat": "fixture-chat", "fromMe": false,
+            "ts": 100, "kind": "text", "text": "synthetic", "status": 3
+        });
+        let legacy: Message = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(legacy.ephemeral, None);
+        row["ephemeral"] = serde_json::json!({"kind": "disappearing", "expiresAt": 160});
+        let current: Message = serde_json::from_value(row).unwrap();
+        assert_eq!(
+            current.ephemeral,
+            Some(MessageEphemeral::Disappearing { expires_at: Some(160) })
+        );
+    }
+
+    #[test]
+    fn chat_lock_evidence_and_unknown_verification_parse_separately() {
+        let older: Hello = serde_json::from_str(
+            r#"{"protocol":1,"store":"fixture","baileys":"7.3.1"}"#,
+        ).unwrap();
+        assert!(older.locked_chats.is_none());
+        let current: Hello = serde_json::from_str(
+            r#"{"protocol":1,"store":"fixture","baileys":"7.3.1","lockedChats":[]}"#,
+        ).unwrap();
+        assert_eq!(current.locked_chats, Some(Vec::new()));
+        assert!(matches!(
+            parse(r#"{"event":"chatLock","seq":51,"chat":"100000001@lid"}"#).unwrap(),
+            Line::Event { seq: Some(51), event: Event::ChatLock { chat } } if chat == "100000001@lid"
+        ));
+        assert_eq!(
+            serde_json::from_str::<ChatLockState>(r#""unknown""#).unwrap(),
+            ChatLockState::Unknown
+        );
+        assert!(serde_json::from_str::<ChatLockState>("false").is_err());
+    }
+
+    #[test]
+    fn delete_reasons_keep_a_plain_delete_backward_compatible() {
+        for (frame, expected) in [
+            (r#"{"event":"delete","chat":"c","id":"m","reason":"revoke"}"#, "revoke"),
+            (r#"{"event":"delete","chat":"c","id":"m"}"#, "plain"),
+            (r#"{"event":"delete","chat":"c","id":"m","reason":"future"}"#, "plain"),
+        ] {
+            let Event::Delete { reason, .. } = serde_json::from_str(frame).unwrap() else {
+                panic!("expected a delete frame");
+            };
+            let kind = match reason {
+                Some(DeleteReason::Revoke) => "revoke",
+                Some(DeleteReason::Unknown) | None => "plain",
+            };
+            assert_eq!(kind, expected);
+        }
+    }
 
     #[test]
     fn pin_timing_is_additive_to_mark_frames() {

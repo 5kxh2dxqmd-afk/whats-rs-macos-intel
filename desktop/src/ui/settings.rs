@@ -594,34 +594,54 @@ fn sections(app: &App) -> Vec<Section> {
             "Opens the Locked tab on this computer. It hides chats, it does not encrypt them.",
         ),
         move |ui, app| {
-            // The buffer lives in egui memory: the hash is the only
-            // stored form, so there is nothing to read it back from.
-            let code_id = egui::Id::unique("settings-chat-lock-code");
-            let mut code: String = ui.data_mut(|data| data.get_temp(code_id).unwrap_or_default());
-            let hint = crate::i18n::gettext(app.locale, "Secret code");
-            let response = ui
-                .add(
-                    widgets::one_line(&mut code)
+            let has_code = app.settings.chat_lock_code_hash.is_some();
+            let code_field = |ui: &mut egui::Ui, value: &mut String, label: &str| {
+                ui.add(
+                    widgets::one_line(value)
                         .font(theme::regular(13.0))
                         .text_color(palette.text)
                         .desired_width(220.0)
-                        .bidi_hint_text(ui, &*hint, theme::regular(13.0))
+                        .bidi_hint_text(ui, label, theme::regular(13.0))
                         .password(true),
                 )
-                .bidi_hint(&hint);
-            if response.changed() {
-                let trimmed = code.trim().to_owned();
-                app.actions.push(Action::SetChatLockCode(Some(trimmed)));
-            }
-            if app.settings.chat_lock_code_hash.is_some()
-                && ui
-                    .small_button(crate::i18n::gettext(app.locale, "Clear"))
-                    .clicked()
-            {
-                code.clear();
-                app.actions.push(Action::SetChatLockCode(None));
-            }
-            ui.data_mut(|data| data.insert_temp(code_id, code));
+                .bidi_hint(label);
+            };
+            ui.vertical(|ui| {
+                if has_code {
+                    let label = crate::i18n::gettext(app.locale, "Current code");
+                    code_field(ui, &mut app.chat_lock_entry, &label);
+                }
+                let label = crate::i18n::gettext(app.locale, "New code");
+                code_field(ui, &mut app.chat_lock_confirm, &label);
+                let ready = !has_code || !app.chat_lock_entry.trim().is_empty();
+                let save = ui
+                    .add_enabled(
+                        ready && !app.chat_lock_confirm.trim().is_empty(),
+                        egui::Button::new(crate::i18n::gettext(app.locale, "Save")),
+                    )
+                    .clicked();
+                let clear = has_code
+                    && ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(crate::i18n::gettext(app.locale, "Clear")),
+                        )
+                        .clicked();
+                if save || clear {
+                    let current = std::mem::take(&mut app.chat_lock_entry);
+                    let replacement = std::mem::take(&mut app.chat_lock_confirm);
+                    app.chat_lock_error =
+                        !app.change_chat_lock_code(&current, save.then(|| replacement.trim()));
+                }
+                if app.chat_lock_error {
+                    theme::text(
+                        ui,
+                        crate::i18n::gettext(app.locale, "Incorrect code"),
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                }
+            });
         },
     );
 
@@ -888,47 +908,25 @@ fn sections(app: &App) -> Vec<Section> {
             |settings| &mut settings.download_updates_automatically,
         );
     }
-    let environment = app
-        .settings
-        .proxy
-        .is_empty()
-        .then(crate::proxy::for_whatsapp)
-        .flatten();
-    let description = if crate::proxy::downloads_blocked() {
+    let description = if App::preview_has_proxy_environment() {
         translated(
             locale,
-            "This proxy address can't be used for downloads, so they are blocked. Check the user name and password.",
+            "This preview cannot use a WhatsApp proxy. Clear any saved proxy, unset ALL_PROXY, HTTPS_PROXY, and HTTP_PROXY (including lowercase), and restart to connect directly.",
         )
-    } else if let Some(proxy) = environment {
-        let redacted = proxy.redacted();
-        let text = translated(locale, "Using {proxy} from the environment.");
-        Text {
-            shown: text.shown.replace("{proxy}", &redacted).into(),
-            source: text.source.replace("{proxy}", &redacted).into(),
-        }
+    } else if !app.settings.proxy.is_empty() {
+        translated(
+            locale,
+            "This preview cannot use a WhatsApp proxy. Clear the saved proxy and restart to connect directly.",
+        )
     } else {
-        translated(
-            locale,
-            "For WhatsApp and media. Empty uses ALL_PROXY or HTTPS_PROXY.",
-        )
+        translated(locale, "This preview cannot use a WhatsApp proxy.")
     };
     system.row(translated(locale, "Proxy"), description, move |ui, app| {
-        let id = egui::Id::unique("settings-proxy-draft");
-        let mut draft = ui
-            .data(|data| data.get_temp::<String>(id))
-            .unwrap_or_else(|| app.settings.proxy.clone());
-        let response = ui.add(
-            widgets::one_line(&mut draft)
-                .bidi_hint_text(ui, "socks5h://127.0.0.1:9050", theme::regular(13.0))
-                .font(theme::regular(13.0))
-                .text_color(palette.text)
-                .desired_width(220.0),
-        );
-        if response.lost_focus() {
-            app.actions.push(Action::SetProxy(draft.clone()));
-            ui.data_mut(|data| data.remove::<String>(id));
-        } else if response.has_focus() {
-            ui.data_mut(|data| data.insert_temp(id, draft));
+        if !app.settings.proxy.is_empty() {
+            let label = crate::i18n::gettext(locale, "Clear saved proxy");
+            if theme::pill_button(ui, &app.palette, &label, false).clicked() {
+                app.actions.push(Action::SetProxy(String::new()));
+            }
         }
     });
     system.row(

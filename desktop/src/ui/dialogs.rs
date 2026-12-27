@@ -16,6 +16,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
+    if !app.dialog_allowed(&dialog) {
+        app.dialog = None;
+        return;
+    }
     let palette = app.palette;
     let frame = Frame::new()
         .fill(palette.overlay)
@@ -112,9 +116,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::NewChat => new_chat(app, ui),
                 Dialog::SendContact(id) => send_contact(app, ui, &id),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
-                Dialog::ConfirmLockChat(id) => confirm_lock_chat(app, ui, &id),
+                Dialog::ConfirmLockChat(_) => {}
                 Dialog::ConfirmDeleteChat(id) => confirm_delete_chat(app, ui, &id),
-                Dialog::ConfirmClearChat(id) => confirm_clear_chat(app, ui, &id),
+                Dialog::ConfirmClearChat(_) => clear_chat_unavailable(app, ui),
                 Dialog::ExportChat {
                     chat,
                     include_media,
@@ -458,50 +462,6 @@ fn unlock_locked_chats(app: &mut App, ui: &mut egui::Ui) {
             Action::UnlockLockedFolder(code)
         });
     }
-}
-
-fn confirm_lock_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
-    let palette = app.palette;
-    title(
-        ui,
-        app,
-        &crate::i18n::gettext(app.locale, "Lock this chat?"),
-    );
-    theme::paragraph(
-        ui,
-        crate::i18n::gettext(
-            app.locale,
-            "This moves the chat to the Locked tab, hiding it from the normal chat list, search, unread badges, and notifications. The lock status also syncs to your phone. Open Locked with a separate local ZapFast code to read it.",
-        ),
-        theme::regular(13.0),
-        palette.secondary,
-    );
-    ui.horizontal(|ui| {
-        if theme::pill_button(
-            ui,
-            &palette,
-            &crate::i18n::gettext(app.locale, "Lock chat"),
-            true,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::SetLocked(id.to_owned(), true));
-            app.actions.push(Action::CloseDialog);
-            if app.settings.chat_lock_code_hash.is_none() {
-                app.actions.push(Action::OpenLockedFolder);
-            }
-        }
-        if theme::pill_button(
-            ui,
-            &palette,
-            &crate::i18n::gettext(app.locale, "Cancel"),
-            false,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::CloseDialog);
-        }
-    });
 }
 
 fn new_chat(app: &mut App, ui: &mut egui::Ui) {
@@ -1518,26 +1478,20 @@ fn confirm_delete_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
     );
 }
 
-fn confirm_clear_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
+fn clear_chat_unavailable(app: &mut App, ui: &mut egui::Ui) {
     let locale = app.locale;
-    let name = app.chat(id).map_or_else(
-        || crate::i18n::gettext(locale, "this chat").into_owned(),
-        |chat| chat.name.clone(),
-    );
-    let body = crate::i18n::gettext(
-        locale,
-        "This clears every message in your chat with {name}, including downloaded media, on this computer and on your phone. The chat itself stays. It cannot be undone.",
-    )
-    .replace("{name}", &name);
-    let starred = crate::i18n::gettext(locale, "Starred messages are kept.");
-    confirm_destructive(
-        app,
+    title(
         ui,
-        &crate::i18n::gettext(locale, "Clear chat?"),
-        &[&body, &starred],
-        &crate::i18n::gettext(locale, "Clear chat"),
-        [Action::ClearChat(id.to_owned())],
+        app,
+        &crate::i18n::gettext(locale, "Clear chat is unavailable"),
     );
+    theme::paragraph(
+        ui,
+        crate::i18n::gettext(locale, "Clearing this chat could delete starred messages."),
+        theme::regular(13.5),
+        app.palette.text,
+    );
+    cancel_row(app, ui);
 }
 
 fn join_group(app: &mut App, ui: &mut egui::Ui) {
@@ -2723,6 +2677,48 @@ mod tests {
         )
         .0;
         (root, app)
+    }
+
+    #[test]
+    fn unavailable_clear_chat_explains_the_risk_and_only_offers_close() {
+        let (_root, mut app) = forward_app();
+        app.locale = crate::i18n::Locale::English;
+        app.dialog = Some(crate::model::Dialog::ConfirmClearChat(
+            "15550002222@s.whatsapp.net".into(),
+        ));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut frame = || {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::show(&mut app, ui.ctx());
+            });
+            output.textures_delta.clear();
+            output
+        };
+        // Let the modal finish its initial sizing pass.
+        let _ = frame();
+        let output = frame();
+        let tree = output
+            .platform_output
+            .accesskit_update
+            .expect("clear chat dialog accessibility tree");
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .collect();
+        assert!(labels.contains(&"Clear chat is unavailable"), "{labels:?}");
+        assert!(labels.contains(&"Clearing this chat could delete starred messages."));
+        assert!(!labels.contains(&"Starred messages are kept."));
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+            .map(|(_, node)| node.label())
+            .collect();
+        assert!(!buttons.is_empty());
+        assert!(buttons.iter().all(|label| *label == Some("Close")));
+        assert!(app.actions.is_empty());
     }
 
     #[test]

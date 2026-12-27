@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1;
 
 export type Kind =
   | 'text' | 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker'
-  | 'location' | 'contact' | 'poll' | 'deleted' | 'viewOnce' | 'album' | 'unsupported' | 'system' | 'gif';
+  | 'location' | 'contact' | 'poll' | 'deleted' | 'viewOnce' | 'album' | 'unsupported' | 'system' | 'gif' | 'stickerPack' | 'groupInvite';
 
 /** Status: 0 failed, 1 sending, 2 sent, 3 delivered, 4 read. */
 export type Status = 0 | 1 | 2 | 3 | 4;
@@ -21,14 +21,38 @@ export interface Story {
 
 export interface Media { mime?: string; name?: string; size?: number; width?: number; height?: number; seconds?: number;
   /** The loudness of a voice message over time: 64 steps from 0 to 100, base64. */
-  waveform?: string }
+  waveform?: string;
+  /** The stored sticker embeds a supported sound; no media keys leave the bridge. */
+  stickerAudio?: true;
+  stickerPack?: { name: string; publisher: string; count: number } }
 /** What a link leads to, as its sender saw it. */
 export interface Link { url: string; title: string; text?: string }
+/** A composer preview already fetched by the desktop. JPEG bytes are base64. */
+export interface SendLinkPreview {
+  url: string;
+  matchedText: string;
+  title: string;
+  description?: string;
+  jpeg?: string;
+}
 export interface Quote { id: string; sender?: string; text: string }
 /** Someone mentioned in a message. `user` is the raw @user placeholder; `id` is the person's canonical id. */
 export interface Mention { id: string; user: string }
 
+export interface InteractiveOption { title: string; section: string; description: string }
+export type InteractiveButton =
+  | { label: string; action: 'reply' }
+  | { label: string; action: 'select'; options: InteractiveOption[] };
+export interface InteractiveReply {
+  chat: string; message: string; id: string;
+  /** Indexes into the displayed actions and rows, never protocol IDs. */
+  button: number; choice?: number;
+}
+export interface PlayedReceipt { chat: string; id: string; receipts: boolean }
+
 export interface Poll { question: string; options: string[]; selectableCount: number }
+/** Display-only; neither the token nor its target is sent with the card. */
+export interface GroupInviteCard { name?: string; expiresAt?: number; canJoin: boolean }
 export interface PollResults {
   poll: Poll;
   /** Known votes per option, in poll order. */
@@ -36,6 +60,12 @@ export interface PollResults {
   /** This account's current selection, using zero-based option indexes. */
   selected: number[];
 }
+
+/** Per-message evidence, independent of the chat's current timer. */
+export type MessageEphemeral =
+  | { kind: 'permanent' }
+  | { kind: 'disappearing'; expiresAt?: number }
+  | { kind: 'kept' };
 
 export interface Message {
   id: string;
@@ -45,6 +75,8 @@ export interface Message {
   fromMe: boolean;
   /** Unix seconds. */
   ts: number;
+  /** Absent means unknown. A disappearing deadline is in Unix seconds. */
+  ephemeral?: MessageEphemeral;
   kind: Kind;
   text: string;
   status: Status;
@@ -61,6 +93,9 @@ export interface Message {
   mentions?: Mention[];
   /** The vCard of a single contact; older frames only have its display name in text. */
   vcard?: string;
+  /** Display-only actions; selection IDs are resolved from the stored message. */
+  interactive?: InteractiveButton[];
+  groupInvite?: GroupInviteCard;
 }
 
 /** Absent means unchanged. */
@@ -96,7 +131,20 @@ export interface ContactCheck {
 
 export type ConnectionState = 'connecting' | 'pairing' | 'open' | 'offline' | 'unlinked' | 'replaced';
 
+/** The current connection can report positive evidence, but 7.3.1 never verifies unlocked. */
+export type ChatLockState = 'unknown' | 'locked' | 'unlocked';
+
 export type CallPhase = 'offering' | 'ringing' | 'waiting' | 'connecting' | 'active' | 'ended';
+
+export type CallDeviceKind = 'microphone' | 'speaker' | 'camera';
+/** Opaque ids from callDevices. Null selects the runtime default for that kind. */
+export type CallDeviceChoices = Partial<Record<CallDeviceKind, string | null>>;
+export interface CallDevice { id: string; label: string }
+export type CallDeviceList = Record<'microphones' | 'speakers' | 'cameras', CallDevice[]>;
+export interface CallDeviceState {
+  selected: Record<CallDeviceKind, string | null>;
+  unavailable: CallDeviceKind[];
+}
 
 /** A call, as the app shows it. Live only: a bridge restart cannot resume a call. */
 export interface CallInfo {
@@ -110,6 +158,9 @@ export interface CallInfo {
   /** True while we send video. */
   videoOn: boolean;
   muted: boolean;
+  /** Local playback only. */
+  speakerMuted?: boolean;
+  devices?: CallDeviceState;
   phase: CallPhase;
   /** Caller's push name from the offer, when WhatsApp sent one. */
   name?: string;
@@ -138,7 +189,7 @@ export type DurableEvent =
   /** When someone got, read or played one of our messages, in Unix seconds. Absent means not known to have. */
   | { event: 'receipts'; updates: Receipt[] }
   | { event: 'edit'; chat: string; id: string; text: string; mentions?: Mention[] }
-  | { event: 'delete'; chat: string; id: string }
+  | { event: 'delete'; chat: string; id: string; reason?: 'revoke' }
   | { event: 'reaction'; chat: string; id: string; sender: string; emoji: string }
   | ({ event: 'pollResults'; chat: string; id: string } & PollResults)
   | { event: 'chatGone'; chat: string }
@@ -146,6 +197,8 @@ export type DurableEvent =
   | { event: 'chatCleared'; chat: string }
   /** Everyone blocked; anybody else is not. */
   | { event: 'blocklist'; chats: string[] }
+  /** Positive lock evidence only. An absent or ambiguous unlock never reveals a chat. */
+  | { event: 'chatLock'; chat: string }
   /** Counts for messages the app stored before it knew about them. */
   | { event: 'forwarded'; messages: { chat: string; id: string; count: number }[]; viewOnce: { chat: string; id: string }[];
       /** Members name their album; an entry without one is an album itself. */
@@ -178,6 +231,24 @@ export interface GroupSnapshot {
   communityAnnouncement: boolean;
 }
 
+export interface CommunitySubgroup {
+  id: string;
+  name?: string;
+  participantCount?: number;
+  isDefaultSubgroup?: boolean;
+  isGeneralChat?: boolean;
+  isHiddenGroup?: boolean;
+}
+
+export interface CommunityOverview {
+  id: string;
+  name?: string;
+  description?: string;
+  participantCount?: number;
+  /** Missing means unavailable; an explicit empty list means none are linked. */
+  subgroups?: CommunitySubgroup[];
+}
+
 export type GroupEdit =
   | { kind: 'subject' | 'description'; text: string }
   | { kind: 'permission'; permission: 'info' | 'messages' | 'add' | 'approval'; members: boolean }
@@ -195,8 +266,12 @@ export interface GroupInvitePreview {
   approval: boolean;
 }
 
+/** Private invitations are addressed only by their existing conversation card. */
+export type GroupInviteTarget = { code: string } | { chat: string; id: string };
+
 export type LiveEvent =
   | { event: 'connection'; state: ConnectionState; qr?: string; user?: { id: string; name?: string; username?: string }; detail?: string }
+  | { event: 'linkPreviewsDisabled'; disabled: boolean }
   | { event: 'history'; progress: number }
   /** Phone supplied an on-demand batch with this session id (which it may omit). */
   | { event: 'historyPage'; requestId: string }
@@ -217,26 +292,42 @@ export type Outgoing =
   | { id: number; error: string };
 
 /** `store` changes when event numbering starts over. */
-export interface Hello { protocol: number; store: string; bridge: string; baileys: string; node: string }
+export interface Hello {
+  protocol: number; store: string; bridge: string; baileys: string; node: string;
+  /** Present for account-proof callers: IDs from local registered auth, or null when unpaired. */
+  account?: string[] | null;
+  /** Locks this bridge has observed, including those waiting in the outbox. Not a full server snapshot. */
+  lockedChats?: string[];
+}
 
 /** An older bridge requires a top-level path and rejects the advanced form
  * before uploading. Never include both forms in a request. */
 export type SendFile = {
   chat: string; id: string; voice?: boolean; caption?: string; fresh?: boolean;
 } & (
-  | { path: string; media?: never }
-  | { path?: never; media: { path: string; quote?: string; mentions?: string[]; viewOnce?: boolean; gifPlayback?: boolean } }
+  | { path: string; media?: never; stickerPack?: never }
+  | { path?: never; media: { path: string; quote?: string; mentions?: string[]; viewOnce?: boolean; gifPlayback?: boolean }; stickerPack?: never }
+  | { path?: never; media?: never; stickerPack: { dir: string; name: string; emojis: string[][] } }
 );
 
 /** Bounded requests omit `dir`: older bridges cannot start an unlimited
  * transfer on an automatic request they do not understand. */
 export type Download = { chat: string; id: string } & (
-  | { dir: string; bounded?: never }
-  | { dir?: never; bounded: { dir: string; maxBytes: number } }
+  | { dir: string; bounded?: never; motion?: never }
+  | { dir?: never; motion?: never; bounded: { dir: string; maxBytes: number; stickerPack?: true } }
+  // Omit both older forms so a bridge that lacks motion cannot download the
+  // main sticker instead of its audio.
+  | { dir?: never; bounded?: never; motion: { dir: string; maxBytes: number;
+      kind: 'stickerAudio'; sender: string; timestamp: number; fromMe: boolean } }
 );
 
+export interface DownloadedStickerPack {
+  tray?: string;
+  stickers: { fileName: string; emojis: string[] }[];
+}
+
 export interface Methods {
-  hello: { params: { protocol: number }; result: Hello };
+  hello: { params: { protocol: number; accountProof?: { owner: string | null; store: string | null } }; result: Hello };
   ack: { params: { seq: number }; result: null };
   connect: { params: Record<string, never>; result: null };
   pair: { params: { phone: string }; result: { code: string } };
@@ -244,7 +335,7 @@ export interface Methods {
   saveContact: { params: { id: string } & SaveContact; result: { id: string } };
   sendContact: { params: { chat: string; id: string; name: string; vcard: string; fresh?: boolean }; result: { ts: number } };
   /** `fresh`: nothing was said in this chat before, so our default message timer applies. */
-  send: { params: { chat: string; id: string; text: string; mentions?: string[]; quote?: string; at?: number; fresh?: boolean }; result: { ts: number } };
+  send: { params: { chat: string; id: string; text: string; mentions?: string[]; quote?: string; at?: number; fresh?: boolean; preview?: SendLinkPreview | null }; result: { ts: number; link?: Link; thumb?: string } };
   edit: { params: { chat: string; id: string; text: string; mentions?: string[] }; result: null };
   sendFile: { params: SendFile; result: { ts: number } };
   /** Use the oldest loaded message's id. The reply only confirms the request was sent. */
@@ -262,6 +353,8 @@ export interface Methods {
   /** `everyone` takes the message back; otherwise it is only removed from this account. */
   remove: { params: { chat: string; id: string; everyone: boolean }; result: null };
   read: { params: { chat: string; ids: string[] }; result: null };
+  replyInteractive: { params: InteractiveReply; result: { ts: number } };
+  markPlayed: { params: PlayedReceipt; result: null };
   postStatus: { params: { text: string; background: number } | { path: string; caption?: string }; result: Story };
   statusMedia: { params: { id: string; sender: string; dir: string; automatic: boolean }; result: { path: string } };
   viewStatus: { params: { id: string; sender: string }; result: null };
@@ -270,13 +363,15 @@ export interface Methods {
   presence: { params: { online: boolean }; result: null };
   /** Starts presence and typing updates for these chats. Repeats are ignored until reconnect. */
   watch: { params: { chats: string[] }; result: null };
-  download: { params: Download; result: { path: string } };
+  download: { params: Download; result: { path: string; stickerPack?: DownloadedStickerPack } };
   profilePhoto: { params: { chat: string }; result: { path: string | null } };
   /** The large version, for looking at. */
   fullPhoto: { params: { chat: string }; result: { path: string | null } };
   modify: { params: { chat: string; pinned?: boolean; archived?: boolean; mutedUntil?: number; markRead?: boolean }; result: null };
+  chatLockState: { params: { account: string; chat: string }; result: ChatLockState };
   disappearing: { params: { chat: string; seconds: number }; result: null };
   block: { params: { chat: string; blocked: boolean }; result: null };
+  fetchBlocklist: { params: Record<string, never>; result: { chats: string[] } };
   clear: { params: { chat: string }; result: null };
   // The scoped form omits the top-level chat so older bridges cannot mistake
   // it for a legacy whole-chat deletion.
@@ -284,14 +379,17 @@ export interface Methods {
   leave: { params: { chat: string }; result: null };
   callLink: { params: { video: boolean }; result: { url: string } };
   /** Starts a voice or video call in a chat (a group chat rings everyone in it). */
-  call: { params: { chat: string; video: boolean }; result: { id: string } };
+  call: { params: { chat: string; video: boolean; devices?: CallDeviceChoices }; result: { id: string } };
   /** Joins a WhatsApp call link (`https://call.whatsapp.com/...`). `video` turns our camera on. */
-  joinCall: { params: { link: string; video: boolean }; result: { id: string } };
+  joinCall: { params: { link: string; video: boolean; devices?: CallDeviceChoices }; result: { id: string } };
   /** Answers a ringing call. `video` is ignored for voice calls. */
-  answer: { params: { id: string; video: boolean }; result: null };
+  answer: { params: { id: string; video: boolean; devices?: CallDeviceChoices }; result: null };
   decline: { params: { id: string }; result: null };
   hangup: { params: { id: string }; result: null };
   callMute: { params: { id: string; muted: boolean }; result: null };
+  callSpeakerMute: { params: { id: string; muted: boolean }; result: null };
+  callDevices: { params: Record<string, never>; result: CallDeviceList };
+  callDevice: { params: { id: string; kind: CallDeviceKind; device: string | null }; result: null };
   /** Turns our camera on or off; on also accepts the other side's video upgrade. */
   callVideo: { params: { id: string; on: boolean }; result: null };
   /** Our own profile and privacy choices, as WhatsApp has them now. */
@@ -304,10 +402,11 @@ export interface Methods {
   setPhoto: { params: { path: string | null }; result: null };
   createGroup: { params: { name: string; people: string[] }; result: { chat: string } };
   groupMetadata: { params: { chat: string }; result: GroupSnapshot };
+  communities: { params: Record<string, never>; result: { communities: CommunityOverview[] } };
   groupEdit: { params: { chat: string; edit: GroupEdit }; result: null | { people: GroupParticipantResult[] } };
   groupInviteLink: { params: { chat: string; reset: boolean }; result: { code: string } };
-  groupInvitePreview: { params: { code: string }; result: GroupInvitePreview };
-  groupInviteJoin: { params: { code: string }; result: GroupSnapshot };
+  groupInvitePreview: { params: GroupInviteTarget; result: GroupInvitePreview };
+  groupInviteJoin: { params: GroupInviteTarget; result: GroupSnapshot };
   logout: { params: Record<string, never>; result: null };
   shutdown: { params: Record<string, never>; result: null };
 }

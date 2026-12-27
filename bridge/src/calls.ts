@@ -6,9 +6,9 @@
 import { createCallManager } from 'baileys-voip';
 import type { Call as VoipCall, CallEndReason, CallManager } from 'baileys-voip';
 import { log } from './log.ts';
-import { MediaSession, planMedia } from './media.ts';
-import type { FrameSource, MediaPlan } from './media.ts';
-import type { CallInfo, CallPhase, LiveEvent } from './protocol.ts';
+import { MediaSession, planMedia, resolveCallDevice } from './media.ts';
+import type { FrameSource, InputSpec, MediaPlan } from './media.ts';
+import type { CallDeviceChoices, CallDeviceKind, CallInfo, CallPhase, LiveEvent } from './protocol.ts';
 
 /** What CallCenter needs from baileys-voip's CallManager. */
 export interface CallManagerLike {
@@ -40,6 +40,8 @@ export interface MediaLike {
   enableVideo(): void | Promise<void>;
   disableVideo(): void;
   watchRemoteVideo(): void;
+  setSpeakerMuted(muted: boolean): void;
+  setDevice(kind: CallDeviceKind, route: InputSpec | undefined): void | Promise<void>;
   destroy(): void;
 }
 
@@ -48,7 +50,8 @@ export interface CallCenterOptions {
   /** Maps a jid to the canonical chat id the app uses. */
   id: (jid: string) => string;
   /** Checks tools and devices before placing or answering. */
-  prepare?: (video: boolean) => Promise<MediaPlan>;
+  prepare?: (video: boolean, devices?: CallDeviceChoices) => Promise<MediaPlan>;
+  findDevice?: typeof resolveCallDevice;
   media?: (call: VoipCall, plan: MediaPlan, onFrame: (jpeg: Buffer, source: FrameSource) => void, onProblem: (what: string, error?: unknown) => void) => MediaLike;
   now?: () => number;
 }
@@ -65,6 +68,7 @@ interface Tracked {
   videoStopped: boolean;
   /** We asked the other side to upgrade to video (startVideo) and they have not answered yet. */
   pendingUpgrade: boolean;
+  mediaChange: Promise<unknown>;
 }
 
 function phaseOf(status: string): CallPhase {
@@ -119,7 +123,8 @@ export class CallCenter {
   #manager: CallManagerLike;
   #emit: (event: LiveEvent) => void;
   #id: (jid: string) => string;
-  #prepare: (video: boolean) => Promise<MediaPlan>;
+  #prepare: NonNullable<CallCenterOptions['prepare']>;
+  #findDevice: typeof resolveCallDevice;
   #makeMedia: NonNullable<CallCenterOptions['media']>;
   #now: () => number;
   #offers = new Map<string, Pending>();
@@ -136,6 +141,7 @@ export class CallCenter {
     this.#emit = options.emit;
     this.#id = options.id;
     this.#prepare = options.prepare ?? planMedia;
+    this.#findDevice = options.findDevice ?? resolveCallDevice;
     this.#makeMedia = options.media ?? ((call, plan, onFrame, onProblem) => new MediaSession({ call, plan, onFrame, onProblem }));
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1000));
 
@@ -218,14 +224,14 @@ export class CallCenter {
 
   // --- actions ---------------------------------------------------------------
 
-  async place({ chat, video }: { chat: string; video: boolean }): Promise<{ id: string }> {
+  async place({ chat, video, devices }: { chat: string; video: boolean; devices?: CallDeviceChoices }): Promise<{ id: string }> {
     if (this.#destroyed) throw new Error('Calls are not available right now.');
     if (this.#calls.size || this.#offers.size || this.#starting) throw new Error('You are already in a call.');
     this.#starting = true;
     try {
       let plan: MediaPlan;
       try {
-        plan = await this.#prepare(video);
+        plan = await this.#prepare(video, devices);
       } catch (error) {
         if (this.#destroyed) throw new Error('Calls are not available right now.');
         throw error;
@@ -256,6 +262,7 @@ export class CallCenter {
         video,
         videoOn: call.videoEnabled,
         muted: call.muted,
+        ...(plan.devices ? { devices: plan.devices } : {}),
         phase,
         ...(phase === 'active' ? { since: this.#now() } : {}),
       };
@@ -269,7 +276,7 @@ export class CallCenter {
   }
 
   /** Joins a WhatsApp call link. `video` sends our camera; the link itself decides audio vs video. */
-  async joinLink({ link, video }: { link: string; video: boolean }): Promise<{ id: string }> {
+  async joinLink({ link, video, devices }: { link: string; video: boolean; devices?: CallDeviceChoices }): Promise<{ id: string }> {
     if (this.#destroyed) throw new Error('Calls are not available right now.');
     if (this.#calls.size || this.#offers.size || this.#starting) throw new Error('You are already in a call.');
     const clean = link.trim();
@@ -278,7 +285,7 @@ export class CallCenter {
     try {
       let plan: MediaPlan;
       try {
-        plan = await this.#prepare(video);
+        plan = await this.#prepare(video, devices);
       } catch (error) {
         if (this.#destroyed) throw new Error('Calls are not available right now.');
         throw error;
@@ -306,6 +313,7 @@ export class CallCenter {
         video: linkWantsVideo(clean) || video,
         videoOn: call.videoEnabled,
         muted: call.muted,
+        ...(plan.devices ? { devices: plan.devices } : {}),
         phase,
         name: 'Call link',
         ...(phase === 'active' ? { since: this.#now() } : {}),
@@ -319,7 +327,7 @@ export class CallCenter {
     }
   }
 
-  async answer({ id, video }: { id: string; video: boolean }): Promise<null> {
+  async answer({ id, video, devices }: { id: string; video: boolean; devices?: CallDeviceChoices }): Promise<null> {
     const pending = this.#offers.get(id);
     if (!pending) throw new Error('This call is no longer ringing.');
     if (this.#accepting.has(id)) throw new Error('This call is already being answered.');
@@ -329,7 +337,7 @@ export class CallCenter {
     try {
       let plan: MediaPlan;
       try {
-        plan = await this.#prepare(wantsVideo);
+        plan = await this.#prepare(wantsVideo, devices);
       } catch (error) {
         if (this.#offers.get(id) === pending) this.#emitInfo(pending.info);
         throw error;
@@ -369,6 +377,7 @@ export class CallCenter {
         phase,
         videoOn: call.videoEnabled,
         muted: call.muted,
+        ...(plan.devices ? { devices: plan.devices } : {}),
         upgrade: false,
         ...(phase === 'active' ? { since: this.#now() } : {}),
       };
@@ -437,8 +446,50 @@ export class CallCenter {
     return null;
   }
 
+  speakerMute({ id, muted }: { id: string; muted: boolean }): null {
+    if (typeof muted !== 'boolean') throw new Error('Invalid speaker mute setting.');
+    const tracked = this.#requireCall(id);
+    if (!tracked.media) throw new Error('This call is not ready for audio playback yet.');
+    tracked.media.setSpeakerMuted(muted);
+    tracked.info.speakerMuted = muted;
+    this.#emitCall(tracked);
+    return null;
+  }
+
+  async device({ id, kind, device }: { id: string; kind: CallDeviceKind; device: string | null }): Promise<null> {
+    const tracked = this.#requireCall(id);
+    return this.#mediaChange(tracked, async () => {
+      if (!tracked.media) throw new Error('This call is not ready for device changes yet.');
+      const route = await this.#findDevice(kind, device);
+      if (!tracked.media || this.#calls.get(id) !== tracked) throw new Error('This call has already ended.');
+      await tracked.media.setDevice(kind, route);
+      if (this.#calls.get(id) !== tracked) throw new Error('This call has already ended.');
+      const previous = tracked.info.devices;
+      const selected = previous?.selected ?? { microphone: null, speaker: null, camera: null };
+      tracked.info.devices = {
+        selected: { ...selected, [kind]: device },
+        unavailable: previous?.unavailable.filter(missing => missing !== kind) ?? [],
+      };
+      this.#emitCall(tracked);
+      return null;
+    });
+  }
+
   async video({ id, on }: { id: string; on: boolean }): Promise<null> {
     const tracked = this.#requireCall(id);
+    return this.#mediaChange(tracked, () => this.#video(tracked, on));
+  }
+
+  #mediaChange<T>(tracked: Tracked, change: () => Promise<T>): Promise<T> {
+    const next = tracked.mediaChange.then(() => {
+      if (this.#requireCall(tracked.call.id) !== tracked) throw new Error('This call has already ended.');
+      return change();
+    });
+    tracked.mediaChange = next.catch(() => {});
+    return next;
+  }
+
+  async #video(tracked: Tracked, on: boolean): Promise<null> {
     const call = tracked.call;
     if (!on) {
       try {
@@ -518,7 +569,7 @@ export class CallCenter {
   }
 
   #track(call: VoipCall, info: CallInfo): Tracked {
-    const tracked: Tracked = { call, info, videoStopped: false, pendingUpgrade: false };
+    const tracked: Tracked = { call, info, videoStopped: false, pendingUpgrade: false, mediaChange: Promise.resolve() };
     this.#calls.set(call.id, tracked);
     call.on('stateChange', () => this.#changed(tracked));
     call.on('error', (error: unknown) => log('warn', 'call media', error));

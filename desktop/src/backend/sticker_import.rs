@@ -2,8 +2,10 @@
 //!
 //! Imported packs become named directories of WebP files.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The most one archive entry may hold once inflated. WhatsApp's own
 /// stickers stay under 500 KB; a .wastickers picture may still be a PNG to
@@ -12,6 +14,12 @@ const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 /// The most a whole archive may inflate to, counting entries that were read
 /// and then refused.
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const SIGNAL_MANIFEST_BYTES: u64 = 256 * 1024;
+const SIGNAL_STICKERS: usize = 200;
+const SIGNAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SIGNAL_PACK_TIMEOUT: Duration = Duration::from_secs(180);
+const SIGNAL_TOO_LARGE: &str = "The Signal sticker pack exceeds its download limit";
+static PACK_NAMES: Mutex<()> = Mutex::new(());
 
 /// Reads one archive entry if it fits in `MAX_ENTRY_BYTES` and in what is
 /// left of `budget`, which every byte read is charged to.
@@ -55,7 +63,24 @@ fn hex_bytes(hex: &str) -> Option<[u8; 32]> {
 
 /// Whether pasted text contains a complete signal.art pack link.
 pub fn looks_like_signal_url(text: &str) -> bool {
-    parse_signal_url(text).is_ok()
+    official_signal_link(text).is_ok()
+}
+
+fn official_signal_link(text: &str) -> Result<(String, [u8; 32]), String> {
+    let text = text.trim();
+    let Some((address, fragment)) = text.split_once('#') else {
+        return Err("Copy the full signal.art link".to_owned());
+    };
+    if text.len() > 1024
+        || !matches!(
+            address,
+            "https://signal.art/addstickers/" | "https://signal.art/addstickers"
+        )
+        || fragment.contains('#')
+    {
+        return Err("Copy the full signal.art link".to_owned());
+    }
+    parse_signal_url(fragment)
 }
 
 /// Decrypts one Signal sticker file using HKDF, HMAC-SHA256, and AES-256-CBC.
@@ -225,73 +250,197 @@ fn signal_agent() -> Result<ureq::Agent, String> {
         .root_certs(RootCerts::new_with_certs(&[ca]))
         .build();
     Ok(crate::proxy::agent_from(
-        ureq::Agent::config_builder().tls_config(tls),
+        ureq::Agent::config_builder()
+            .tls_config(tls)
+            .https_only(true)
+            .max_redirects(0),
     ))
 }
 
-fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    agent
-        .get(url)
+enum SignalAsset {
+    Manifest,
+    Sticker(u64),
+}
+
+impl SignalAsset {
+    fn endpoint(&self, id: &str) -> String {
+        // The id is validated hex and the sticker id is a number. The input
+        // link itself, including its private fragment, never reaches HTTP.
+        match self {
+            Self::Manifest => format!("https://cdn.signal.org/stickers/{id}/manifest.proto"),
+            Self::Sticker(sticker) => {
+                format!("https://cdn.signal.org/stickers/{id}/full/{sticker}")
+            }
+        }
+    }
+}
+
+fn fetch_signal(
+    agent: &ureq::Agent,
+    id: &str,
+    asset: SignalAsset,
+    budget: &mut u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(SIGNAL_REQUEST_TIMEOUT);
+    if timeout.is_zero() {
+        return Err("Signal sticker pack download timed out".to_owned());
+    }
+    if *budget == 0 {
+        return Err(SIGNAL_TOO_LARGE.to_owned());
+    }
+    let limit = match asset {
+        SignalAsset::Manifest => SIGNAL_MANIFEST_BYTES,
+        SignalAsset::Sticker(_) => MAX_ENTRY_BYTES,
+    };
+    let response = agent
+        .get(asset.endpoint(id))
+        .header(ureq::http::header::ACCEPT_ENCODING, "identity")
+        .config()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
         .call()
-        .map_err(|error| format!("signal.art request failed: {error}"))?
-        .body_mut()
-        .read_to_vec()
-        .map_err(|error| format!("Could not read the signal.art response: {error}"))
+        // Transport errors can contain URLs or proxy details.
+        .map_err(|_| "signal.art request failed".to_owned())?;
+    read_signal_response(response, limit, budget)
+}
+
+fn read_signal_response(
+    mut response: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    budget: &mut u64,
+) -> Result<Vec<u8>, String> {
+    if response.status() != ureq::http::StatusCode::OK {
+        return Err(format!(
+            "signal.art request failed (HTTP {})",
+            response.status().as_u16()
+        ));
+    }
+    if response
+        .headers()
+        .get_all(ureq::http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err("Unexpected encoding in the signal.art response".to_owned());
+    }
+    let length = response.body().content_length();
+    read_signal_payload(response.body_mut().as_reader(), length, limit, budget)
+}
+
+fn read_signal_payload(
+    mut reader: impl Read,
+    length: Option<u64>,
+    limit: u64,
+    budget: &mut u64,
+) -> Result<Vec<u8>, String> {
+    let available = limit.min(*budget);
+    if length.is_some_and(|length| length > available) {
+        return Err(SIGNAL_TOO_LARGE.to_owned());
+    }
+    let mut left = length.unwrap_or(available);
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    while left > 0 {
+        let read = left.min(buffer.len() as u64) as usize;
+        let count = match reader.read(&mut buffer[..read]) {
+            Ok(0) if length.is_none() => return Ok(bytes),
+            Ok(0) => return Err("The signal.art response was incomplete".to_owned()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("Could not read the signal.art response".to_owned()),
+        };
+        left -= count as u64;
+        *budget -= count as u64;
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    if length.is_none() {
+        // A chunked body that fills the budget has no proven end. Refuse
+        // rather than read an unbudgeted overflow byte to check for EOF.
+        return Err(SIGNAL_TOO_LARGE.to_owned());
+    }
+    Ok(bytes)
 }
 
 /// Downloads a signal.art pack into a directory named after its title.
 pub fn import_signal_pack(url: &str, packs: &Path) -> Result<String, String> {
-    let (id, key) = parse_signal_url(url)?;
+    let (id, key) = official_signal_link(url)?;
     let agent = signal_agent()?;
+    let deadline = Instant::now() + SIGNAL_PACK_TIMEOUT;
+    let mut budget = MAX_ARCHIVE_BYTES;
     let manifest = decrypt_blob(
-        &fetch(
-            &agent,
-            &format!("https://cdn.signal.org/stickers/{id}/manifest.proto"),
-        )?,
+        &fetch_signal(&agent, &id, SignalAsset::Manifest, &mut budget, deadline)?,
         &key,
     )?;
     let (title, stickers) = parse_manifest(&manifest)?;
     if stickers.is_empty() {
         return Err("This pack contains no stickers".to_owned());
     }
-    let ids: Vec<u64> = stickers.iter().map(|sticker| sticker.id).collect();
-    // Download several of the pack's files concurrently.
-    let mut blobs: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
-    let lane = ids.len().div_ceil(6).max(1);
-    std::thread::scope(|scope| {
-        for (chunk, out) in ids.chunks(lane).zip(blobs.chunks_mut(lane)) {
-            let id = &id;
-            let key = &key;
-            let agent = &agent;
-            scope.spawn(move || {
-                for (sticker, slot) in chunk.iter().zip(out) {
-                    if let Ok(payload) = fetch(
-                        agent,
-                        &format!("https://cdn.signal.org/stickers/{id}/full/{sticker}"),
-                    ) && let Ok(bytes) = decrypt_blob(&payload, key)
-                    {
-                        *slot = Some(bytes);
-                    }
-                }
-            });
+    if stickers.len() > SIGNAL_STICKERS {
+        return Err(SIGNAL_TOO_LARGE.to_owned());
+    }
+    let pack_id = format!("signal.{id}");
+    // One stream consumes the pack budget at a time; the next request cannot
+    // spend bytes already used by the manifest or an earlier sticker.
+    stage_signal_pack(packs, &title, &stickers, |sticker| {
+        let bytes = decrypt_blob(
+            &fetch_signal(
+                &agent,
+                &id,
+                SignalAsset::Sticker(sticker.id),
+                &mut budget,
+                deadline,
+            )?,
+            &key,
+        )?;
+        let webp = webp_bytes(bytes).ok_or("A Signal sticker could not be read")?;
+        let info = crate::sticker_meta::StickerInfo {
+            pack_id: pack_id.clone(),
+            pack_name: title.clone(),
+            emojis: sticker.emoji.iter().cloned().collect(),
+            ..Default::default()
+        };
+        Ok(crate::sticker_meta::write(&webp, &info).unwrap_or(webp))
+    })
+}
+
+fn stage_signal_pack(
+    packs: &Path,
+    title: &str,
+    stickers: &[ManifestSticker],
+    mut load: impl FnMut(&ManifestSticker) -> Result<Vec<u8>, String>,
+) -> Result<String, String> {
+    std::fs::create_dir_all(packs).map_err(|_| "Could not create the sticker pack folder")?;
+    let staging = tempfile::tempdir_in(packs).map_err(|_| "Could not stage the sticker pack")?;
+    // Only the inner folder holds images, so a concurrent library refresh
+    // cannot see an incomplete pack.
+    let images = staging.path().join("pack");
+    std::fs::create_dir(&images).map_err(|_| "Could not stage the sticker pack")?;
+    let mut remaining = MAX_ARCHIVE_BYTES;
+    for (index, sticker) in stickers.iter().enumerate() {
+        let bytes = load(sticker)?;
+        if bytes.len() as u64 > MAX_ENTRY_BYTES.min(remaining) {
+            return Err(SIGNAL_TOO_LARGE.to_owned());
         }
-    });
-    // Keep each sticker's emoji in the file, where search and WhatsApp read it.
-    let files: Vec<Vec<u8>> = blobs
-        .into_iter()
-        .zip(&stickers)
-        .filter_map(|(blob, sticker)| {
-            let webp = webp_bytes(blob?)?;
-            let info = crate::sticker_meta::StickerInfo {
-                pack_id: format!("signal.{id}"),
-                pack_name: title.clone(),
-                emojis: sticker.emoji.iter().cloned().collect(),
-                ..Default::default()
-            };
-            Some(crate::sticker_meta::write(&webp, &info).unwrap_or(webp))
-        })
-        .collect();
-    write_pack(packs, &title, files)
+        remaining -= bytes.len() as u64;
+        std::fs::write(images.join(format!("{index:03}.webp")), bytes)
+            .map_err(|_| "Could not write the sticker pack")?;
+    }
+    let _names = PACK_NAMES.lock().unwrap();
+    for name in pack_names(title) {
+        let dest = packs.join(&name);
+        match std::fs::symlink_metadata(&dest) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("Could not inspect the sticker pack folder".to_owned()),
+        }
+        std::fs::rename(&images, &dest).map_err(|_| "Could not publish the sticker pack")?;
+        return Ok(name);
+    }
+    Err("Too many sticker packs have this name".to_owned())
 }
 
 /// Imports a .wastickers or zip archive. Uses `title.txt` or the filename as title.
@@ -568,31 +717,42 @@ fn encode_animated(frames: Vec<(image::RgbaImage, u32)>) -> Option<Vec<u8>> {
 
 /// Creates a unique pack directory from a sanitized title.
 pub(super) fn unique_pack_dir(root: &Path, title: &str) -> Result<PathBuf, String> {
-    let clean: String = title
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
-        .take(60)
-        .collect();
-    let base = if clean.trim().is_empty() {
-        "Stickers".to_owned()
-    } else {
-        clean.trim().to_owned()
-    };
-    for attempt in 0..100 {
-        let name = if attempt == 0 {
-            base.clone()
-        } else {
-            format!("{base} {}", attempt + 1)
-        };
-        let dir = root.join(&name);
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir)
-                .map_err(|error| format!("Could not create the pack folder: {error}"))?;
-            return Ok(dir);
+    let _names = PACK_NAMES.lock().unwrap();
+    std::fs::create_dir_all(root)
+        .map_err(|error| format!("Could not create the pack folder: {error}"))?;
+    for name in pack_names(title) {
+        let dir = root.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("Could not create the pack folder: {error}")),
         }
     }
     Err("Too many sticker packs have this name".to_owned())
+}
+
+fn pack_names(title: &str) -> impl Iterator<Item = String> {
+    let clean: String = title
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+        .take(60)
+        .collect();
+    let clean = clean.trim_matches([' ', '.']);
+    let base = if clean.is_empty() {
+        "Stickers".to_owned()
+    } else {
+        clean.to_owned()
+    };
+    (0..100).map(move |attempt| {
+        if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base} {}", attempt + 1)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -628,6 +788,146 @@ mod tests {
             );
             assert!(!looks_like_signal_url(&url), "{key}");
         }
+    }
+
+    #[test]
+    fn only_official_signal_pack_links_produce_credential_free_cdn_paths() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let key = "ab".repeat(32);
+        let fragment = format!("pack_id={id}&pack_key={key}");
+        for address in [
+            "http://signal.art/addstickers/",
+            "https://signal.art.evil.invalid/addstickers/",
+            "https://person@signal.art/addstickers/",
+            "https://signal.art:443/addstickers/",
+            "https://signal.art/other/",
+            "https://signal.art/addstickers/?pack_id=wrong",
+        ] {
+            let error = official_signal_link(&format!("{address}#{fragment}")).unwrap_err();
+            assert_eq!(error, "Copy the full signal.art link");
+        }
+        assert!(!looks_like_signal_url(&fragment));
+        let (valid_id, _) =
+            official_signal_link(&format!("https://signal.art/addstickers/#{fragment}")).unwrap();
+        assert_eq!(
+            SignalAsset::Manifest.endpoint(&valid_id),
+            format!("https://cdn.signal.org/stickers/{id}/manifest.proto")
+        );
+        assert_eq!(
+            SignalAsset::Sticker(17).endpoint(&valid_id),
+            format!("https://cdn.signal.org/stickers/{id}/full/17")
+        );
+    }
+
+    #[test]
+    fn a_redirect_or_compressed_signal_body_is_rejected_without_reading_it() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("must reject this response before reading its body");
+            }
+        }
+        let agent = signal_agent().unwrap();
+        assert_eq!(agent.config().max_redirects(), 0);
+        assert!(agent.config().https_only());
+        let redirect = ureq::http::Response::builder()
+            .status(302)
+            .header("Location", "https://example.invalid/sticker")
+            .body(ureq::Body::builder().reader(Unreadable))
+            .unwrap();
+        let compressed = ureq::http::Response::builder()
+            .status(200)
+            .header("Content-Encoding", "gzip")
+            .body(ureq::Body::builder().reader(Unreadable))
+            .unwrap();
+        let mut budget = 5;
+        assert_eq!(
+            read_signal_response(redirect, 5, &mut budget).unwrap_err(),
+            "signal.art request failed (HTTP 302)"
+        );
+        assert!(read_signal_response(compressed, 5, &mut budget).is_err());
+        assert_eq!(budget, 5);
+    }
+
+    #[test]
+    fn signal_responses_share_a_budget_and_never_read_past_it() {
+        let mut budget = 7;
+        let response = ureq::http::Response::new(ureq::Body::builder().data(b"abcd".to_vec()));
+        assert_eq!(
+            read_signal_response(response, 5, &mut budget).unwrap(),
+            b"abcd"
+        );
+        assert_eq!(budget, 3);
+
+        let mut oversized = io::Cursor::new(b"abcdef");
+        assert_eq!(
+            read_signal_payload(&mut oversized, Some(6), 8, &mut budget).unwrap_err(),
+            SIGNAL_TOO_LARGE
+        );
+        assert_eq!(oversized.position(), 0);
+        assert_eq!(budget, 3);
+
+        assert_eq!(
+            read_signal_payload(&mut oversized, None, 8, &mut budget).unwrap_err(),
+            SIGNAL_TOO_LARGE
+        );
+        assert_eq!(
+            oversized.position(),
+            3,
+            "no byte past the aggregate limit was read"
+        );
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn a_framed_body_can_fill_the_budget_and_a_truncated_body_is_not_accepted() {
+        let mut budget = 3;
+        assert_eq!(
+            read_signal_payload(&b"abc"[..], Some(3), 8, &mut budget).unwrap(),
+            b"abc"
+        );
+        assert_eq!(budget, 0);
+
+        let mut budget = 9;
+        assert_eq!(
+            read_signal_payload(&b"abc"[..], Some(4), 8, &mut budget).unwrap_err(),
+            "The signal.art response was incomplete"
+        );
+        assert_eq!(budget, 6);
+    }
+
+    #[test]
+    fn a_failed_signal_import_removes_staging_and_a_retry_preserves_existing_packs() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("Fixture");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("000.webp"), b"previous").unwrap();
+        let stickers = [
+            ManifestSticker { id: 0, emoji: None },
+            ManifestSticker { id: 1, emoji: None },
+        ];
+        let failed = stage_signal_pack(root.path(), "Fixture", &stickers, |sticker| {
+            if sticker.id == 0 {
+                Ok(b"first".to_vec())
+            } else {
+                Err(SIGNAL_TOO_LARGE.to_owned())
+            }
+        });
+        assert_eq!(failed.unwrap_err(), SIGNAL_TOO_LARGE);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+
+        let name =
+            stage_signal_pack(root.path(), "Fixture", &stickers, |_| Ok(b"new".to_vec())).unwrap();
+        assert_eq!(name, "Fixture 2");
+        assert_eq!(
+            std::fs::read(existing.join("000.webp")).unwrap(),
+            b"previous"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read(root.path().join(name).join("001.webp")).unwrap(),
+            b"new"
+        );
     }
 
     #[test]

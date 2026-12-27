@@ -424,7 +424,7 @@ impl Store {
             return Ok(changes);
         }
         let removed = match event {
-            Event::Delete { chat, id } | Event::Mark { chat, id, gone: true, .. } => message_paths(&tx, chat, Some(id))?,
+            Event::Delete { chat, id, .. } | Event::Mark { chat, id, gone: true, .. } => message_paths(&tx, chat, Some(id))?,
             Event::ChatGone { chat } | Event::ChatCleared { chat } => message_paths(&tx, chat, None)?,
             _ => Vec::new(),
         };
@@ -1133,7 +1133,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             }
             out.touch(chat);
         }
-        Event::Delete { chat, id } => {
+        Event::Delete { chat, id, .. } => {
             tx.execute("UPDATE messages SET kind = 'deleted', text = '', quote_id = NULL, quote_text = NULL, quote_sender = NULL, path = NULL, mime = NULL, file_name = NULL, link_url = NULL, link_title = NULL, link_text = NULL, pinned = 0, starred = 0 WHERE chat = ? AND id = ?", [chat, id])?;
             tx.execute("UPDATE messages SET quote_text = NULL, quote_id = NULL, quote_sender = NULL WHERE chat = ? AND quote_id = ?", [chat, id])?;
             tx.execute("DELETE FROM thumbs WHERE chat = ? AND id = ?", [chat, id])?;
@@ -1260,7 +1260,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             out.merged.push((from.clone(), to.clone()));
             out.touch(to);
         }
-        Event::Connection { .. } | Event::History { .. } | Event::PhotoChanged { .. } | Event::Presence { .. } | Event::Call { .. } | Event::CallVideo { .. } | Event::Unknown => {}
+        Event::Connection { .. } | Event::LinkPreviewsDisabled { .. } | Event::History { .. } | Event::PhotoChanged { .. } | Event::Presence { .. } | Event::Call { .. } | Event::CallVideo { .. } | Event::ChatLock { .. } | Event::Unknown => {}
     }
     Ok(())
 }

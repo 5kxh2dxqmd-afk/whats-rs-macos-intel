@@ -7,6 +7,9 @@ mod contacts;
 mod extended;
 mod groups;
 mod incoming;
+pub(super) mod interactive;
+mod privacy;
+mod previews;
 mod local;
 mod media;
 mod profile;
@@ -34,6 +37,15 @@ use crate::paths::AccountDirs;
 
 const PROTOCOL: u64 = 1;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn request_timeout(method: &str) -> Duration {
+    // A slow attachment should not tear down an otherwise healthy connection.
+    // Heartbeats retain the shorter deadline even while a transfer is active.
+    match method {
+        "sendFile" | "download" | "postStatus" | "statusMedia" => Duration::from_secs(600),
+        _ => REQUEST_TIMEOUT,
+    }
+}
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 const PAGE_SIZE: usize = 100;
 const STORE_KEY: &str = "baileys_store";
@@ -88,9 +100,12 @@ struct Bridge {
     writer_task: tokio::task::JoinHandle<()>,
     next: u64,
     pending: HashMap<u64, (Request, Instant)>,
+    account_ids: Vec<String>,
 }
 
 enum Request {
+    StickerPacks(Box<local::stickers::Pending>),
+    Privacy(Box<privacy::Pending>),
     Contacts(Box<contacts::Pending>),
     Extended(Box<extended::Pending>),
     Groups(Box<groups::Pending>),
@@ -98,6 +113,7 @@ enum Request {
     Actions(Box<actions::Pending>),
     Calling(Box<calling::Pending>),
     Chats(Box<chats::Pending>),
+    Interactive(Box<interactive::Pending>),
     Media(Box<media::Pending>),
     Profile(Box<profile::Pending>),
     Hello,
@@ -112,6 +128,7 @@ enum Request {
 impl Bridge {
     // A delayed RPC from the old account must never mutate the next archive.
     fn forget_account_requests(&mut self) {
+        self.account_ids.clear();
         self.pending.retain(|_, (request, _)| {
             matches!(
                 request,
@@ -164,6 +181,7 @@ impl Bridge {
             writer_task,
             next: 1,
             pending: HashMap::new(),
+            account_ids: Vec::new(),
         })
     }
 
@@ -171,7 +189,7 @@ impl Bridge {
         let id = self.next;
         self.next += 1;
         self.pending
-            .insert(id, (request, Instant::now() + REQUEST_TIMEOUT));
+            .insert(id, (request, Instant::now() + request_timeout(method)));
         let _ = self.writer.send(format!(
             "{}\n",
             json!({ "id": id, "method": method, "params": params })
@@ -321,6 +339,8 @@ struct Worker<'a> {
     deferred_rx: UnboundedReceiver<Command>,
     dirs: Option<AccountDirs>,
     local: local::State,
+    utilities: utilities::State,
+    previews: previews::State,
     calling: calling::State,
     extended: extended::State,
     statuses: statuses::State,
@@ -342,6 +362,8 @@ impl<'a> Worker<'a> {
             deferred_rx: mpsc::unbounded_channel().1,
             dirs: None,
             local: local::State::default(),
+            utilities: utilities::State::default(),
+            previews: previews::State::default(),
             calling: calling::State::default(),
             extended: extended::State::default(),
             statuses: statuses::State::default(),
@@ -365,6 +387,7 @@ impl<'a> Worker<'a> {
                 self.deferred = Some(tx);
                 self.deferred_rx = rx;
             } else {
+                previews::reset(self);
                 self.deferred = None;
                 self.deferred_rx.close();
             }
@@ -386,12 +409,9 @@ impl<'a> Worker<'a> {
         config: &Config,
         commands: &mut UnboundedReceiver<Command>,
     ) -> crate::archive::Result<Action> {
-        self.ui.emit(Event::Chats(self.archive.chats()?));
-        self.ui.emit(Event::Contacts(self.archive.contacts()?));
-        self.ui.emit(Event::Drafts(self.archive.drafts()?));
-        contacts::emit_labels(self)?;
-        statuses::publish(self)?;
+        previews::reset(self);
         let mut backoff = Duration::from_secs(1);
+        let mut archive_ready = false;
         loop {
             self.link(LinkStatus::Connecting);
             let (action, uptime) = if !config.script.is_file() {
@@ -402,7 +422,7 @@ impl<'a> Worker<'a> {
                 (Action::Wait, Duration::ZERO)
             } else if let Ok(mut bridge) = Bridge::spawn(config) {
                 let started = Instant::now();
-                let action = self.serve(&mut bridge, commands).await;
+                let action = self.serve(&mut bridge, commands, &mut archive_ready).await;
                 let remove_pending = bridge
                     .pending
                     .values()
@@ -474,7 +494,8 @@ impl<'a> Worker<'a> {
                                 "The bridge is unavailable. Reconnect before unlinking.",
                             ).into_owned()));
                         }
-                        Some(command) => { self.command(command, None)?; }
+                        Some(command) if archive_ready => { self.command(command, None)?; }
+                        Some(command) => reject_command(self.ui, self.locale, None, command)?,
                     }
                 }
             }
@@ -485,8 +506,16 @@ impl<'a> Worker<'a> {
         &mut self,
         bridge: &mut Bridge,
         commands: &mut UnboundedReceiver<Command>,
+        archive_ready: &mut bool,
     ) -> crate::archive::Result<Action> {
-        bridge.ask("hello", json!({ "protocol": PROTOCOL }), Request::Hello);
+        let owner = self.archive.meta(ACCOUNT_KEY)?;
+        let previous_store = self.archive.meta(STORE_KEY)?;
+        bridge.ask("hello", json!({
+            "protocol": PROTOCOL,
+            "accountProof": { "owner": owner.as_deref(), "store": previous_store.as_deref() },
+        }), Request::Hello);
+        *archive_ready = false;
+        self.me = None;
         // Node schedules outbox replay before replying to hello.
         let mut before_hello = Some(Vec::new());
         let mut tick = interval(Duration::from_secs(1));
@@ -501,13 +530,43 @@ impl<'a> Worker<'a> {
                     if let Some(id) = value["id"].as_u64() {
                         match bridge.pending.remove(&id).map(|(request, _)| request) {
                             Some(Request::Hello) => {
-                                let Some(store) = hello_store(&value) else {
-                                    self.link(LinkStatus::Failed("The Baileys bridge protocol is incompatible.".into()));
-                                    return Ok(Action::Wait);
+                                let Some((store, ids)) = hello_proof(&value) else {
+                                    return Ok(self.unverified_account());
                                 };
+                                let allowed = if let Some(owner) = &owner {
+                                    ids.iter().any(|id| id == owner) && previous_store.as_deref() == Some(store)
+                                        && before_hello.as_ref().is_some_and(|frames: &Vec<Value>| {
+                                            frames.iter().all(|frame| frame["seq"].as_u64().is_some())
+                                        })
+                                } else {
+                                    ids.is_empty()
+                                        && before_hello.as_ref().is_some_and(Vec::is_empty)
+                                        && self.archive.meta(SEQUENCE_KEY)?.is_none_or(|seq| seq == "0")
+                                        && self.archive.chats()?.is_empty()
+                                        && self.archive.contacts()?.is_empty()
+                                        && self.archive.drafts()?.is_empty()
+                                        && value["ok"]["lockedChats"].as_array().is_some_and(Vec::is_empty)
+                                };
+                                if !allowed {
+                                    return Ok(self.unverified_account());
+                                }
+                                if !privacy::prepare_replay(&self.archive, &value)? {
+                                    self.link(LinkStatus::Failed("The bridge did not provide chat lock information.".into()));
+                                    return Ok(Action::Wait);
+                                }
                                 self.sequence = self.resume_sequence(store)?;
+                                bridge.account_ids = ids;
+                                self.me.clone_from(&owner);
+                                if self.me.is_some() {
+                                    self.publish_archive()?;
+                                    *archive_ready = true;
+                                }
                                 for event in before_hello.take().unwrap_or_default() {
-                                    self.event(bridge, event)?;
+                                    let action = self.event(bridge, event)?;
+                                    if !matches!(action, Action::Continue) {
+                                        *archive_ready = false;
+                                        return Ok(action);
+                                    }
                                 }
                                 bridge.ask("connect", json!({}), Request::Connect);
                                 Action::Continue
@@ -545,8 +604,12 @@ impl<'a> Worker<'a> {
                         deferred.push(value);
                         Action::Continue
                     } else {
-                        self.event(bridge, value)?;
-                        Action::Continue
+                        let action = self.event(bridge, value)?;
+                        if !*archive_ready && self.me.is_some() && matches!(action, Action::Continue) {
+                            self.publish_archive()?;
+                        }
+                        *archive_ready = self.me.is_some() && matches!(action, Action::Continue);
+                        action
                     }
                 }
                 Some(command) = self.deferred_rx.recv(), if self.deferred.is_some() => {
@@ -573,7 +636,7 @@ impl<'a> Worker<'a> {
                         Action::Continue
                     }
                 }
-                command = commands.recv() => match command {
+                command = commands.recv(), if before_hello.is_none() => match command {
                     Some(cmd @ (Command::PickProfilePicture | Command::PickGroupPicture(_))) if self.link.is_connected() && self.me.is_some() => {
                         if !picking {
                             let group = match cmd {
@@ -602,17 +665,24 @@ impl<'a> Worker<'a> {
                         Action::Continue
                     }
                     None | Some(Command::Shutdown) => Action::Stop,
-                    Some(Command::Unlink) if before_hello.is_some() => {
-                        self.ui.emit(Event::Error(gettext(
-                            self.locale,
-                            "Wait for WhatsApp to connect before unlinking.",
-                        ).into_owned()));
+                    Some(command) if *archive_ready || matches!(&command,
+                        Command::SetLocale(_) | Command::PairWithPhone(_) | Command::Reconnect
+                        | Command::Relink | Command::Resumed | Command::Unlink | Command::RemoveAccount
+                        // The UI sends these once, before first pairing completes.
+                        | Command::SetDownloadFolder(_) | Command::SetPreferredDevices(_)
+                        | Command::SetKeepChatsArchived(_) | Command::SetHistoryPrefetch { .. }
+                        | Command::SetChatExportAllowed(_) | Command::CancelChatExport
+                    ) => self.command(command, Some(bridge))?,
+                    Some(command) => {
+                        reject_command(self.ui, self.locale, None, command)?;
                         Action::Continue
                     }
-                    Some(command) => self.command(command, before_hello.is_none().then_some(&mut *bridge))?,
                 },
                 _ = tick.tick() => {
                     extended::tick(self);
+                    if before_hello.is_none() && self.link.is_connected() {
+                        extended::pump_prefetch(self, bridge)?;
+                    }
                     let now = Instant::now();
                     if bridge.writer_task.is_finished() || bridge.pending.values().any(|(_, deadline)| *deadline <= now) {
                         Action::Retry
@@ -650,9 +720,29 @@ impl<'a> Worker<'a> {
         Ok(sequence)
     }
 
-    fn event(&mut self, bridge: &mut Bridge, value: Value) -> crate::archive::Result<()> {
+    fn publish_archive(&self) -> crate::archive::Result<()> {
+        self.ui.emit(Event::Chats(self.archive.chats()?));
+        self.ui.emit(Event::Contacts(self.archive.contacts()?));
+        self.ui.emit(Event::Drafts(self.archive.drafts()?));
+        contacts::emit_labels(self)?;
+        self.ui.emit(Event::Communities(self.archive.communities()?));
+        statuses::publish(self)
+    }
+
+    fn unverified_account(&mut self) -> Action {
+        self.me = None;
+        self.link(LinkStatus::Failed(
+            "Could not verify the WhatsApp account for this archive.".into(),
+        ));
+        Action::Wait
+    }
+
+    fn event(&mut self, bridge: &mut Bridge, value: Value) -> crate::archive::Result<Action> {
         let sequence = value["seq"].as_u64();
         if let Some(seq) = sequence {
+            if self.me.is_none() {
+                return Ok(self.unverified_account());
+            }
             if seq > self.sequence {
                 let cleanup = media::before_event(self, &value)?;
                 self.archive.begin_batch()?;
@@ -675,19 +765,27 @@ impl<'a> Worker<'a> {
                 }
             }
             bridge.ask("ack", json!({ "seq": seq }), Request::Ack);
-            return Ok(());
+            return Ok(Action::Continue);
+        }
+        if self.me.is_none() && value["event"] != "connection" {
+            return Ok(Action::Continue);
         }
         if statuses::is_event(&value) {
-            return statuses::event(self, &value);
+            statuses::event(self, &value)?;
+            return Ok(Action::Continue);
         }
         match value["event"].as_str() {
             Some("historyPage") => extended::event(self, &value),
             Some(name) if name.starts_with("call") => calling::event(self, &value),
             Some("photoChanged") => profile::photo_changed(self, bridge, &value),
+            Some("linkPreviewsDisabled") => previews::event(self, &value),
             Some("groupChanged") => groups::event(self, bridge, &value)?,
             Some("connection") => match value["state"].as_str() {
                 Some("connecting") => self.link(LinkStatus::Connecting),
                 Some("pairing") => {
+                    if self.me.is_some() {
+                        return Ok(self.unverified_account());
+                    }
                     let pair_code = match &self.link {
                         LinkStatus::Unlinked { pair_code, .. } => pair_code.clone(),
                         _ => None,
@@ -703,16 +801,22 @@ impl<'a> Worker<'a> {
                     });
                 }
                 Some("open") => {
-                    if let Some(id) = string(&value["user"]["id"]) {
-                        if self.me.as_ref().is_some_and(|previous| previous != &id) {
-                            bridge.forget_account_requests();
+                    let Some(id) = account_id(&value["user"]["id"]) else {
+                        return Ok(self.unverified_account());
+                    };
+                    if self.me.is_none() {
+                        if !bridge.account_ids.is_empty() || !self.set_account(id)? {
+                            return Ok(self.unverified_account());
                         }
-                        self.set_account(&id)?;
-                        self.me = Some(id);
-                        profile::connected(self, bridge, value["user"]["name"].as_str())?;
+                        bridge.account_ids.push(id.into());
+                        self.me = Some(id.into());
+                    } else if !bridge.account_ids.iter().any(|owner| owner == id) {
+                        return Ok(self.unverified_account());
                     }
+                    profile::connected(self, bridge, value["user"]["name"].as_str())?;
                     self.link(LinkStatus::Connected);
                     statuses::pump(self, bridge)?;
+                    groups::refresh_communities(self, bridge, false)?;
                     bridge.ask("presence", json!({ "online": self.online }), Request::Quiet);
                     if let Some(chat) = &self.watched_chat {
                         groups::refresh(self, bridge, chat)?;
@@ -746,22 +850,16 @@ impl<'a> Worker<'a> {
             }
             _ => {}
         }
-        Ok(())
+        Ok(Action::Continue)
     }
 
-    fn set_account(&mut self, id: &str) -> crate::archive::Result<()> {
+    fn set_account(&self, id: &str) -> crate::archive::Result<bool> {
         let stored = self.archive.meta(ACCOUNT_KEY)?;
         if stored.as_deref().is_some_and(|stored| stored != id) {
-            let store = self.archive.meta(STORE_KEY)?;
-            self.logged_out()?;
-            if let Some(store) = store {
-                self.archive.set_meta(STORE_KEY, &store)?;
-            }
-            self.archive
-                .set_meta(SEQUENCE_KEY, &self.sequence.to_string())?;
+            return Ok(false);
         }
         self.archive.set_meta(ACCOUNT_KEY, id)?;
-        Ok(())
+        Ok(true)
     }
 
     fn logged_out(&mut self) -> crate::archive::Result<()> {
@@ -772,10 +870,14 @@ impl<'a> Worker<'a> {
         self.clear_watched_typing();
         self.watched_chat = None;
         self.mapping = baileys_mapping::Mapping::default();
+        let store = self.archive.meta(STORE_KEY)?;
         self.archive.begin_batch()?;
         self.archive.clear()?;
         // The running bridge retains the store id and its sequence counter
-        // when logout empties its outbox.
+        // when logout empties its outbox. There is no remaining replay cursor.
+        if let Some(store) = store {
+            self.archive.set_meta(STORE_KEY, &store)?;
+        }
         self.archive.end_batch()?;
         media::reset(self);
         self.link(LinkStatus::LoggedOut);
@@ -785,6 +887,8 @@ impl<'a> Worker<'a> {
     fn response(&mut self, request: Request, value: &Value) -> crate::archive::Result<Action> {
         let ok = value.get("ok");
         match request {
+            Request::StickerPacks(p) => local::stickers::response(self, *p, value)?,
+            Request::Privacy(p) => privacy::response(self, *p, value)?,
             Request::Contacts(p) => contacts::response(self, *p, value)?,
             Request::Extended(p) => extended::response(self, *p, value)?,
             Request::Groups(p) => groups::response(self, *p, value)?,
@@ -792,6 +896,7 @@ impl<'a> Worker<'a> {
             Request::Actions(p) => actions::response(self, *p, value)?,
             Request::Calling(p) => calling::response(self, *p, value)?,
             Request::Chats(p) => chats::response(self, *p, value)?,
+            Request::Interactive(p) => interactive::response(self, *p, value)?,
             Request::Media(p) => media::response(self, *p, value)?,
             Request::Profile(p) => profile::response(self, *p, value)?,
             Request::Ack | Request::Connect if ok.is_none() => return Ok(Action::Retry),
@@ -831,6 +936,9 @@ impl<'a> Worker<'a> {
                 {
                     message["ts"] = json!(timestamp);
                 }
+                if let Some(result) = ok {
+                    previews::sent(&mut message, result);
+                }
                 self.finish_send(message, ok.is_some())?;
             }
             Request::Logout { remove: true } => return Ok(Action::Remove),
@@ -854,13 +962,16 @@ impl<'a> Worker<'a> {
             for (_, (request, _)) in bridge.pending.drain() {
                 match request {
                     Request::Send(message, _) => self.finish_send(message, false)?,
-                    Request::Contacts(_)
+                    Request::StickerPacks(_)
+                    | Request::Privacy(_)
+                    | Request::Contacts(_)
                     | Request::Extended(_)
                     | Request::Groups(_)
                     | Request::Statuses(_)
                     | Request::Actions(_)
                     | Request::Calling(_)
                     | Request::Chats(_)
+                    | Request::Interactive(_)
                     | Request::Media(_)
                     | Request::Profile(_) => {
                         // A lost response cannot establish success. Never retry a mutation
@@ -938,6 +1049,9 @@ impl<'a> Worker<'a> {
             });
             return Ok(Action::Continue);
         }
+        if actions::query(self, &command)? {
+            return Ok(Action::Continue);
+        }
         let Some(command) = local::command(self, command)? else {
             return Ok(Action::Continue);
         };
@@ -950,22 +1064,32 @@ impl<'a> Worker<'a> {
         let Some(command) = utilities::command(self, command)? else {
             return Ok(Action::Continue);
         };
+        let Some(command) = extended::local_command(self, command) else {
+            return Ok(Action::Continue);
+        };
         let Some(command) = statuses::local(self, command)? else {
+            return Ok(Action::Continue);
+        };
+        let Some(command) = chats::local_command(self, self.link.is_connected() && bridge.is_some(), command)? else {
             return Ok(Action::Continue);
         };
         let command = if self.link.is_connected()
             && let Some(b) = bridge.as_deref_mut()
         {
-            let mut next = Some(command);
+            let mut next = local::stickers::bridge_command(self, b, command, |pending| {
+                Request::StickerPacks(Box::new(pending))
+            })?;
             for handle in [
                 actions::command,
                 chats::command,
+                interactive::command,
                 media::command,
                 profile::command,
                 calling::command,
                 extended::command,
                 groups::command,
                 contacts::command,
+                privacy::command,
                 statuses::command,
             ] {
                 let Some(cmd) = next else {
@@ -1024,11 +1148,13 @@ impl<'a> Worker<'a> {
                     ));
                 }
             }
+            Command::FetchLinkPreview { url } => previews::fetch(self, url),
             Command::SendText {
                 chat,
                 text,
                 quoting,
                 mentions,
+                preview,
                 ..
             } => {
                 if let Some(bridge) = bridge.filter(|_| self.link.is_connected()) {
@@ -1057,12 +1183,16 @@ impl<'a> Worker<'a> {
                             "text": row.content.summary() })),
                         "mentions": mentions.iter().filter_map(|id| id.split_once('@').map(|(user, _)| json!({ "id": id, "user": user }))).collect::<Vec<_>>(),
                     });
-                    bridge.ask("send", json!({ "chat": chat, "id": id, "text": text, "quote": quote, "mentions": mentions, "fresh": fresh }), Request::Send(fallback, quoting));
+                    let preview = previews::outgoing(self, &text, preview);
+                    bridge.ask("send", json!({ "chat": chat, "id": id, "text": text, "quote": quote, "mentions": mentions, "fresh": fresh, "preview": preview }), Request::Send(fallback, quoting));
                 } else {
                     self.refuse_text(chat, text, quoting, Refusal::Offline);
                 }
             }
             Command::LoadChat { chat, before } => {
+                if before.is_none() {
+                    actions::load_chat(self, &chat)?;
+                }
                 if before.is_none() && self.watched_chat.as_deref() != Some(chat.as_str()) {
                     self.clear_watched_typing();
                     self.watched_chat = Some(chat.clone());
@@ -1089,6 +1219,7 @@ impl<'a> Worker<'a> {
             }
             Command::EnsureChat { chat, name } => {
                 self.archive.ensure_chat(&chat, &name)?;
+                privacy::protect(&self.archive, &chat)?;
                 self.emit_chat(&chat)?;
             }
             Command::SaveDraft { chat, text } => self.archive.set_draft(&chat, &text, now())?,
@@ -1128,6 +1259,9 @@ impl<'a> Worker<'a> {
                     message,
                     recipients,
                 }));
+            }
+            Command::MarkPlayed { chat, message, .. } => {
+                interactive::store_played(self, &chat, &message)?;
             }
             Command::SetOnline(online) => {
                 self.online = online;
@@ -1184,6 +1318,7 @@ fn reject_command(
     command: Command,
 ) -> crate::archive::Result<()> {
     use Command::*;
+    actions::reject_optimistic(ui, archive, &command)?;
 
     let unavailable = || {
         gettext(
@@ -1756,10 +1891,27 @@ fn reject_command(
     Ok(())
 }
 
-fn hello_store(reply: &Value) -> Option<&str> {
+fn hello_proof(reply: &Value) -> Option<(&str, Vec<String>)> {
     let hello = &reply["ok"];
     let store = hello["store"].as_str()?;
-    (hello["protocol"].as_u64() == Some(PROTOCOL) && !store.is_empty()).then_some(store)
+    if hello["protocol"].as_u64() != Some(PROTOCOL) || store.trim().is_empty() {
+        return None;
+    }
+    let ids = match hello.get("account")? {
+        Value::Null => Vec::new(),
+        Value::Array(ids) if (1..=2).contains(&ids.len()) => {
+            ids.iter().map(|id| account_id(id).map(str::to_owned)).collect::<Option<Vec<_>>>()?
+        }
+        _ => return None,
+    };
+    Some((store, ids))
+}
+
+fn account_id(value: &Value) -> Option<&str> {
+    let id = value.as_str()?;
+    let (user, server) = id.split_once('@')?;
+    (!user.is_empty() && user.bytes().all(|byte| byte.is_ascii_digit())
+        && matches!(server, "s.whatsapp.net" | "lid")).then_some(id)
 }
 
 fn string(value: &Value) -> Option<String> {
@@ -1782,6 +1934,24 @@ fn message_id() -> String {
 }
 
 fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event>> {
+    if let Some(events) = privacy::persist(archive, value)? {
+        return Ok(events);
+    }
+    if matches!(value["event"].as_str(), Some("messages" | "forwarded")) {
+        // Record forwarding limits before the normal message/metadata merge.
+        actions::persist(archive, value)?;
+    }
+    if value["event"] == "delete" && value["reason"] == "revoke"
+        && let (Some(chat), Some(id)) = (value["chat"].as_str(), value["id"].as_str())
+    {
+        let mut events = Vec::new();
+        if archive.message(chat, id)?.is_some() {
+            incoming::revoke(archive, chat, id, &mut events)?;
+        } else {
+            archive.delete_message(chat, id)?;
+        }
+        return Ok(events);
+    }
     if value["event"] == "contacts" {
         return contacts::persist(archive, value);
     }
@@ -1839,6 +2009,9 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
         .collect();
     for event in mapped {
         match event {
+            Event::MessageDeleted { chat, id } => {
+                output.extend(baileys_mapping::expiry::remove(archive, &chat, &id)?);
+            }
             Event::ChatUpdated(chat) if kind == Some("chats") => {
                 if let Some(row) = persist_chat(archive, value, *chat)? {
                     output.push(Event::ChatUpdated(Box::new(row)));
@@ -1857,6 +2030,7 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
                 complete,
             } => {
                 archive.ensure_chat(&chat, crate::model::phone_of(&chat).unwrap_or(&chat))?;
+                privacy::protect(archive, &chat)?;
                 let origin = value["origin"].as_str();
                 let mut incoming = Vec::new();
                 let mut stored = Vec::new();
@@ -1864,6 +2038,7 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
                     let previous = archive.message(&chat, &message.id)?;
                     let is_new = previous.is_none();
                     if let Some(previous) = &previous {
+                        actions::preserve_body(&mut message, previous);
                         baileys_mapping::preserve_poll(&mut message, previous);
                     }
                     media::preserve_replayed_path(&mut message, previous.as_ref());
@@ -1872,6 +2047,9 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
                         archive.settle_direct(&chat, &message.id)?;
                     }
                     if let Some(row) = archive.message(&chat, &message.id)? {
+                        if is_new && matches!(origin, Some("live" | "offline")) {
+                            chats::unarchive_for_message(archive, &chat, row.timestamp)?;
+                        }
                         if is_new && unread.contains(&(chat.clone(), row.id.clone())) {
                             incoming.push(row.clone());
                         }
@@ -1977,6 +2155,7 @@ fn persist_chat(
         }
     }
     archive.upsert_chat(&chat)?;
+    privacy::protect(archive, &chat.id)?;
     if let Some(patch) = patch {
         chats::persist_flags(archive, &chat, patch)?;
     }
@@ -2037,19 +2216,49 @@ mod tests {
     const CHAT: &str = "10000001@s.whatsapp.net";
 
     #[test]
-    fn hello_requires_the_matching_protocol_and_a_store_identity() {
+    fn hello_requires_matching_protocol_and_explicit_account_proof() {
         assert_eq!(
-            hello_store(&json!({ "ok": { "protocol": 1, "store": "fixture" } })),
-            Some("fixture")
+            hello_proof(&json!({ "ok": { "protocol": 1, "store": "fixture", "account": null } })),
+            Some(("fixture", Vec::new()))
         );
-        assert_eq!(
-            hello_store(&json!({ "ok": { "protocol": 2, "store": "fixture" } })),
-            None
-        );
-        assert_eq!(
-            hello_store(&json!({ "ok": { "protocol": 1, "store": "" } })),
-            None
-        );
+        for hello in [
+            json!({ "protocol": 1, "store": "fixture" }),
+            json!({ "protocol": 2, "store": "fixture", "account": null }),
+            json!({ "protocol": 1, "store": "", "account": null }),
+            json!({ "protocol": 1, "store": "fixture", "account": [] }),
+            json!({ "protocol": 1, "store": "fixture", "account": ["1@g.us"] }),
+        ] {
+            assert!(hello_proof(&json!({ "ok": hello })).is_none());
+        }
+    }
+
+    #[test]
+    fn replay_keeps_edits_and_revokes_but_expiry_removes_the_row() {
+        let archive = Archive::in_memory().unwrap();
+        let frame = json!({"event":"messages","origin":"history","messages":[
+            {"chat":CHAT,"id":"m1","fromMe":false,"kind":"text","text":"original","ts":100}
+        ]});
+        persist(&archive, &frame).unwrap();
+        persist(&archive, &json!({"event":"edit","chat":CHAT,"id":"m1","text":"updated"})).unwrap();
+        persist(&archive, &frame).unwrap();
+        let row = archive.message(CHAT,"m1").unwrap().unwrap();
+        assert!(row.edited);
+        assert_eq!(row.content.summary(), "updated");
+        persist(&archive, &json!({"event":"delete","reason":"revoke","chat":CHAT,"id":"m1"})).unwrap();
+        persist(&archive, &frame).unwrap();
+        assert!(matches!(archive.message(CHAT,"m1").unwrap().unwrap().content, crate::model::Content::Revoked));
+        persist(&archive, &json!({"event":"delete","chat":CHAT,"id":"m1"})).unwrap();
+        assert!(archive.message(CHAT,"m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn transfer_deadlines_do_not_extend_control_requests() {
+        for method in ["sendFile", "download", "postStatus", "statusMedia"] {
+            assert!(request_timeout(method) > REQUEST_TIMEOUT);
+        }
+        for method in ["hello", "ack", "connect", "send", "shutdown"] {
+            assert_eq!(request_timeout(method), REQUEST_TIMEOUT);
+        }
     }
 
     #[test]
@@ -2314,6 +2523,7 @@ mod tests {
         worker.mapping.events(&start);
         assert!(worker.mapping.events(&stop).iter().any(clears_sender));
         worker.mapping.events(&start);
+        worker.logged_out().unwrap();
         worker.set_account("10000003@s.whatsapp.net").unwrap();
         assert!(!worker.mapping.events(&stop).iter().any(clears_sender));
     }
@@ -2364,6 +2574,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_gates_replay_and_connection_on_account_proof() {
+        let node = PathBuf::from(if cfg!(windows) { "node.exe" } else { "node" });
+        if std::process::Command::new(&node).arg("--version").output().is_err() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("proof.mjs");
+        std::fs::write(&script, r#"
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+const data = process.argv[2];
+const mode = basename(data);
+const owner = '10000002@s.whatsapp.net';
+const other = '10000003@s.whatsapp.net';
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  appendFileSync(join(data, 'requests'), method + '\n');
+  let ok = null;
+  if (method === 'hello') {
+    if (mode === 'hello-mismatch') {
+      emit({ event: 'chats', seq: 1, chats: [{ id: '10000001@s.whatsapp.net', name: 'Wrong' }] });
+    }
+    ok = { protocol: 1, store: 'fixture-store', lockedChats: [],
+           account: mode === 'fresh' ? null : [mode === 'hello-mismatch' ? other : owner] };
+  } else if (method === 'connect') {
+    if (mode === 'offline') emit({ event: 'connection', state: 'offline' });
+    if (mode === 'fresh') {
+      emit({ event: 'connection', state: 'pairing', qr: 'fixture-code' });
+      emit({ event: 'connection', state: 'open', user: { id: owner } });
+    }
+    if (mode === 'open-missing') emit({ event: 'connection', state: 'open' });
+    if (mode === 'open-mismatch') emit({ event: 'connection', state: 'open', user: { id: other } });
+  }
+  emit({ id, ok });
+  if (method === 'shutdown') process.exit(0);
+});
+"#).unwrap();
+
+        for mode in ["hello-mismatch", "open-missing", "open-mismatch", "offline", "fresh"] {
+            let data = temp.path().join(mode);
+            std::fs::create_dir(&data).unwrap();
+            let config = Config { node: node.clone(), script: script.clone(), data: data.clone() };
+            let (events, received) = std::sync::mpsc::channel();
+            let ui = Ui { events, waker: Waker::default() };
+            let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+            let owner = "10000002@s.whatsapp.net";
+            if mode != "fresh" {
+                worker.archive.set_meta(STORE_KEY, "fixture-store").unwrap();
+                assert!(worker.set_account(owner).unwrap());
+                worker.archive.ensure_chat(CHAT, "Saved").unwrap();
+            }
+            let (send, mut commands) = mpsc::unbounded_channel();
+            let drive = async {
+                let mut published = false;
+                let mut paired = false;
+                loop {
+                    for event in received.try_iter() {
+                        match event {
+                            Event::Chats(chats) => published |= chats.iter().any(|chat| chat.name == "Saved"),
+                            Event::Link(LinkStatus::Unlinked { qr: Some(_), .. }) => paired = true,
+                            Event::Link(link) => {
+                                let finished = match link {
+                                    LinkStatus::Failed(_) => {
+                                        assert!(matches!(mode, "hello-mismatch" | "open-missing" | "open-mismatch"));
+                                        assert_eq!(published, mode != "hello-mismatch");
+                                        true
+                                    }
+                                    LinkStatus::Disconnected { .. } if mode == "offline" => {
+                                        assert!(published);
+                                        true
+                                    }
+                                    LinkStatus::Connected => {
+                                        assert_eq!(mode, "fresh");
+                                        assert!(paired);
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if finished {
+                                    send.send(Command::Shutdown).unwrap();
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (action, ()) = timeout(Duration::from_secs(12), async {
+                tokio::join!(worker.run(&config, &mut commands), drive)
+            }).await.unwrap();
+            assert!(matches!(action.unwrap(), Action::Stop));
+            let requests = std::fs::read_to_string(data.join("requests")).unwrap();
+            assert!(!requests.lines().any(|method| method == "ack"));
+            assert_eq!(requests.lines().any(|method| method == "connect"), mode != "hello-mismatch");
+            assert_eq!(worker.archive.meta(ACCOUNT_KEY).unwrap().as_deref(), Some(owner));
+            if mode != "fresh" {
+                assert_eq!(worker.archive.chat(CHAT).unwrap().unwrap().name, "Saved");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn subprocess_replays_before_hello_sends_text_and_shuts_down_cleanly() {
         let node = PathBuf::from(if cfg!(windows) { "node.exe" } else { "node" });
         if std::process::Command::new(&node)
@@ -2388,11 +2704,12 @@ createInterface({ input: process.stdin }).on('line', line => {
   let ok = null;
   if (method === 'hello') {
     emit({ event: 'chats', seq: 1, chats: [{ id: '10000001@s.whatsapp.net', name: 'Fixture' }] });
-    ok = { protocol: 1, store: 'fixture-store' };
+    if (params.accountProof?.owner !== '10000002@s.whatsapp.net' ||
+        params.accountProof?.store !== 'fixture-store') throw new Error('expected proof request');
+    ok = { protocol: 1, store: 'fixture-store', lockedChats: [], account: ['10000002@s.whatsapp.net'] };
   } else if (method === 'ack') {
     acknowledged ||= params.seq === 1;
   } else if (method === 'connect') {
-    emit({ event: 'connection', state: 'pairing', qr: 'synthetic-fixture' });
     emit({ event: 'connection', state: 'open', user: { id: '10000002@s.whatsapp.net' } });
     emit({ event: 'messages', seq: 2, origin: 'history', messages: [{
       chat: '10000001@s.whatsapp.net', id: 'incoming', fromMe: false,
@@ -2424,17 +2741,14 @@ createInterface({ input: process.stdin }).on('line', line => {
             waker: Waker::default(),
         };
         let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        worker.archive.set_meta(STORE_KEY, "fixture-store").unwrap();
+        assert!(worker.set_account("10000002@s.whatsapp.net").unwrap());
         let (send, mut commands) = mpsc::unbounded_channel();
         let drive = async {
-            let mut saw_qr = false;
             loop {
                 for event in received.try_iter() {
                     match event {
-                        Event::Link(LinkStatus::Unlinked { qr: Some(qr), .. }) => {
-                            saw_qr = qr == "synthetic-fixture";
-                        }
                         Event::Link(LinkStatus::Connected) => {
-                            assert!(saw_qr);
                             send.send(Command::SendText {
                                 chat: CHAT.into(),
                                 text: "Synthetic outbound".into(),

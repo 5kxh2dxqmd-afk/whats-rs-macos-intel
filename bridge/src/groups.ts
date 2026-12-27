@@ -1,10 +1,12 @@
-import type { GroupMetadata, GroupParticipant, WASocket } from 'baileys';
-import { jidNormalizedUser, S_WHATSAPP_NET } from 'baileys';
-import type { GroupEdit, GroupInvitePreview, GroupParticipantResult, GroupSnapshot } from './protocol.ts';
+import type { BinaryNode, GroupMetadata, GroupParticipant, WAMessage, WASocket } from 'baileys';
+import { getBinaryNodeChild, getBinaryNodeChildren, getBinaryNodeChildString, jidNormalizedUser, proto, S_WHATSAPP_NET } from 'baileys';
+import type { CommunityOverview, CommunitySubgroup, GroupEdit, GroupInvitePreview, GroupParticipantResult, GroupSnapshot } from './protocol.ts';
 
 export const groupId = (id: unknown): id is string => typeof id === 'string' && /^[0-9]+(?:-[0-9]+)?@g\.us$/.test(id);
 const personId = (id: unknown): id is string => typeof id === 'string' && /^[0-9]+@(?:s\.whatsapp\.net|lid)$/.test(id);
 export const inviteCode = (code: unknown): code is string => typeof code === 'string' && /^[A-Za-z0-9]{1,128}$/.test(code);
+export const privateInviteAddress = (chat: unknown, id: unknown): boolean =>
+  personId(chat) && typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 
 export class GroupFailure extends Error {}
 
@@ -25,6 +27,60 @@ export async function groupCall<T>(work: () => Promise<T>): Promise<T> {
 }
 
 type Canonical = (id: string) => string;
+
+type Invite = proto.Message.IGroupInviteMessage;
+export function inviteExpiration(invite: Invite): number | undefined {
+  const value = invite.inviteExpiration;
+  const expires = typeof value === 'number' ? value : value?.toNumber();
+  return typeof expires === 'number' && Number.isSafeInteger(expires) && expires >= 0 ? expires : undefined;
+}
+
+/** Only a standalone invitation (possibly disappearing) is actionable. */
+export function originalGroupInvite(raw: WAMessage | undefined): Invite | undefined {
+  for (let message = raw?.message, depth = 0; message && depth < 4; depth++) {
+    const content = Object.entries(message).filter(([key, value]) => key !== 'messageContextInfo' && value != null);
+    if (content.length !== 1) return undefined;
+    if (message.groupInviteMessage) return message.groupInviteMessage;
+    message = message.ephemeralMessage?.message;
+  }
+  return undefined;
+}
+
+export function privateGroupInvite(
+  raw: WAMessage | undefined,
+  chat: string,
+  id: string,
+  own: string[],
+  canonical: Canonical,
+  now: number,
+) {
+  if (!privateInviteAddress(chat, id) || !raw || raw.key.id !== id || raw.key.fromMe || raw.key.isViewOnce
+    || raw.messageStubType === proto.WebMessageInfo.StubType.REVOKE) return undefined;
+  const sender = raw.key.remoteJid;
+  if (!personId(sender) || canonical(sender) !== canonical(chat) || !own.length
+    || own.some(me => canonical(me) === canonical(sender))) return undefined;
+  const hints = [raw.key.participant, raw.participant, raw.key.participantAlt, raw.key.remoteJidAlt];
+  if (hints.some(hint => hint && (!personId(hint) || canonical(hint) !== canonical(sender)))) return undefined;
+  const invite = originalGroupInvite(raw);
+  if (!invite || !groupId(invite.groupJid) || typeof invite.inviteCode !== 'string'
+    || !/^[A-Za-z0-9+/_-]{1,256}={0,2}$/.test(invite.inviteCode)
+    || invite.contextInfo?.isForwarded || (invite.contextInfo?.forwardingScore ?? 0) > 0) return undefined;
+  const expires = inviteExpiration(invite);
+  if (expires === undefined || expires <= now) return undefined;
+  const type = proto.Message.GroupInviteMessage.GroupType;
+  if (invite.groupType != null && invite.groupType !== type.DEFAULT && invite.groupType !== type.PARENT) return undefined;
+  return {
+    chat: invite.groupJid, key: raw.key, invite, community: invite.groupType === type.PARENT,
+    preview: {
+      chat: invite.groupJid,
+      subject: invite.groupName ?? '',
+      ...(invite.caption ? { description: invite.caption } : {}),
+      // The message cannot attest to approval or membership.
+      approval: false,
+    } satisfies GroupInvitePreview,
+  };
+}
+
 type Member = { id: string; target: string; aliases: string[]; admin: boolean; creator: boolean };
 
 export function memberIds(participant: GroupParticipant): string[] {
@@ -198,4 +254,122 @@ export async function groupLink(sock: WASocket, chat: string, reset: boolean, ac
   const code = reset ? await sock.groupRevokeInvite(chat) : await sock.groupInviteCode(chat);
   if (!inviteCode(code)) throw new GroupFailure('group failed');
   return { code };
+}
+
+function groupNodeId(node: BinaryNode): string {
+  const raw = node.attrs.id;
+  const id = raw && !raw.includes('@') ? `${raw}@g.us` : raw;
+  if (!groupId(id)) throw new GroupFailure('group invalid');
+  return id;
+}
+
+function communityCount(node: BinaryNode): number | undefined {
+  const size = node.attrs.size;
+  if (!size) return getBinaryNodeChildren(node, 'participant').length || undefined;
+  if (!/^\d+$/.test(size)) return undefined;
+  const count = Number(size);
+  return count <= 0xffff_ffff ? count : undefined;
+}
+
+function listChildren(node: BinaryNode | undefined, tag: string): BinaryNode[] {
+  if (!node || (node.content != null && (
+    !Array.isArray(node.content) || node.content.some(child => child.tag !== tag)
+  ))) {
+    throw new GroupFailure('group invalid');
+  }
+  return getBinaryNodeChildren(node, tag);
+}
+
+function subgroup(node: BinaryNode, id: string): CommunitySubgroup {
+  return {
+    id,
+    name: node.attrs.subject,
+    participantCount: communityCount(node),
+    ...(getBinaryNodeChild(node, 'default_sub_group') ? { isDefaultSubgroup: true } : {}),
+    ...(getBinaryNodeChild(node, 'general_chat') ? { isGeneralChat: true } : {}),
+    ...(getBinaryNodeChild(node, 'hidden_group') ? { isHiddenGroup: true } : {}),
+  };
+}
+
+/** Read the same w:g2 stanzas as the pinned socket's communityFetchAllParticipating
+ * and communityFetchLinkedGroups. Those methods collapse a missing list into
+ * an empty one and discard the linked group's flags, which matter on refresh. */
+export async function browseCommunities(sock: WASocket, checkSession: () => void): Promise<{ communities: CommunityOverview[] }> {
+  const overview: BinaryNode = await sock.query({
+    tag: 'iq', attrs: { to: '@g.us', type: 'get', xmlns: 'w:g2' },
+    content: [{ tag: 'participating', attrs: {},
+      content: [{ tag: 'participants', attrs: {} }, { tag: 'description', attrs: {} }],
+    }],
+  }, 8000);
+  checkSession();
+  const dedicated = getBinaryNodeChild(overview, 'communities');
+  const groups = getBinaryNodeChild(overview, 'groups');
+  if (!dedicated && !groups) throw new GroupFailure('group invalid');
+  const allGroups = groups ? listChildren(groups, 'group') : [];
+  const parents = dedicated ? listChildren(dedicated, 'community')
+    : allGroups.filter(node => getBinaryNodeChild(node, 'parent'));
+  const byId = new Set<string>();
+  const communities = parents.map((node): CommunityOverview => {
+    const id = groupNodeId(node);
+    if (byId.has(id) || getBinaryNodeChild(node, 'linked_parent')) throw new GroupFailure('group invalid');
+    byId.add(id);
+    return {
+      id,
+      name: node.attrs.subject,
+      description: getBinaryNodeChildString(getBinaryNodeChild(node, 'description'), 'body') ?? '',
+      participantCount: communityCount(node),
+    };
+  });
+
+  // This participating response may also give stronger flags on groups we
+  // joined. Use them only when both sources agree on the same parent.
+  const joinedById = new Map<string, BinaryNode>();
+  for (const node of allGroups) {
+    if (getBinaryNodeChild(node, 'linked_parent')) joinedById.set(groupNodeId(node), node);
+  }
+  const deadline = Date.now() + 22000;
+  const readLinked = async (community: CommunityOverview) => {
+    checkSession();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    try {
+      const reply: BinaryNode = await sock.query({
+        tag: 'iq', attrs: { to: community.id, type: 'get', xmlns: 'w:g2' },
+        content: [{ tag: 'sub_groups', attrs: {} }],
+      }, Math.min(remaining, 6000));
+      if (groupId(reply?.attrs?.from) && reply.attrs.from !== community.id) throw new GroupFailure('group invalid');
+      const children = listChildren(getBinaryNodeChild(reply, 'sub_groups'), 'group');
+      const seen = new Set<string>();
+      community.subgroups = children.map(node => {
+        const id = groupNodeId(node);
+        const parent = getBinaryNodeChild(node, 'linked_parent')?.attrs.jid;
+        if (seen.has(id) || byId.has(id) || (parent !== undefined && parent !== community.id)) {
+          throw new GroupFailure('group invalid');
+        }
+        seen.add(id);
+        const light = subgroup(node, id);
+        const joined = joinedById.get(id);
+        if (joined && getBinaryNodeChild(joined, 'linked_parent')?.attrs.jid === community.id) {
+          const full = subgroup(joined, id);
+          return {
+            ...light,
+            name: light.name ?? full.name,
+            participantCount: light.participantCount ?? full.participantCount,
+            isDefaultSubgroup: light.isDefaultSubgroup ?? full.isDefaultSubgroup,
+            isGeneralChat: light.isGeneralChat ?? full.isGeneralChat,
+            isHiddenGroup: light.isHiddenGroup ?? full.isHiddenGroup,
+          };
+        }
+        return light;
+      });
+    } catch {
+      // Unknown, unavailable or malformed lists never erase cached links.
+    }
+    checkSession();
+  };
+  for (let start = 0; start < communities.length && Date.now() < deadline; start += 4) {
+    await Promise.all(communities.slice(start, start + 4).map(readLinked));
+  }
+  checkSession();
+  return { communities };
 }

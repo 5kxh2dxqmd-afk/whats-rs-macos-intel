@@ -1,5 +1,6 @@
 //! Desktop jobs that can run before a WhatsApp connection exists.
 
+mod downloads;
 mod files;
 mod pictures;
 
@@ -8,7 +9,41 @@ use crate::i18n::{Locale, gettext};
 use crate::paths::AppDirs;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct State {
+    download_folder: Option<PathBuf>,
+    pub(super) media_facts: std::cell::RefCell<super::media::MediaFacts>,
+}
+
+/// A desktop-only destination captured at the start of a download.
+pub(super) struct DownloadDestination {
+    folder: PathBuf,
+    protected: Vec<PathBuf>,
+    document: Option<String>,
+}
+
+pub(super) fn download_destination(
+    w: &Worker<'_>,
+    chat: &str,
+    content: &crate::model::Content,
+) -> Option<DownloadDestination> {
+    downloads::destination(w, chat, content)
+}
+
+/// The caller must first validate the staged file and current archive row.
+pub(super) fn save_download(
+    destination: &DownloadDestination,
+    staged: &Path,
+) -> io::Result<PathBuf> {
+    downloads::save(destination, staged)
+}
+
+/// Only use this for paths read from the current archive row, never an RPC reply.
+pub(super) fn saved_download_metadata(w: &Worker<'_>, path: &Path) -> Option<fs::Metadata> {
+    downloads::saved_metadata(w, path)
+}
 
 pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Result<Option<Command>> {
     match cmd {
@@ -34,6 +69,7 @@ pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Resul
                 documents,
             });
         }
+        Command::SetDownloadFolder(folder) => w.utilities.download_folder = folder,
         Command::PickDownloadFolder => background(w, |locale| {
             rfd::FileDialog::new()
                 .set_title(gettext(locale, "Choose a folder for downloads"))
@@ -164,6 +200,51 @@ fn plain_metadata(path: &Path) -> io::Result<fs::Metadata> {
 mod tests {
     use super::super::{Action, Archive, Waker, persist};
     use super::*;
+
+    #[test]
+    fn the_offline_worker_applies_and_clears_the_download_folder_preference() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(&dir.path().join("app"));
+        worker.dirs = Some(dirs.account(&crate::model::AccountId::first()));
+        let output = dir.path().join("downloads");
+        fs::create_dir(&output).unwrap();
+        let chat = "10000001@s.whatsapp.net";
+        let content = crate::model::Content::text("synthetic");
+        assert!(download_destination(&worker, chat, &content).is_none());
+        assert!(matches!(
+            worker
+                .command(Command::SetDownloadFolder(Some(output.clone())), None)
+                .unwrap(),
+            Action::Continue
+        ));
+        let destination = download_destination(&worker, chat, &content).unwrap();
+        let staged = dir.path().join("staged.pdf");
+        fs::write(&staged, b"synthetic").unwrap();
+        let saved = save_download(&destination, &staged).unwrap();
+        assert_eq!(
+            saved,
+            output
+                .canonicalize()
+                .unwrap()
+                .join("Account 1")
+                .join("10000001")
+                .join("staged.pdf")
+        );
+        assert!(matches!(
+            worker
+                .command(Command::SetDownloadFolder(None), None)
+                .unwrap(),
+            Action::Continue
+        ));
+        assert!(download_destination(&worker, chat, &content).is_none());
+        assert_eq!(saved_download_metadata(&worker, &saved).unwrap().len(), 9);
+    }
 
     #[test]
     fn the_offline_worker_only_forgets_the_current_missing_attachment() {

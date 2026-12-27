@@ -1,25 +1,29 @@
-//! Local sticker library. Acquisition from a phone or CDN belongs to the bridge.
+//! Account-owned sticker library and pack import.
 use super::*;
 use crate::backend::{sticker_import, sticker_maker};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Component;
 
+mod packs;
+pub(in crate::backend::baileys) use packs::{Pending, bridge_command, response};
+
 const STICKER_BYTES: u64 = 8 * 1024 * 1024;
 const PHOTO_BYTES: u64 = 24 * 1024 * 1024;
 const ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const ARCHIVE_ENTRIES: usize = 512;
+const SIGNAL_STICKERS: usize = 200;
 const RECEIVED: usize = 200;
 const UNSAFE_PATH: &str = "This sticker file is not available";
 const TOO_LARGE: &str = "The sticker archive is too large";
 
 #[derive(Default)]
-pub(super) struct Session(Arc<Mutex<bool>>);
+pub(super) struct Session(Arc<Mutex<bool>>, packs::PreviewState);
 
 impl Session {
     pub(super) fn reset(&mut self) {
         *self.0.lock().unwrap() = true;
-        self.0 = Arc::default();
+        *self = Self::default();
     }
 }
 
@@ -35,7 +39,28 @@ pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Resul
     let packs = saved.join("packs");
     match cmd {
         Command::PickStickerPicture => pick_picture(w),
-        Command::PickStickerArchive => pick_archive(w, dirs),
+        Command::PickStickerArchive => import_pack(w, dirs, Import::Picker),
+        Command::ImportStickerUrl { url } => {
+            if sticker_import::looks_like_signal_url(&url) {
+                import_pack(w, dirs, Import::Signal(url));
+            } else {
+                import_error(w.ui, w.locale, "Copy the full signal.art link");
+            }
+        }
+        Command::ViewStickerPack { chat, message } => {
+            return packs::view(w, chat, message);
+        }
+        Command::AddStickerPack { dir, name } => {
+            packs::add(w, dirs, &dir, &name)?;
+        }
+        Command::SendStickerPack { chat, dir } => {
+            if w.link.is_connected() {
+                return Ok(Some(Command::SendStickerPack { chat, dir }));
+            }
+            w.ui.emit(Event::Error(
+                gettext(w.locale, "Not connected to WhatsApp").into_owned(),
+            ));
+        }
         Command::MakeSticker {
             source,
             crop,
@@ -594,7 +619,18 @@ fn pick_picture(w: &Worker<'_>) {
     });
 }
 
-fn pick_archive(w: &Worker<'_>, dirs: &AccountDirs) {
+enum Import {
+    Picker,
+    Signal(String),
+}
+
+fn import_error(ui: &Ui, locale: Locale, error: &str) {
+    ui.emit(Event::Error(
+        gettext(locale, "Could not add sticker pack: {error}").replace("{error}", error),
+    ));
+}
+
+fn import_pack(w: &Worker<'_>, dirs: &AccountDirs, source: Import) {
     let dirs = dirs.clone();
     let session = Arc::clone(&w.local.sticker_session.0);
     let ui = owned_ui(w);
@@ -604,18 +640,35 @@ fn pick_archive(w: &Worker<'_>, dirs: &AccountDirs) {
     tokio::task::spawn_blocking(move || {
         let imported = (|| {
             let staging = staging?;
-            let Some(path) = rfd::FileDialog::new()
-                .set_title(gettext(locale, "Add a sticker pack"))
-                .add_filter(gettext(locale, "Sticker packs"), &["wastickers", "zip"])
-                .pick_file()
-            else {
-                return Ok(None);
-            };
             if *session.lock().unwrap() {
                 return Ok(None);
             }
-            outside_profile(&dirs, &path)?;
-            let title = import_archive(&path, staging.path())?;
+            let title = match source {
+                Import::Picker => {
+                    let Some(path) = rfd::FileDialog::new()
+                        .set_title(gettext(locale, "Add a sticker pack"))
+                        .add_filter(gettext(locale, "Sticker packs"), &["wastickers", "zip"])
+                        .pick_file()
+                    else {
+                        return Ok(None);
+                    };
+                    if *session.lock().unwrap() {
+                        return Ok(None);
+                    }
+                    outside_profile(&dirs, &path)?;
+                    import_archive(&path, staging.path())?
+                }
+                Import::Signal(url) => {
+                    let title = sticker_import::import_signal_pack(url.trim(), staging.path())?;
+                    packs::checked_files(
+                        &staging.path().join(&title),
+                        packs::PACK_BYTES,
+                        STICKER_BYTES,
+                        SIGNAL_STICKERS,
+                    )?;
+                    title
+                }
+            };
             let ended = session.lock().unwrap();
             if *ended {
                 return Ok(None);
@@ -643,10 +696,7 @@ fn pick_archive(w: &Worker<'_>, dirs: &AccountDirs) {
                     gettext(locale, "Added sticker pack \"{name}\"").replace("{name}", &name),
                 )),
                 Ok(None) => {}
-                Err(error) => ui.emit(Event::Error(
-                    gettext(locale, "Could not add sticker pack: {error}")
-                        .replace("{error}", &error),
-                )),
+                Err(error) => import_error(&ui, locale, &error),
             }
         }
     });
@@ -745,6 +795,25 @@ fn publish_pack(staged: PathBuf, root: &Path, title: &str) -> Result<String, Str
 mod tests {
     use super::*;
     use crate::model::StickerCrop;
+
+    #[test]
+    fn signal_import_accepts_only_the_official_https_pack_link() {
+        let fragment = format!("pack_id={}&pack_key={}", "01".repeat(16), "ab".repeat(32));
+        assert!(sticker_import::looks_like_signal_url(&format!(
+            "https://signal.art/addstickers/#{fragment}"
+        )));
+        for address in [
+            "https://signal.art.invalid/addstickers/",
+            "https://attacker@signal.art/addstickers/",
+            "http://signal.art/addstickers/",
+            "https://signal.art:8080/addstickers/",
+            "https://signal.art/another-path/",
+        ] {
+            assert!(!sticker_import::looks_like_signal_url(&format!(
+                "{address}#{fragment}"
+            )));
+        }
+    }
 
     const CHAT: &str = "10000001@s.whatsapp.net";
 

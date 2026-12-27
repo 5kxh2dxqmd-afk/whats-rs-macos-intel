@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
-import type { GroupMetadata, WASocket } from 'baileys';
+import { proto } from 'baileys';
+import type { BinaryNode, GroupMetadata, WASocket } from 'baileys';
 import { Store } from '../src/store.ts';
 import { WhatsApp } from '../src/wa.ts';
 
@@ -17,6 +18,8 @@ const OWNER = '9003@lid';
 const EXTRA = '10000004@s.whatsapp.net';
 const WRONG = '10000005@s.whatsapp.net';
 const CODE = 'SyntheticInviteCode';
+const COMMUNITY = '223@g.us';
+const SECOND_COMMUNITY = '224@g.us';
 
 class Socket extends EventEmitter {
   ev = this;
@@ -40,6 +43,7 @@ class Socket extends EventEmitter {
     ephemeralDuration: 86400,
   };
   participantResult: { jid: string; phoneNumber?: string; status: string }[] = [];
+  groupQuery?: (node: BinaryNode) => BinaryNode | Promise<BinaryNode>;
   getStatus() { return 'open' }
   async destroy() {}
   async groupMetadata() { return this.membership; }
@@ -52,12 +56,24 @@ class Socket extends EventEmitter {
     this.operations.push(['participants', ...args]);
     return this.participantResult;
   }
-  async query(...args: unknown[]) { this.operations.push(['query', ...args]); }
+  async query(node: BinaryNode, ...args: unknown[]) {
+    this.operations.push(['query', node, ...args]);
+    return this.groupQuery?.(node);
+  }
   async removeProfilePicture(...args: unknown[]) { this.operations.push(['removePicture', ...args]); }
   async groupInviteCode() { this.operations.push(['invite']); return CODE; }
   async groupRevokeInvite() { this.operations.push(['revoke']); return CODE; }
   async groupGetInviteInfo() { return this.membership; }
   async groupAcceptInvite() { this.operations.push(['accept']); return CHAT; }
+  async groupAcceptInviteV4(key: unknown, invite: proto.Message.IGroupInviteMessage) {
+    this.operations.push(['acceptV4', key, invite.groupJid]);
+    return CHAT;
+  }
+  async communityAcceptInviteV4(key: unknown, invite: proto.Message.IGroupInviteMessage) {
+    this.operations.push(['acceptCommunityV4', key, invite.groupJid]);
+    return CHAT;
+  }
+  async communityMetadata() { return this.membership; }
 }
 
 let dir: string, store: Store, socket: Socket, wa: WhatsApp, live: unknown[];
@@ -171,6 +187,106 @@ test('public invite preview is limited, and joining must establish membership', 
   await assert.rejects(wa.groupInviteJoin({ code: CODE }), /group refused/);
 });
 
+function receivePrivateInvite(id: string, fields: Partial<proto.Message.IGroupInviteMessage> = {},
+  key: Partial<proto.IMessageKey> = {}, wrap: (message: proto.IMessage) => proto.IMessage = message => message) {
+  const message = wrap({ groupInviteMessage: {
+    groupJid: CHAT, groupName: 'Fixture group', caption: 'Join us',
+    inviteCode: CODE, inviteExpiration: Math.floor(Date.now() / 1000) + 3600, ...fields,
+  } });
+  socket.emit('messages.upsert', {
+    type: 'notify', messages: [{
+      key: { id, remoteJid: PEER, fromMe: false, ...key },
+      message, messageTimestamp: Math.floor(Date.now() / 1000),
+    }],
+  });
+}
+
+test('a private invite only joins on explicit action and confirms membership with the original key', async () => {
+  receivePrivateInvite('V4');
+  const outbox = store.pending(0);
+  assert.equal(JSON.stringify(outbox).includes(CODE), false);
+  assert.equal(JSON.stringify(outbox).includes(CHAT), false);
+  assert.ok(JSON.stringify(outbox).includes('"canJoin":true'));
+  const target = { chat: PEER, id: 'V4' };
+  assert.deepEqual(await wa.groupInvitePreview(target),
+    { chat: CHAT, subject: 'Fixture group', description: 'Join us', approval: false });
+  assert.equal(socket.operations.length, 0);
+  const joined = await wa.groupInviteJoin(target);
+  assert.equal(joined.chat, CHAT);
+  assert.ok(joined.people.includes(ME));
+  assert.equal(socket.operations.length, 1);
+  const [operation, key, destination] = socket.operations[0]!;
+  assert.equal(operation, 'acceptV4');
+  assert.deepEqual({ ...(key as proto.IMessageKey) }, { remoteJid: PEER, fromMe: false, id: 'V4' });
+  assert.equal(destination, CHAT);
+  receivePrivateInvite('V4'); // Older history must not make an accepted invitation usable again.
+  await assert.rejects(wa.groupInviteJoin(target), /group refused/);
+  assert.equal(socket.operations.length, 1);
+});
+
+test('a known PN/LID alias may locate the invite without rewriting its wire sender', async () => {
+  store.putAlias(PEER_LID, PEER);
+  receivePrivateInvite('alias-v4', {}, { remoteJid: PEER_LID });
+  await wa.groupInvitePreview({ chat: PEER, id: 'alias-v4' });
+  await wa.groupInviteJoin({ chat: PEER, id: 'alias-v4' });
+  const key = socket.operations[0]?.[1] as proto.IMessageKey;
+  assert.equal(key.remoteJid, PEER_LID);
+});
+
+test('private invite actions reject ambiguous, stale, forwarded, edited, or out-of-scope sources', async () => {
+  receivePrivateInvite('actual');
+  receivePrivateInvite('forwarded', { contextInfo: { forwardingScore: 1 } });
+  receivePrivateInvite('expired', { inviteExpiration: 1 });
+  receivePrivateInvite('ours', {}, { fromMe: true });
+  receivePrivateInvite('participant', {}, { participant: WRONG });
+  receivePrivateInvite('group', {}, { remoteJid: CHAT, participant: PEER });
+  receivePrivateInvite('quoted', {}, {}, content => ({ extendedTextMessage: {
+    text: 'Forwarded as a quote', contextInfo: { quotedMessage: content },
+  } }));
+  receivePrivateInvite('edited');
+  socket.emit('messages.update', [{ key: { remoteJid: PEER, id: 'edited' },
+    update: { message: { editedMessage: { message: { conversation: 'Edited' } } } } }]);
+  socket.emit('messages.update', [{ key: { remoteJid: PEER, id: 'late-original' },
+    update: { message: { editedMessage: { message: { conversation: 'Edited before replay' } } } } }]);
+  receivePrivateInvite('late-original');
+  receivePrivateInvite('revoked');
+  socket.emit('messages.delete', { keys: [{ remoteJid: PEER, id: 'revoked' }] });
+  for (const [chat, id] of [
+    [WRONG, 'actual'], [PEER, 'forwarded'], [PEER, 'expired'], [PEER, 'ours'],
+    [PEER, 'participant'], [CHAT, 'group'], [PEER, 'quoted'], [PEER, 'edited'],
+    [PEER, 'late-original'], [PEER, 'revoked'],
+  ] as const) {
+    await assert.rejects(wa.groupInvitePreview({ chat, id }), /group (invalid|refused)/);
+    await assert.rejects(wa.groupInviteJoin({ chat, id }), /group (invalid|refused)/);
+  }
+  assert.deepEqual(socket.operations, []);
+});
+
+test('parent V4 invites use the community method and never report unconfirmed membership as joined', async () => {
+  const parent = proto.Message.GroupInviteMessage.GroupType.PARENT;
+  receivePrivateInvite('parent', { groupType: parent });
+  socket.membership.isCommunity = true;
+  socket.membership.participants.shift();
+  await assert.rejects(wa.groupInviteJoin({ chat: PEER, id: 'parent' }), /group refused/);
+  assert.equal(socket.operations[0]?.[0], 'acceptCommunityV4');
+  await assert.rejects(wa.groupInviteJoin({ chat: PEER, id: 'parent' }), /group refused/);
+  assert.equal(socket.operations.length, 1);
+  socket.membership.participants.unshift({ id: MY_LID, phoneNumber: ME });
+  receivePrivateInvite('parent-new', { groupType: parent });
+  assert.equal((await wa.groupInviteJoin({ chat: PEER, id: 'parent-new' })).community, true);
+});
+
+test('a V4 join cannot run twice in flight or confirm a different group', async () => {
+  receivePrivateInvite('manual-a');
+  receivePrivateInvite('manual-b');
+  let reply!: (id: string) => void;
+  socket.groupAcceptInviteV4 = async () => new Promise(resolve => { reply = resolve; });
+  const first = wa.groupInviteJoin({ chat: PEER, id: 'manual-a' });
+  await assert.rejects(wa.groupInviteJoin({ chat: PEER, id: 'manual-b' }), /group failed/);
+  reply('999@g.us');
+  await assert.rejects(first, /group failed/);
+});
+
 test('socket membership notifications distinguish removal of the active account', () => {
   socket.emit('group-participants.update', { id: CHAT, participants: [{ id: PEER_LID }], action: 'remove' });
   socket.emit('group-participants.update', { id: CHAT, participants: [{ id: MY_LID }], action: 'remove' });
@@ -180,4 +296,67 @@ test('socket membership notifications distinguish removal of the active account'
     { event: 'groupChanged', chat: CHAT, left: true },
     { event: 'groupChanged', chat: CHAT, rejoined: true },
   ]);
+});
+
+function stanza(tag: string, attrs: BinaryNode['attrs'] = {}, content?: BinaryNode['content']): BinaryNode {
+  return { tag, attrs, content };
+}
+
+test('community browsing scopes links to participating parents and keeps confirmed subgroup metadata', async () => {
+  socket.groupQuery = node => {
+    assert.equal(node.attrs.xmlns, 'w:g2');
+    if (node.attrs.to === '@g.us') return stanza('iq', {}, [stanza('groups', {}, [
+      stanza('group', { id: '223', subject: 'Fixture community', size: '8' }, [
+        stanza('parent'),
+        stanza('description', {}, [stanza('body', {}, Buffer.from('Community description'))]),
+      ]),
+      stanza('group', { id: CHAT, subject: 'Announcements' }, [
+        stanza('linked_parent', { jid: COMMUNITY }), stanza('default_sub_group'),
+      ]),
+      stanza('group', { id: '333', subject: 'Unrelated group' }),
+    ])]);
+    assert.equal(node.attrs.to, COMMUNITY);
+    return stanza('iq', { from: COMMUNITY }, [stanza('sub_groups', {}, [
+      stanza('group', { id: CHAT, size: '4' }),
+      stanza('group', { id: '334', subject: 'General' }, [stanza('general_chat'), stanza('hidden_group')]),
+    ])]);
+  };
+  const result = JSON.parse(JSON.stringify(await wa.communities()));
+  assert.deepEqual(result, { communities: [{
+    id: COMMUNITY, name: 'Fixture community', description: 'Community description', participantCount: 8,
+    subgroups: [
+      { id: CHAT, name: 'Announcements', participantCount: 4, isDefaultSubgroup: true },
+      { id: '334@g.us', name: 'General', isGeneralChat: true, isHiddenGroup: true },
+    ],
+  }] });
+  assert.deepEqual(store.pending(0), []);
+});
+
+test('community browsing distinguishes empty lists, missing lists and unrelated linked responses', async () => {
+  const listing = stanza('iq', {}, [stanza('communities', {}, [
+    stanza('community', { id: '223' }), stanza('community', { id: SECOND_COMMUNITY }),
+  ])]);
+  socket.groupQuery = node => node.attrs.to === '@g.us' ? listing
+    : node.attrs.to === COMMUNITY ? stanza('iq', {}, [stanza('sub_groups')]) : stanza('iq');
+  const [empty, missing] = (await wa.communities()).communities;
+  assert.deepEqual(empty?.subgroups, []);
+  assert.equal(missing?.subgroups, undefined);
+  socket.groupQuery = node => node.attrs.to === '@g.us' ? listing
+    : stanza('iq', {}, [stanza('sub_groups', {}, [stanza('group', { id: CHAT }, [
+        stanza('linked_parent', { jid: '888@g.us' }),
+      ])])]);
+  assert.ok((await wa.communities()).communities.every(row => row.subgroups === undefined));
+  socket.groupQuery = () => stanza('iq');
+  await assert.rejects(wa.communities(), /group invalid/);
+});
+
+test('community replies from a departed account cannot escape or start subgroup queries', async () => {
+  let answer!: (value: BinaryNode) => void;
+  socket.groupQuery = () => new Promise(resolve => { answer = resolve; });
+  const browsing = wa.communities();
+  socket.user = { id: WRONG, lid: '9010@lid' };
+  answer(stanza('iq', {}, [stanza('communities', {}, [stanza('community', { id: '223' })])]));
+  await assert.rejects(browsing, /group offline/);
+  assert.equal(socket.operations.length, 1);
+  assert.deepEqual(store.pending(0), []);
 });

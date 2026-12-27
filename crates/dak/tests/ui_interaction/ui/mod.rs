@@ -3479,7 +3479,7 @@ mod tests {
         let mut store = Store::open(&dir.path().join("dak.db")).unwrap();
         let chat = "1@s.whatsapp.net".to_owned();
         let messages = |range: std::ops::RangeInclusive<i64>| -> Vec<crate::protocol::Message> {
-            range.map(|n| crate::protocol::Message { forwarded: None, album: None, thumb: None, link: None, mentions: None,
+            range.map(|n| crate::protocol::Message { forwarded: None, album: None, thumb: None, link: None, mentions: None, ephemeral: None,
                 id: format!("m{n}"), chat: chat.clone(), sender: None, sender_name: None, from_me: false, ts: n, kind: "text".into(), text: format!("t{n}"), status: 3, quote: None, media: None,
             }).collect()
         };
@@ -3565,6 +3565,7 @@ mod tests {
         store.apply(2, &crate::protocol::Event::Messages {
             origin: crate::protocol::Origin::Live,
             messages: vec![crate::protocol::Message {
+                ephemeral: None,
                 id: "m1".into(), chat: chat.into(), sender: Some(peer.into()), sender_name: None,
                 from_me: false, ts: 1000, kind: "text".into(), text: "hello export".into(), status: 3,
                 quote: None, media: None, forwarded: None, album: None, thumb: None, link: None, mentions: None,

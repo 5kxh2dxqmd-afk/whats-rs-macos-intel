@@ -38,9 +38,10 @@ const requests = createInterface({ input: process.stdin, crlfDelay: Infinity });
 requests.on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   if (!Number.isSafeInteger(id)) process.exit(2);
-  if (phase === 'hello' && method === 'hello' && params?.protocol === 1) {
+  if (phase === 'hello' && method === 'hello' && params?.protocol === 1 &&
+      params.accountProof?.owner === null && params.accountProof?.store === null) {
     phase = 'connect';
-    reply(id, { protocol: 1, store: 'desktop-smoke' }, () => mark('hello'));
+    reply(id, { protocol: 1, store: 'desktop-smoke', lockedChats: [], account: null }, () => mark('hello'));
   } else if (phase === 'connect' && method === 'connect') {
     phase = 'ready';
     // The desktop only sends connect after accepting the hello response.

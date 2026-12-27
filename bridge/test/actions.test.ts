@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, test } from 'node:test';
-import { proto } from 'baileys';
+import { generateWAMessageContent, proto } from 'baileys';
 import type { downloadMediaMessage, WASocket } from 'baileys';
 import { Store } from '../src/store.ts';
 import { WhatsApp } from '../src/wa.ts';
@@ -54,7 +54,13 @@ class FakeSocket extends EventEmitter {
   async updateBlockStatus(...a: any[]) { this.calls.push(['block', ...a]) }
   async groupLeave(...a: any[]) { this.calls.push(['leave', ...a]) }
   async createCallLink(type: string) { return `T-${type}` }
-  async fetchPrivacySettings() { return { last: 'all', readreceipts: 'none', odd: undefined } }
+  readReceipts = 'none';
+  privacyFailure = false;
+  async fetchPrivacySettings() {
+    if (this.privacyFailure) throw new Error('privacy unavailable');
+    return { last: 'all', readreceipts: this.readReceipts, odd: undefined };
+  }
+  async sendReceipt(...args: any[]) { this.calls.push(['receipt', ...args]) }
   /** The answers to a question about ourselves, by its name. */
   asked: Record<string, any> = { status: { tag: 'status', attrs: {}, content: Buffer.from('Busy') } };
   async executeUSyncQuery(q: any) {
@@ -102,6 +108,88 @@ test('a message lookup never crosses unrelated chats on an ID collision', async 
   await assert.rejects(wa.forward({chat:OTHER, id:'M1', to:ME}), /not found/);
 });
 
+test('interactive replies resolve the displayed option in its original chat without leaking IDs', async () => {
+  const key = { remoteJid: PEER, id: 'list', fromMe: false };
+  const receiveList = (extra: object = {}) => receive({
+    key,
+    message: { listMessage: {
+      description: 'Pick one', buttonText: 'Menu', listType: proto.Message.ListMessage.ListType.SINGLE_SELECT,
+      sections: [{ title: 'Drinks', rows: [{ title: 'Invalid' }, { title: 'Tea', rowId: 'internal-tea' }] }],
+    } },
+    ...extra,
+  });
+  const [frame] = receiveList().filter(event => event.event === 'messages');
+  assert.deepEqual(frame.messages[0].interactive, [{ label: 'Menu', action: 'select',
+    options: [{ title: 'Tea', section: 'Drinks', description: '' }] }]);
+  const request = { chat: PEER, message: 'list', id: 'reply', button: 0, choice: 0 };
+  await assert.rejects(wa.replyInteractive({ ...request, chat: OTHER }), /option unavailable/);
+  await assert.rejects(wa.replyInteractive({ ...request, button: -1 }), /option unavailable/);
+  await assert.rejects(wa.replyInteractive({ ...request, choice: 1 }), /option unavailable/);
+  await assert.rejects(wa.replyInteractive({ ...request, choice: undefined }), /option unavailable/);
+  store.putRaw(OTHER, 'list', 5, store.getRaw(PEER, 'list')!);
+  await assert.rejects(wa.replyInteractive({ ...request, chat: OTHER }), /option unavailable/);
+  assert.equal(sock.calls.length, 0);
+  assert.deepEqual(await wa.replyInteractive(request), { ts: 1 });
+  const [, chat, content, { quoted }] = sock.calls[0]!;
+  assert.equal(chat, PEER);
+  assert.equal(quoted.key.id, 'list');
+  assert.deepEqual(content.listReply, { title: 'Tea', description: '',
+    listType: proto.Message.ListResponseMessage.ListType.SINGLE_SELECT,
+    singleSelectReply: { selectedRowId: 'internal-tea' } });
+  sock.emit('messages.delete', { keys: [key] });
+  receiveList();
+  await assert.rejects(wa.replyInteractive(request), /option unavailable/);
+  assert.equal(sock.calls.length, 1);
+});
+
+test('interactive quick replies use the pinned template response, with the raw button index', async () => {
+  receive({ message: { interactiveMessage: { body: { text: 'Pick one' }, nativeFlowMessage: { buttons: [
+    { name: 'cta_url', buttonParamsJson: '{"display_text":"Website","url":"https://example.org"}' },
+    { name: 'quick_reply', buttonParamsJson: '{"display_text":"Yes","id":"internal-yes"}' },
+  ] } } } });
+  await wa.replyInteractive({ chat: PEER, message: 'M1', id: 'yes', button: 0 });
+  assert.deepEqual(sock.calls[0]![2], { type: 'template',
+    buttonReply: { id: 'internal-yes', displayText: 'Yes', index: 1 } });
+});
+
+test('played receipts require consent, live privacy and an incoming scoped voice key', async () => {
+  const group = '123456789@g.us';
+  const pt = '987654321@lid';
+  const audioMessage = { ptt: true };
+  const voice = (remoteJid: string, id: string, key: object = {}, message: object = { audioMessage }) =>
+    receive({ key: { remoteJid, id, fromMe: false, ...key }, message });
+  voice(PEER, 'voice');
+  voice(PEER, 'music', {}, { audioMessage: { ptt: false } });
+  voice(PEER, 'own', { fromMe: true });
+  voice(PEER, 'once', {}, { viewOnceMessageV2: { message: { audioMessage } } });
+  voice(group, 'group-voice', { participant: pt });
+  voice(group, 'unknown-sender');
+  const ask = { chat: PEER, id: 'voice', receipts: true };
+  await wa.markPlayed(ask); // Account hides receipts.
+  sock.privacyFailure = true;
+  await wa.markPlayed(ask);
+  sock.privacyFailure = false;
+  sock.readReceipts = 'all';
+  await wa.markPlayed({ ...ask, receipts: false });
+  await wa.markPlayed({ ...ask, chat: OTHER });
+  for (const id of ['music', 'own', 'once']) await wa.markPlayed({ ...ask, id });
+  await wa.markPlayed({ ...ask, chat: group, id: 'unknown-sender' });
+  assert.deepEqual(sock.calls, []);
+  await wa.markPlayed(ask);
+  await wa.markPlayed({ ...ask, chat: group, id: 'group-voice' });
+  assert.deepEqual(sock.calls, [
+    ['receipt', PEER, undefined, ['voice'], 'played'],
+    ['receipt', group, pt, ['group-voice'], 'played'],
+  ]);
+  voice(PEER, 'removed-during-check');
+  sock.fetchPrivacySettings = async () => {
+    sock.emit('messages.delete', { keys: [{ remoteJid: PEER, id: 'removed-during-check', fromMe: false }] });
+    return { last: 'all', readreceipts: 'all', odd: undefined };
+  };
+  await wa.markPlayed({ ...ask, id: 'removed-during-check' });
+  assert.equal(sock.calls.length, 2);
+});
+
 test('text replies require a stored quote in the same chat, including known aliases', async () => {
   const lid = '90123456789@lid';
   receive({ key: { remoteJid: lid, remoteJidAlt: PEER, id: 'M1', fromMe: false } });
@@ -119,7 +207,64 @@ test('text replies require a stored quote in the same chat, including known alia
   assert.equal(quoted.key.remoteJidAlt, PEER);
   assert.equal(quoted.message.conversation, 'hello');
   await wa.send({ chat: PEER, id: 'R2', text: 'Plain text' });
-  assert.deepEqual(sock.calls.at(-1), ['send', PEER, { text: 'Plain text' }, { messageId: 'R2' }]);
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, { text: 'Plain text', linkPreview: null }, { messageId: 'R2' }]);
+});
+
+test('text only carries a composer preview with explicit permission on the current socket', async () => {
+  const text = 'Read (https://EXAMPLE.com).';
+  const matchedText = 'https://EXAMPLE.com';
+  const url = 'https://example.com/';
+  const jpeg = '/9j/2Q==';
+  const draft = { url, matchedText, title: 'Fixture', description: 'Description', jpeg };
+  const setting = (disabled?: boolean) => sock.emit('settings.update', {
+    setting: 'disableLinkPreviews',
+    value: proto.SyncActionValue.PrivacySettingDisableLinkPreviewsAction.decode(
+      proto.SyncActionValue.PrivacySettingDisableLinkPreviewsAction.encode(
+        disabled === undefined ? {} : { isPreviewsDisabled: disabled },
+      ).finish(),
+    ),
+  });
+  let generated: proto.IMessage | undefined;
+  let implicitFetches = 0;
+  sock.sendMessage = async (remoteJid, content, { messageId }) => {
+    sock.calls.push(content);
+    generated = await generateWAMessageContent(content, {
+      upload: async () => { throw new Error('unexpected upload') },
+      getUrlInfo: async () => { implicitFetches++; return undefined },
+    });
+    sock.confirm(messageId);
+    return { key: { id: messageId, remoteJid, fromMe: true }, messageTimestamp: 1, message: generated };
+  };
+  let next = 0;
+  const send = (preview: typeof draft | null | undefined) =>
+    wa.send({ chat: PEER, id: `preview-${++next}`, text, preview });
+
+  assert.deepEqual(await send(draft), { ts: 1 });
+  assert.equal(sock.calls.at(-1).linkPreview, null);
+  setting(false);
+  assert.deepEqual(live.at(-1), { event: 'linkPreviewsDisabled', disabled: false });
+  assert.deepEqual(await send(draft), {
+    ts: 1, link: { url: matchedText, title: 'Fixture', text: 'Description' }, thumb: jpeg,
+  });
+  assert.equal(generated?.extendedTextMessage?.matchedText, matchedText);
+  assert.equal(generated?.extendedTextMessage?.title, 'Fixture');
+  assert.deepEqual(generated?.extendedTextMessage?.jpegThumbnail, Buffer.from(jpeg, 'base64'));
+
+  for (const suppressed of [undefined, null, { ...draft, url: 'https://example.org/' }]) {
+    assert.deepEqual(await send(suppressed), { ts: 1 });
+    assert.equal(sock.calls.at(-1).linkPreview, null);
+  }
+  for (const disabled of [true, undefined]) {
+    setting(disabled);
+    assert.deepEqual(live.at(-1), { event: 'linkPreviewsDisabled', disabled: true });
+    assert.deepEqual(await send(draft), { ts: 1 });
+    assert.equal(sock.calls.at(-1).linkPreview, null);
+  }
+  setting(false);
+  sock.emit('connection.update', { connection: 'connecting' });
+  assert.deepEqual(await send(draft), { ts: 1 });
+  assert.equal(sock.calls.at(-1).linkPreview, null);
+  assert.equal(implicitFetches, 0);
 });
 
 test('text replies cannot quote a revoked, removed or view-once message', async () => {
@@ -231,6 +376,68 @@ test('download refuses view-once from either wrapper or key before opening a tra
   receive({ message: image, key: { remoteJid: PEER, id: 'M1', fromMe: false, isViewOnce: true } });
   await assert.rejects(wa.download(request, transfer), /file not found/);
   await assert.rejects(wa.download({ chat: PEER, id: 'M1', dir }, transfer), /file not found/);
+});
+
+test('sticker sound downloads use only the nested audio of the matching parent and sender', async () => {
+  const dirForSound = join(dir, 'sound');
+  const group = '12345@g.us';
+  const sound = {
+    mimetype: 'audio/ogg; codecs=opus', url: 'https://example.invalid/sound',
+    mediaKey: Buffer.alloc(32, 1), fileLength: 3, seconds: 1,
+  };
+  const sticker = { audioStickerMessage: { message: { stickerMessage: { audioMessage: sound } } } };
+  const key = { remoteJid: group, participant: PEER, id: 'M1', fromMe: false };
+  const frames = receive({ key, message: sticker });
+  const displayed = frames.flatMap(frame => frame.messages ?? []).find(row => row.id === 'M1');
+  assert.equal(displayed.media.stickerAudio, true);
+  assert.ok(!JSON.stringify(displayed).includes('example.invalid'));
+  const motion = { dir: dirForSound, maxBytes: 3,
+    kind: 'stickerAudio' as const, sender: PEER, timestamp: 5, fromMe: false };
+  const request = { chat: group, id: 'M1', motion };
+  let reads = 0;
+  const transfer = (async (m: Parameters<typeof downloadMediaMessage>[0], _type: unknown, _options: unknown, context: unknown) => {
+    reads++;
+    assert.equal(m.key.remoteJid, group);
+    assert.equal(m.key.participant, PEER);
+    assert.equal(m.message?.audioMessage?.url, sound.url);
+    assert.equal(m.message?.stickerMessage, undefined);
+    assert.equal(context, undefined);
+    return Readable.from([Buffer.from('abc')]);
+  }) as unknown as typeof downloadMediaMessage;
+  await assert.rejects(wa.download({ ...request, chat: OTHER }, transfer), /not found/);
+  await assert.rejects(wa.download({ ...request, motion: { ...motion, sender: OTHER } }, transfer), /not available/);
+  await assert.rejects(wa.download({ ...request, motion: { ...motion, timestamp: 6 } }, transfer), /not available/);
+  await assert.rejects(wa.download({ ...request, motion: { ...motion, maxBytes: 2 } }, transfer), /exceeds automatic download limit/);
+  assert.equal(reads, 0);
+  const path = join(dirForSound, 'M1.ogg');
+  assert.deepEqual(await wa.download(request, transfer), { path });
+  assert.equal(readFileSync(path, 'utf8'), 'abc');
+  store.rememberChatLock(group);
+  await assert.rejects(wa.download(request, transfer), /not available/);
+  assert.equal(reads, 1);
+});
+
+test('sticker sound refuses view-once, expired, and mid-transfer locked sources', async () => {
+  const key = { remoteJid: PEER, id: 'M1', fromMe: false };
+  const sticker = (viewOnce: boolean) => ({ stickerMessage: { audioMessage: {
+    mimetype: 'audio/mp4', url: 'https://example.invalid/sound',
+    mediaKey: Buffer.alloc(32, 1), fileLength: 3, viewOnce,
+  } } });
+  const request = { chat: PEER, id: 'M1', motion: { dir: join(dir, 'sound'), maxBytes: 3,
+    kind: 'stickerAudio' as const, sender: PEER, timestamp: 5, fromMe: false } };
+  const shouldNotTransfer = (async () => { assert.fail('protected sticker audio was opened'); }) as unknown as typeof downloadMediaMessage;
+  receive({ key, message: sticker(true) });
+  await assert.rejects(wa.download(request, shouldNotTransfer), /not available/);
+  receive({ key, message: sticker(false) });
+  store.scheduleExpiry(PEER, 'M1', 1);
+  await assert.rejects(wa.download(request, shouldNotTransfer), /not found/);
+  store.cancelExpiry(PEER, 'M1');
+  const lockInFlight = (async () => {
+    store.rememberChatLock(PEER);
+    return Readable.from([Buffer.from('abc')]);
+  }) as unknown as typeof downloadMediaMessage;
+  await assert.rejects(wa.download(request, lockInFlight), /not available/);
+  assert.deepEqual(readdirSync(request.motion.dir), []);
 });
 
 test('history requests use the original key and timestamp; older pages arrive as history', async () => {
@@ -416,6 +623,51 @@ test('expiry deletes cached content once and queues a durable removal', () => {
   assert.equal(store.getRaw(PEER, 'M1'), undefined);
   assert.deepEqual(drain(), [{ event: 'delete', chat: PEER, id: 'M1' }]);
   assert.equal(store.expire(now + 61, wa.id), false);
+  assert.deepEqual(receive({ message: { conversation: 'replayed without timer' } }), []);
+  assert.equal(store.getRaw(PEER, 'M1'), undefined);
+});
+
+test('wire expiry uses the envelope start and duration, not the chat timer or edit time', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const message = { extendedTextMessage: { text: 'temporary', contextInfo: { expiration: 600 } } };
+  const [frame] = receive({
+    message, messageTimestamp: now, ephemeralStartTimestamp: now - 20, ephemeralDuration: 60,
+  });
+  assert.deepEqual(frame.messages[0].ephemeral, { kind: 'disappearing', expiresAt: now + 40 });
+  const [restated] = receive({ message: { conversation: 'partial replay' }, messageTimestamp: now + 500 });
+  assert.deepEqual(restated.messages[0].ephemeral, frame.messages[0].ephemeral);
+  assert.equal(store.expire(now + 40, wa.id), true);
+  assert.equal(store.getRaw(PEER, 'M1'), undefined);
+});
+
+test('past history is removed without exposing text; kept and unknown are not permanent', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const old = { message: { conversation: 'old private text' }, messageTimestamp: now - 60, ephemeralDuration: 60 };
+  assert.deepEqual(receive(old), [{ event: 'delete', chat: PEER, id: 'M1' }]);
+  assert.equal(store.getRaw(PEER, 'M1'), undefined);
+  const key = { remoteJid: PEER, id: 'kept', fromMe: false };
+  const [kept] = receive({ ...old, key, keepInChat: { keepType: proto.KeepType.KEEP_FOR_ALL } });
+  assert.deepEqual(kept.messages[0].ephemeral, { kind: 'kept' });
+  assert.equal(store.expire(now + 600, wa.id), false);
+  const [unknown] = receive({ key: { ...key, id: 'legacy' }, message: old.message });
+  assert.equal(unknown.messages[0].ephemeral, undefined);
+  const [off] = receive({ key: { ...key, id: 'explicit' }, ephemeralDuration: 0 });
+  assert.deepEqual(off.messages[0].ephemeral, { kind: 'permanent' });
+});
+
+test('expired rows and their quoted text cannot leave a queued history page', () => {
+  const now = Math.floor(Date.now() / 1000);
+  store.push({ event: 'messages', origin: 'history', messages: [
+    { chat: PEER, id: 'M1', text: 'hidden', fromMe: false, ts: now - 60, kind: 'text', status: 3 },
+    { chat: PEER, id: 'reply', text: 'reply', fromMe: false, ts: now, kind: 'text', status: 3,
+      quote: { id: 'M1', text: 'hidden' } },
+  ] });
+  store.scheduleExpiry(PEER, 'M1', now);
+  const [frame] = drain();
+  assert.deepEqual(frame.messages.map(({ id }: { id: string }) => id), ['reply']);
+  assert.equal(frame.messages[0].quote.text, 'Message');
+  assert.equal(store.expire(now, wa.id), true);
+  assert.deepEqual(drain(), [{ event: 'delete', chat: PEER, id: 'M1' }]);
 });
 
 test('a masked number never becomes a name', () => {
@@ -458,9 +710,28 @@ test('forward, star, pin and remove reach WhatsApp and report back', async () =>
     { event: 'mark', chat: PEER, id: 'M1', pinned: true, pinnedAt: 1, pinDuration: 2592000 },
     { event: 'mark', chat: PEER, id: 'M1', pinned: false, pinnedAt: 1 },
     { event: 'mark', chat: PEER, id: 'M1', gone: true },
-    { event: 'delete', chat: PEER, id: 'M1' },
+    { event: 'delete', chat: PEER, id: 'M1', reason: 'revoke' },
   ]);
   await assert.rejects(wa.star({ chat: PEER, id: 'nope', starred: true }), /not found/);
+});
+
+test('only explicit revoke confirmations label a durable delete', async () => {
+  const key = (id: string) => ({ remoteJid: PEER, id, fromMe: true });
+  receive({ key: key('local') });
+  sock.sendMessage = async () => { throw new Error('refused') };
+  await assert.rejects(wa.remove({ chat: PEER, id: 'local', everyone: true }), /refused/);
+  assert.deepEqual(drain(), []);
+
+  sock.emit('messages.update', [
+    { key: key('explicit'), update: { message: null, messageStubType: proto.WebMessageInfo.StubType.REVOKE } },
+    { key: key('unknown'), update: { message: null } },
+  ]);
+  sock.emit('messages.delete', { keys: [key('phone-delete')] });
+  assert.deepEqual(drain(), [
+    { event: 'delete', chat: PEER, id: 'explicit', reason: 'revoke' },
+    { event: 'delete', chat: PEER, id: 'unknown' },
+    { event: 'delete', chat: PEER, id: 'phone-delete' },
+  ]);
 });
 
 test('pins preserve the selected duration after acceptance and reject unsupported values', async () => {
@@ -663,6 +934,44 @@ test('legacy clear and delete still clean up chats with no cached messages', asy
     { event: 'chatCleared', chat: PEER },
     { event: 'chatGone', chat: PEER },
   ]);
+});
+
+test('opening and refreshing publish authoritative blocklists without a socket echo', async () => {
+  let blocked = [OTHER, OTHER, 'status@broadcast'];
+  sock.fetchBlocklist = async () => blocked;
+  sock.emit('connection.update', { connection: 'open' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(drain().filter(e => e.event === 'blocklist'), [
+    { event: 'blocklist', chats: [OTHER] },
+  ]);
+
+  blocked = [];
+  assert.deepEqual(await wa.fetchBlocklist(), { chats: [] });
+  assert.deepEqual(drain().filter(e => e.event === 'blocklist'), [
+    { event: 'blocklist', chats: [] },
+  ]);
+
+  sock.fetchBlocklist = async () => { throw new Error('fixture refusal') };
+  await assert.rejects(wa.fetchBlocklist(), /fixture refusal/);
+  assert.deepEqual(drain(), []);
+});
+
+test('blocklist refresh joins an in-flight read and will not persist a replaced socket', async () => {
+  let finish: (chats: string[]) => void = () => {};
+  let requests = 0;
+  sock.fetchBlocklist = () => {
+    requests++;
+    return new Promise(resolve => { finish = resolve });
+  };
+  const first = wa.fetchBlocklist();
+  const second = wa.fetchBlocklist();
+  assert.equal(requests, 1);
+  wa.attach(new FakeSocket() as unknown as WASocket, async () => {});
+  finish([OTHER]);
+  for (const result of [first, second]) {
+    await assert.rejects(result, /connection changed/);
+  }
+  assert.deepEqual(drain(), []);
 });
 
 const scopedDelete = (chat = PEER, id = 'M1', ts = 5) => ({ boundary: { chat, id, ts } });

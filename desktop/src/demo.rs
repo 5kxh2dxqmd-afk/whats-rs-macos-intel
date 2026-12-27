@@ -24878,12 +24878,15 @@ mod tests {
         assert!(!favorites.is_empty(), "the sample has a favorite");
         assert!(favorites.iter().all(|chat| chat.favorite));
         let favorite = favorites[0].clone();
-        // The mark itself comes off the menu, and the chip follows it.
-        let mark = app.chat(&favorite.id).expect("the chat").favorite;
-        app.actions.push(crate::model::Action::SetFavorite(
-            favorite.id.clone(),
-            !mark,
-        ));
+        // The chip follows a stored favorites list, even though this backend
+        // cannot change favorites on the phone.
+        let mut chats = app.chats.clone();
+        chats
+            .iter_mut()
+            .find(|chat| chat.id == favorite.id)
+            .unwrap()
+            .favorite = false;
+        app.apply_backend_event(crate::backend::Event::Chats(chats), true);
         render(&mut app, &ctx);
         assert!(!app.chat(&favorite.id).expect("the chat").favorite);
         assert!(

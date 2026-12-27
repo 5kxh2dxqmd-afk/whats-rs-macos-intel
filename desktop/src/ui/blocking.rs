@@ -60,7 +60,7 @@ pub(super) fn button(app: &mut App, ui: &mut egui::Ui, chat: &str, stop: Stop) {
 }
 
 fn hidden(app: &App, chat: &str) -> bool {
-    app.chat(chat).is_some_and(|chat| chat.locked) && !app.locked_folder_open()
+    app.chat_hidden_by_lock(chat)
 }
 
 fn name(app: &App, chat: &str) -> String {

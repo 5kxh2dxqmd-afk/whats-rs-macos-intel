@@ -1,9 +1,13 @@
-//! Live calls belong to the bridge. It runs the media engine and opens the
-//! default devices; the desktop presents its call state and JPEG previews.
+//! Live calls belong to the bridge. The desktop presents its call state and
+//! JPEG previews and sends back opaque ids for the devices it lists.
 
 use super::*;
-use crate::calls::{self, CallOutcome, CallPhase, CallUpdate, GroupCall};
+use crate::calls::{
+    self, AudioDevice, CallOutcome, CallPhase, CallUpdate, CameraDevice, DeviceKind, DeviceList,
+    GroupCall, LostDevice,
+};
 use crate::model::{CALL_ENTRY_PREFIX, CALL_LINK_CHAT, CallDirection, Content, Message};
+use crate::settings::DevicePreferences;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::VecDeque;
 use std::sync::{
@@ -21,6 +25,11 @@ const MAX_FRAME_SIDE: u32 = 1280;
 pub(super) struct State {
     current: Option<LiveCall>,
     recent: VecDeque<String>,
+    devices: DeviceList,
+    devices_requested: bool,
+    devices_pending: bool,
+    refresh_on_connect: bool,
+    preferred: DevicePreferences,
 }
 
 struct LiveCall {
@@ -29,6 +38,7 @@ struct LiveCall {
     cancel: Option<Arc<AtomicBool>>,
     stop: Option<Stop>,
     timestamp: i64,
+    preferred: DevicePreferences,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +55,7 @@ impl LiveCall {
             cancel: None,
             stop: None,
             timestamp: now(),
+            preferred: DevicePreferences::default(),
         }
     }
 
@@ -63,6 +74,7 @@ impl LiveCall {
 }
 
 pub(super) enum Pending {
+    Devices,
     Start(u64),
     Answer(u64),
     Stop(u64),
@@ -124,15 +136,16 @@ pub(super) fn command(
             }
         }
         Command::AnswerCall => {
-            if let Some(call) = &w.calling.current
+            if let Some(call) = &mut w.calling.current
                 && call.update.phase == CallPhase::Incoming
                 && call.stop.is_none()
                 && let Some(id) = &call.id
             {
+                call.preferred = w.calling.preferred.clone();
                 ask(
                     bridge,
                     "answer",
-                    json!({ "id": id, "video": call.update.video }),
+                    json!({ "id": id, "video": call.update.video, "devices": choices(&call.preferred) }),
                     Pending::Answer(call.update.generation),
                 );
             }
@@ -147,15 +160,39 @@ pub(super) fn command(
             }
         }
         Command::SetCallMuted(muted) => {
-            control(w, bridge, "callMute", "muted", muted);
+            control(w, bridge, "callMute", json!({ "muted": muted }));
         }
         Command::SetCallCamera(on) => {
-            control(w, bridge, "callVideo", "on", on);
+            control(w, bridge, "callVideo", json!({ "on": on }));
         }
-        Command::SetCallSpeakerMuted(_)
-        | Command::SetCallMicrophone(_)
-        | Command::SetCallSpeaker(_)
-        | Command::SetCallCameraDevice(_) => w.ui.unavailable(w.locale),
+        Command::SetCallSpeakerMuted(muted) => {
+            control(w, bridge, "callSpeakerMute", json!({ "muted": muted }));
+        }
+        Command::SetCallMicrophone(device) => {
+            control(
+                w,
+                bridge,
+                "callDevice",
+                json!({ "kind": "microphone", "device": device }),
+            );
+        }
+        Command::SetCallSpeaker(device) => {
+            control(
+                w,
+                bridge,
+                "callDevice",
+                json!({ "kind": "speaker", "device": device }),
+            );
+        }
+        Command::SetCallCameraDevice(device) => {
+            control(
+                w,
+                bridge,
+                "callDevice",
+                json!({ "kind": "camera", "device": device }),
+            );
+        }
+        Command::RefreshCallDevices => request_devices(w, bridge),
         other => return local_command(w, other),
     }
     flush(w, bridge);
@@ -164,11 +201,16 @@ pub(super) fn command(
 
 /// The history and device-picker snapshot are available without a bridge.
 pub(super) fn local_command(
-    w: &Worker<'_>,
+    w: &mut Worker<'_>,
     cmd: Command,
 ) -> crate::archive::Result<Option<Command>> {
     match cmd {
-        Command::RefreshCallDevices => w.ui.emit(Event::CallDevices(Box::default())),
+        Command::RefreshCallDevices if !w.link.is_connected() => {
+            w.calling.devices_requested = false;
+            w.calling.refresh_on_connect = true;
+            publish_devices(w);
+        }
+        Command::SetPreferredDevices(preferred) => w.calling.preferred = preferred,
         Command::LoadCallLog => publish_log(w)?,
         Command::ClearCallLog { through, session } => {
             if session != CALL_LOG_SESSION || w.archive.clear_call_log(through).is_err() {
@@ -188,7 +230,7 @@ fn start(
     update: CallUpdate,
     cancel: Arc<AtomicBool>,
     method: &str,
-    params: Value,
+    mut params: Value,
 ) {
     if cancel.load(Ordering::Relaxed) || w.calling.current.is_some() {
         publish(w, update.not_placed());
@@ -197,8 +239,10 @@ fn start(
     let generation = update.generation;
     let mut call = LiveCall::new(update);
     call.cancel = Some(cancel);
+    call.preferred = w.calling.preferred.clone();
+    params["devices"] = choices(&call.preferred);
     w.calling.current = Some(call);
-    w.ui.emit(Event::CallDevices(Box::default()));
+    publish_devices(w);
     ask(bridge, method, params, Pending::Start(generation));
 }
 
@@ -209,16 +253,27 @@ fn join_url(token: &str, video: bool) -> Option<String> {
     (parsed == token).then_some(link)
 }
 
-fn control(w: &Worker<'_>, bridge: &mut Bridge, method: &str, field: &str, enabled: bool) {
+fn choices(preferred: &DevicePreferences) -> Value {
+    json!({
+        "microphone": preferred.microphone,
+        "speaker": preferred.speaker,
+        "camera": preferred.camera,
+    })
+}
+
+fn control(w: &Worker<'_>, bridge: &mut Bridge, method: &str, mut params: Value) {
     if let Some(call) = &w.calling.current
-        && call.update.phase.is_connected()
+        && (call.update.phase.is_connected()
+            || (method == "callDevice"
+                && matches!(call.update.phase, CallPhase::Dialing | CallPhase::Ringing)))
         && call.stop.is_none()
         && let Some(id) = &call.id
     {
+        params["id"] = json!(id);
         ask(
             bridge,
             method,
-            json!({ "id": id, (field): enabled }),
+            params,
             Pending::Control(call.update.generation),
         );
     }
@@ -233,6 +288,10 @@ fn ask(bridge: &mut Bridge, method: &str, params: Value, pending: Pending) {
 pub(super) fn flush(w: &mut Worker<'_>, bridge: &mut Bridge) {
     if !w.link.is_connected() {
         return;
+    }
+    if !w.calling.devices_requested && (w.calling.refresh_on_connect || w.calling.current.is_some())
+    {
+        request_devices(w, bridge);
     }
     let Some(call) = &mut w.calling.current else {
         return;
@@ -258,13 +317,21 @@ pub(super) fn response(
     pending: Pending,
     value: &Value,
 ) -> crate::archive::Result<()> {
+    let ok = value.get("ok").filter(|v| **v != Value::Bool(false));
     let generation = match pending {
+        Pending::Devices => {
+            w.calling.devices_pending = false;
+            if let Some(devices) = ok.and_then(parse_device_list) {
+                w.calling.devices = devices;
+                publish_devices(w);
+            }
+            return Ok(());
+        }
         Pending::Start(generation)
         | Pending::Answer(generation)
         | Pending::Stop(generation)
         | Pending::Control(generation) => generation,
     };
-    let ok = value.get("ok").filter(|v| **v != Value::Bool(false));
     let Some(call) = w
         .calling
         .current
@@ -302,6 +369,46 @@ pub(super) fn response(
         report_error(w, value);
     }
     Ok(())
+}
+
+fn request_devices(w: &mut Worker<'_>, bridge: &mut Bridge) {
+    if !w.calling.devices_pending {
+        w.calling.devices_pending = true;
+        w.calling.devices_requested = true;
+        w.calling.refresh_on_connect = false;
+        ask(bridge, "callDevices", json!({}), Pending::Devices);
+    }
+}
+
+fn publish_devices(w: &Worker<'_>) {
+    w.ui.emit(Event::CallDevices(Box::new(w.calling.devices.clone())));
+}
+
+fn parse_device_list(value: &Value) -> Option<DeviceList> {
+    let pairs = |key| {
+        value[key].as_array().map(|list| {
+            list.iter().filter_map(|device| {
+                Some((
+                    device["id"].as_str()?.to_owned(),
+                    device["label"].as_str()?.to_owned(),
+                ))
+            })
+        })
+    };
+    let microphones = pairs("microphones")?
+        .map(|(id, label)| AudioDevice { id, label })
+        .collect();
+    let speakers = pairs("speakers")?
+        .map(|(id, label)| AudioDevice { id, label })
+        .collect();
+    let cameras = pairs("cameras")?
+        .map(|(id, label)| CameraDevice { id, label })
+        .collect();
+    Some(DeviceList {
+        microphones,
+        speakers,
+        cameras,
+    })
 }
 
 fn report_error(w: &Worker<'_>, value: &Value) {
@@ -373,13 +480,14 @@ fn update_call(w: &mut Worker<'_>, info: &Value) {
         // An offer can reach the bridge just before our placement request.
         // The bridge will refuse that request as busy; show the actual offer.
         w.calling.current = Some(LiveCall::new(update));
-        w.ui.emit(Event::CallDevices(Box::default()));
+        publish_devices(w);
     }
 
     let call = w.calling.current.as_mut().unwrap();
     call.id.get_or_insert_with(|| id.to_owned());
     let previous = call.update.clone();
     apply_info(&mut call.update, info, phase, group);
+    apply_devices(call, info);
     if phase == CallPhase::Ended {
         let call = w.calling.current.take().unwrap();
         finish(w, call, true);
@@ -408,6 +516,9 @@ fn apply_info(update: &mut CallUpdate, info: &Value, phase: CallPhase, group: bo
     update.video |= info["video"] == true;
     update.camera_on = info["videoOn"] == true;
     update.muted = info["muted"] == true;
+    if let Some(muted) = info["speakerMuted"].as_bool() {
+        update.speaker_muted = muted;
+    }
     update.video_requested = info["upgrade"] == true;
     if group && update.group.is_none() {
         update.group = Some(GroupCall::default());
@@ -423,6 +534,43 @@ fn apply_info(update: &mut CallUpdate, info: &Value, phase: CallPhase, group: bo
     if phase == CallPhase::Ended {
         end(update, info["reason"].as_str());
     }
+}
+
+fn apply_devices(call: &mut LiveCall, info: &Value) {
+    let devices = &info["devices"];
+    let Some(selected) = devices["selected"].as_object() else {
+        return;
+    };
+    let choice = |kind| {
+        selected
+            .get(kind)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    call.update.microphone = choice("microphone");
+    call.update.speaker = choice("speaker");
+    call.update.camera = choice("camera");
+    call.update.lost_devices = devices["unavailable"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|kind| {
+            let kind = match kind.as_str()? {
+                "microphone" => DeviceKind::Microphone,
+                "speaker" => DeviceKind::Speaker,
+                "camera" => DeviceKind::Camera,
+                _ => return None,
+            };
+            let name = call
+                .preferred
+                .name(kind)
+                .or_else(|| call.preferred.get(kind))?;
+            Some(LostDevice {
+                kind,
+                name: name.to_owned(),
+            })
+        })
+        .collect();
 }
 
 fn end(update: &mut CallUpdate, reason: Option<&str>) {
@@ -476,6 +624,8 @@ pub(super) fn reset(w: &mut Worker<'_>) {
     if w.me.is_none() {
         w.calling.recent.clear();
     }
+    w.calling.devices_pending = false;
+    w.calling.devices_requested = false;
 }
 
 fn publish(w: &Worker<'_>, update: CallUpdate) {
@@ -632,6 +782,54 @@ mod tests {
             },
             received,
         )
+    }
+
+    #[test]
+    fn device_snapshot_and_preferences_are_available_to_the_picker() {
+        let (ui, received) = fixture();
+        let mut w = worker(&ui);
+        let preferred = DevicePreferences {
+            microphone: Some("past-mic".to_owned()),
+            microphone_name: Some("Home microphone".to_owned()),
+            ..DevicePreferences::default()
+        };
+        assert!(
+            local_command(&mut w, Command::SetPreferredDevices(preferred))
+                .unwrap()
+                .is_none()
+        );
+        response(
+            &mut w,
+            Pending::Devices,
+            &json!({ "ok": {
+                "microphones": [{ "id": "current-mic", "label": "USB mic" }],
+                "speakers": [],
+                "cameras": [{ "id": "current-cam", "label": "USB camera" }],
+            }}),
+        )
+        .unwrap();
+        assert!(
+            matches!(received.try_recv().unwrap(), Event::CallDevices(devices)
+            if devices.microphones[0].id == "current-mic" && devices.cameras[0].label == "USB camera")
+        );
+        assert_eq!(choices(&w.calling.preferred)["microphone"], "past-mic");
+
+        event(&mut w, &incoming("ours", "ringing"));
+        w.calling.current.as_mut().unwrap().preferred = w.calling.preferred.clone();
+        let _ = received.try_iter().count();
+        let mut active = incoming("ours", "active");
+        active["call"]["speakerMuted"] = json!(true);
+        active["call"]["devices"] = json!({
+            "selected": { "microphone": null, "speaker": null, "camera": "current-cam" },
+            "unavailable": ["microphone"],
+        });
+        event(&mut w, &active);
+        assert!(matches!(received.try_recv().unwrap(), Event::Call(update)
+        if update.speaker_muted && !update.muted && update.camera.as_deref() == Some("current-cam")
+            && update.lost_devices == [LostDevice {
+                kind: DeviceKind::Microphone,
+                name: "Home microphone".to_owned(),
+            }]));
     }
 
     fn worker(ui: &Ui) -> Worker<'_> {
@@ -804,7 +1002,7 @@ mod tests {
             reason: "fixture".to_owned(),
         };
         local_command(
-            &w,
+            &mut w,
             Command::ClearCallLog {
                 through: now(),
                 session: CALL_LOG_SESSION,

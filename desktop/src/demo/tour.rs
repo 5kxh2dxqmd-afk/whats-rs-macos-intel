@@ -1551,7 +1551,7 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        assert_eq!(app.info.as_ref().map(|info| info.chat.as_str()), Some(mira));
+        assert!(app.info.is_none(), "a locked member's panel must stay closed");
         let title = crate::i18n::gettext(app.locale, "Media, links and docs").to_string();
         assert!(
             !tour.labels.contains_key(&title),

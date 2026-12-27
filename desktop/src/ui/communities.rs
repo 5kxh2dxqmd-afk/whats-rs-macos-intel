@@ -41,7 +41,7 @@ pub const COMMUNITY_COLOR: Color32 = Color32::from_rgb(56, 189, 248);
 
 /// Whether `id` belongs to a locked chat that must stay hidden outside the locked folder.
 fn is_locked(app: &App, id: &str) -> bool {
-    app.chat(id).is_some_and(|chat| chat.locked)
+    app.chat_known_locked(id)
 }
 
 /// Returns the chat for `id` only when it is not locked.
@@ -65,14 +65,14 @@ fn visible_subgroups<'a>(app: &App, community: &'a CommunityInfo) -> Vec<&'a Com
         .collect()
 }
 
-/// Returns the community's Announcements subgroup when it is not locked.
+/// Returns the community's Announcements subgroup when visible to this account.
 fn visible_announcements<'a>(
     app: &App,
     community: &'a CommunityInfo,
 ) -> Option<&'a CommunitySubgroup> {
     community
         .announcements()
-        .filter(|sg| !is_locked(app, &sg.id))
+        .filter(|sg| !is_locked(app, &sg.id) && (!sg.is_hidden_group || is_joined(app, &sg.id)))
 }
 
 /// Returns the community or Announcements badge to display on a chat card, if any.
@@ -522,8 +522,30 @@ fn last_message_preview(app: &App, last: &crate::model::LastMessage) -> String {
     super::chats::preview_words(app.locale, &text)
 }
 
-/// A subgroup's row: its chat's latest message when joined, its size and a
-/// way in when not. A click opens its chat, or joins it.
+fn unjoined_status(locale: Locale, subgroup: &CommunitySubgroup) -> String {
+    let status = gettext(locale, "Not joined");
+    subgroup.participant_count.map_or_else(
+        || status.to_string(),
+        |count| format!("{} · {status}", members_count_label(locale, count as usize)),
+    )
+}
+
+fn announcements_action_label(locale: Locale, joined: bool) -> String {
+    if joined {
+        gettext(locale, "Open Announcements").into_owned()
+    } else {
+        format!("{} ({})", gettext(locale, "Announcements"), gettext(locale, "Not joined"))
+    }
+}
+
+fn select_subgroup(app: &mut App, community: &CommunityInfo, subgroup: &CommunitySubgroup) {
+    app.actions.push(Action::JoinCommunitySubgroup {
+        community: community.id.clone(),
+        subgroup: subgroup.id.clone(),
+    });
+}
+
+/// A subgroup's row: its latest message when joined, or its membership status.
 fn subgroup_row(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -548,14 +570,7 @@ fn subgroup_row(
             .as_ref()
             .map(|last| last_message_preview(app, last))
             .unwrap_or_default(),
-        None => match sg.participant_count {
-            Some(count) => format!(
-                "{} · {}",
-                members_count_label(locale, count as usize),
-                gettext(locale, "Not joined")
-            ),
-            None => gettext(locale, "Not joined").into_owned(),
-        },
+        None => unjoined_status(locale, sg),
     };
     let stamp = chat
         .as_ref()
@@ -591,14 +606,7 @@ fn subgroup_row(
         },
     );
     if response.clicked() {
-        if chat.is_some() {
-            app.actions.push(Action::OpenChat(sg.id.clone()));
-        } else {
-            app.actions.push(Action::JoinCommunitySubgroup {
-                community: community.id.clone(),
-                subgroup: sg.id.clone(),
-            });
-        }
+        select_subgroup(app, community, sg);
     }
 }
 
@@ -765,22 +773,11 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if let Some(announce) = visible_announcements(app, &community) {
                             let joined_announce = is_joined(app, &announce.id);
-                            let btn = theme::pill_button(
-                                ui,
-                                &palette,
-                                gettext(locale, "Open Announcements").as_ref(),
-                                true,
-                            )
-                            .tab_stop(next_stop(&mut overview_stop, Stop::CommunityOverview));
+                            let label = announcements_action_label(locale, joined_announce);
+                            let btn = theme::pill_button(ui, &palette, &label, joined_announce)
+                                .tab_stop(next_stop(&mut overview_stop, Stop::CommunityOverview));
                             if btn.clicked() {
-                                if joined_announce {
-                                    app.actions.push(Action::OpenChat(announce.id.clone()));
-                                } else {
-                                    app.actions.push(Action::JoinCommunitySubgroup {
-                                        community: community.id.clone(),
-                                        subgroup: announce.id.clone(),
-                                    });
-                                }
+                                select_subgroup(app, &community, announce);
                             }
                         }
                         let refresh_label = if app.communities_loading {
@@ -814,8 +811,7 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
                             });
                     }
 
-                    // Joined and unjoined groups (locked subgroups excluded,
-                    // left subgroups offered to join).
+                    // Visible groups, with joined and read-only memberships together.
                     let joined: Vec<CommunitySubgroup> = community
                         .subgroups
                         .iter()
@@ -849,15 +845,11 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
                         section(
                             ui,
                             &palette,
-                            &format!(
-                                "{} ({})",
-                                gettext(locale, "Groups you can join"),
-                                unjoined.len()
-                            ),
+                            &format!("{} ({})", gettext(locale, "Other groups"), unjoined.len()),
                         );
                         for sg in &unjoined {
                             let stop = next_stop(&mut overview_stop, Stop::CommunityOverview);
-                            unjoined_subgroup_row(app, ui, &community, sg, stop);
+                            subgroup_row(app, ui, &community, sg, sg.is_default_sub_group, stop);
                         }
                     }
                 });
@@ -872,104 +864,6 @@ fn section(ui: &mut egui::Ui, palette: &Palette, label: &str) {
     ui.add_space(SECTION_GAP);
     theme::text(ui, label, theme::semibold(13.5), palette.secondary);
     ui.add_space(4.0);
-}
-
-/// A group of the community not joined yet: a row laid out as a chat row,
-/// with Join at its right.
-fn unjoined_subgroup_row(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    community: &CommunityInfo,
-    sg: &CommunitySubgroup,
-    stop: Stop,
-) {
-    super::mirror::row(ui, |ui| {
-        unjoined_subgroup_row_ltr(app, ui, community, sg, stop)
-    })
-}
-
-fn unjoined_subgroup_row_ltr(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    community: &CommunityInfo,
-    sg: &CommunitySubgroup,
-    stop: Stop,
-) {
-    let palette = app.palette;
-    let locale = app.locale;
-    let joining = app.joining_subgroups.contains(&sg.id);
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
-        Sense::hover(),
-    );
-    let avatar = Rect::from_center_size(
-        pos2(rect.left() + row_layout::AVATAR_CENTER, rect.center().y),
-        Vec2::splat(row_layout::AVATAR),
-    );
-    let picture = app.avatar(&sg.id);
-    widgets::paint_avatar(ui, &palette, avatar, &sg.name, &sg.id, picture.as_deref());
-    let label = if joining {
-        gettext(locale, "Joining…")
-    } else {
-        gettext(locale, "Join")
-    };
-    let button_area = Rect::from_min_max(
-        pos2(rect.center().x, rect.top()),
-        pos2(rect.right() - row_layout::RIGHT_INSET, rect.bottom()),
-    );
-    // Mirrored, the button sits, and answers, at the row's left, where the
-    // flip leaves it.
-    let rtl = super::mirror::rtl(ui.ctx());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(super::mirror::place(ui, button_area))
-            .layout(super::mirror::end_to_start(rtl, Align::Center)),
-    );
-    let button = super::mirror::kept(ui, || {
-        theme::pill_button(&mut child, &palette, label.as_ref(), !joining)
-    })
-    .tab_stop(stop);
-    theme::reveal_focus(&button);
-    button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, !joining, format!("{label} {}", sg.name))
-    });
-    if !joining && button.clicked() {
-        app.actions.push(Action::JoinCommunitySubgroup {
-            community: community.id.clone(),
-            subgroup: sg.id.clone(),
-        });
-    }
-    let left = rect.left() + row_layout::TEXT_LEFT;
-    // Where the button is, in the row's own unmirrored layout.
-    let right = super::mirror::place(ui, button.rect).left() - 8.0;
-    widgets::line(
-        ui,
-        &sg.name,
-        theme::medium(row_layout::NAME_SIZE),
-        palette.text,
-        (right - left).max(0.0),
-        1,
-    )
-    .paint(
-        ui,
-        pos2(left, rect.top() + row_layout::NAME_TOP),
-        palette.text,
-    );
-    if let Some(count) = sg.participant_count {
-        widgets::line(
-            ui,
-            &members_count_label(locale, count as usize),
-            theme::regular(row_layout::LINE_SIZE),
-            palette.dim,
-            (right - left).max(0.0),
-            1,
-        )
-        .paint(
-            ui,
-            pos2(left, rect.top() + row_layout::LINE_TOP),
-            palette.dim,
-        );
-    }
 }
 
 /// Quick switcher popup shown from the conversation header of any community group.
@@ -1039,11 +933,16 @@ pub fn switcher_popup(
                     sg.name.clone()
                 };
                 resp.widget_info(|| {
+                    let spoken = if joined {
+                        title_text.clone()
+                    } else {
+                        format!("{title_text}, {}", gettext(locale, "Not joined"))
+                    };
                     egui::WidgetInfo::selected(
                         egui::Role::Button,
                         ui.is_enabled(),
                         is_active,
-                        &title_text,
+                        spoken.as_str(),
                     )
                 });
                 if ui.is_rect_visible(rect) {
@@ -1098,21 +997,6 @@ pub fn switcher_popup(
                             c.muted(crate::util::now()),
                         );
                         badge_right -= w + 6.0;
-                    } else if !joined {
-                        let tag = ui.painter().bidi_layout_no_wrap(
-                            gettext(locale, "Join").into_owned(),
-                            theme::medium(11.0),
-                            palette.accent,
-                        );
-                        ui.painter().galley(
-                            pos2(
-                                badge_right - tag.size().x,
-                                rect.center().y - tag.size().y / 2.0,
-                            ),
-                            tag.clone(),
-                            palette.accent,
-                        );
-                        badge_right -= tag.size().x + 8.0;
                     }
 
                     let title = widgets::line(
@@ -1131,9 +1015,7 @@ pub fn switcher_popup(
                             .map(|last| last_message_preview(app, last))
                             .unwrap_or_default()
                     } else {
-                        sg.participant_count
-                            .map(|n| members_count_label(locale, n as usize))
-                            .unwrap_or_else(|| gettext(locale, "Not joined").into_owned())
+                        unjoined_status(locale, sg)
                     };
                     if !sub.is_empty() {
                         let sub_line = widgets::line(
@@ -1151,14 +1033,7 @@ pub fn switcher_popup(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    if joined {
-                        app.actions.push(Action::OpenChat(sg.id.clone()));
-                    } else {
-                        app.actions.push(Action::JoinCommunitySubgroup {
-                            community: community.id.clone(),
-                            subgroup: sg.id.clone(),
-                        });
-                    }
+                    select_subgroup(app, community, sg);
                     ui.close();
                 }
             }
@@ -1230,22 +1105,15 @@ pub fn info_section(
                 theme::paragraph(ui, desc, theme::regular(12.0), palette.secondary);
             }
 
-            if !is_announcements
-                && let Some(announce) = visible_announcements(app, community)
-                && widgets::menu_item(
+            if !is_announcements && let Some(announce) = visible_announcements(app, community) {
+                let label = announcements_action_label(locale, is_joined(app, &announce.id));
+                if widgets::menu_item(
                     ui,
                     &palette,
                     Some(Icon::Bell),
-                    gettext(locale, "Open Announcements").as_ref(),
-                )
-            {
-                if is_joined(app, &announce.id) {
-                    app.actions.push(Action::OpenChat(announce.id.clone()));
-                } else {
-                    app.actions.push(Action::JoinCommunitySubgroup {
-                        community: community.id.clone(),
-                        subgroup: announce.id.clone(),
-                    });
+                    &label,
+                ) {
+                    select_subgroup(app, community, announce);
                 }
             }
 
@@ -1273,17 +1141,10 @@ pub fn info_section(
                     let label = if joined {
                         sg.name.clone()
                     } else {
-                        format!("{} ({})", sg.name, gettext(locale, "Join"))
+                        format!("{} ({})", sg.name, gettext(locale, "Not joined"))
                     };
                     if widgets::menu_item(ui, &palette, Some(Icon::Users), &label) {
-                        if joined {
-                            app.actions.push(Action::OpenChat(sg.id.clone()));
-                        } else {
-                            app.actions.push(Action::JoinCommunitySubgroup {
-                                community: community.id.clone(),
-                                subgroup: sg.id.clone(),
-                            });
-                        }
+                        select_subgroup(app, community, sg);
                     }
                 }
             }
@@ -1307,6 +1168,49 @@ mod tests {
     use crate::model::{Chat, Page};
     use crate::paths::AppDirs;
     use crate::settings::Settings;
+
+    #[test]
+    fn community_overview_labels_unjoined_announcements_without_offering_a_join() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        app.locale = Locale::English;
+        app.selected_community = Some("1001@g.us".into());
+        app.communities = vec![CommunityInfo {
+            id: "1001@g.us".into(),
+            name: "Fixture community".into(),
+            subgroups: vec![CommunitySubgroup {
+                id: "1002@g.us".into(),
+                name: "Announcements".into(),
+                participant_count: Some(12),
+                is_default_sub_group: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| show(&mut app, ui),
+        );
+        fn contains(shape: &egui::Shape, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == label,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, label)),
+                _ => false,
+            }
+        }
+        let painted = |label| output.shapes.iter().any(|clipped| contains(&clipped.shape, label));
+        assert!(painted("Announcements (Not joined)"));
+        assert!(painted("12 members · Not joined"));
+        assert!(painted("Other groups (1)"));
+        for unsupported in ["Join", "Joining…", "Open Announcements", "Groups you can join (1)"] {
+            assert!(!painted(unsupported), "{unsupported} is not available in preview");
+        }
+    }
 
     #[test]
     fn community_subgroups_get_card_badges_and_parent_is_hidden_from_chats() {

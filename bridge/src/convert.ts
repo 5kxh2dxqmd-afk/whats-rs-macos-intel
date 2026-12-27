@@ -1,7 +1,9 @@
 /** Pure conversions from Baileys shapes to the contract in protocol.ts. */
-import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType } from 'baileys';
+import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType, getEphemeralExpiration } from 'baileys';
 import type { WAMessage, WAMessageContent } from 'baileys';
-import type { Kind, Link, Media, Mention, Message, Poll, Quote, Status } from './protocol.ts';
+import type { Kind, Link, Media, Mention, Message, MessageEphemeral, Poll, Quote, Status } from './protocol.ts';
+import { interactiveButtons } from './interactive.ts';
+import { inviteExpiration, privateGroupInvite } from './groups.ts';
 
 type Num = number | { toNumber(): number } | null | undefined;
 export const num = (v: Num): number => (v == null ? 0 : typeof v === 'number' ? v : v.toNumber());
@@ -42,7 +44,7 @@ const media = (m: MediaFields): Media => {
 
 type Context = proto.IContextInfo | null | undefined;
 
-export interface Body { kind: Kind; text: string; media?: Media; context?: Context }
+export interface Body { kind: Kind; text: string; media?: Media; context?: Context; groupInvite?: Message['groupInvite'] }
 
 /** Actual visible text, kept separate from fallback labels and action payloads. */
 const textOf = (...parts: Array<string | null | undefined>): string =>
@@ -68,7 +70,7 @@ const locationBody = (
 /** Labels used when a quote has no actual text to show. */
 const LABEL: Partial<Record<Kind, string>> = {
   image: 'Photo', video: 'Video', gif: 'GIF', audio: 'Audio', voice: 'Voice message', document: 'Document',
-  sticker: 'Sticker', location: 'Location', contact: 'Contact', poll: 'Poll',
+  sticker: 'Sticker', stickerPack: 'Sticker pack', location: 'Location', contact: 'Contact', poll: 'Poll',
   deleted: 'This message was deleted', viewOnce: 'View once message', album: 'Album', unsupported: 'Open WhatsApp on your phone to see this message',
 };
 
@@ -195,6 +197,18 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
   if (m.audioMessage) return mediaBody(m.audioMessage.ptt ? 'voice' : 'audio', m.audioMessage);
   if (m.documentMessage) return mediaBody('document', m.documentMessage);
   if (m.stickerMessage) return mediaBody('sticker', m.stickerMessage);
+  if (m.stickerPackMessage) {
+    const pack = m.stickerPackMessage;
+    return withContext({
+      kind: 'stickerPack',
+      text: pack.caption ?? '',
+      media: {
+        mime: 'application/zip',
+        size: num(pack.fileLength),
+        stickerPack: { name: pack.name ?? '', publisher: pack.publisher ?? '', count: pack.stickers?.length ?? 0 },
+      },
+    }, pack.contextInfo);
+  }
   const place = m.locationMessage ?? m.liveLocationMessage;
   if (place) return locationBody(place);
   if (m.contactMessage) {
@@ -202,6 +216,13 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
   }
   if (m.contactsArrayMessage) {
     return withContext({ kind: 'contact', text: m.contactsArrayMessage.displayName ?? '' }, m.contactsArrayMessage.contextInfo);
+  }
+  if (m.groupInviteMessage) {
+    const invite = m.groupInviteMessage;
+    return withContext({
+      kind: 'groupInvite', text: invite.caption ?? '',
+      groupInvite: { name: invite.groupName ?? undefined, expiresAt: inviteExpiration(invite), canJoin: false },
+    }, invite.contextInfo);
   }
 
   if (m.templateMessage) {
@@ -309,6 +330,59 @@ export function viewOnce(content: WAMessageContent | null | undefined): boolean 
   return false;
 }
 
+/** The sticker's own nested sound. Do not unwrap an associated child or a
+ * view-once payload: neither is a sound linked to this sticker. */
+export function stickerSound(content: WAMessageContent | null | undefined) {
+  for (let m = content, depth = 0; m && depth < 5; depth++) {
+    if (viewOnce(m)) return undefined;
+    const wrappers = [m.ephemeralMessage, m.deviceSentMessage, m.audioStickerMessage].filter(wrapper => !!wrapper);
+    if (wrappers.length > 1 || m.associatedChildMessage || (m.stickerMessage && wrappers.length)) return undefined;
+    if (m.stickerMessage) {
+      const audio = m.stickerMessage.audioMessage;
+      const mime = audio?.mimetype?.split(';')[0]?.trim().toLowerCase();
+      const extension = mime === 'audio/ogg' ? '.ogg' : mime === 'audio/mp4' ? '.m4a' : undefined;
+      if (audio && extension && !audio.viewOnce && !audio.contextInfo?.expiration
+        && audio.mediaKey?.length && (audio.directPath || audio.url)
+        && num(audio.seconds) <= 30 && num(audio.fileLength) <= 1_000_000) {
+        return { audio, extension };
+      }
+      return undefined;
+    }
+    m = wrappers[0]?.message;
+  }
+  return undefined;
+}
+
+/** Inspect the original envelope: normalizing loses the disappearing wrapper. */
+export function messageEphemeral(
+  m: Pick<WAMessage, 'message' | 'messageTimestamp' | 'ephemeralDuration' | 'ephemeralStartTimestamp' | 'keepInChat'>,
+  sentDuration?: number,
+): MessageEphemeral | undefined {
+  if (m.keepInChat?.keepType === proto.KeepType.KEEP_FOR_ALL) return { kind: 'kept' };
+  const context = body(m.message)?.context;
+  const explicit = Object.hasOwn(m, 'ephemeralDuration') ? m.ephemeralDuration : undefined;
+  const contextDuration = context && Object.hasOwn(context, 'expiration') ? context.expiration : undefined;
+  const duration = explicit || getEphemeralExpiration(m.message) || contextDuration || sentDuration;
+  const start = num(m.ephemeralStartTimestamp) || num(m.messageTimestamp);
+  if (duration && Number.isSafeInteger(duration) && duration > 0) {
+    const expiresAt = start + duration;
+    return Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(expiresAt)
+      ? { kind: 'disappearing', expiresAt }
+      : { kind: 'disappearing' };
+  }
+  for (let wrapped = m.message, depth = 0; wrapped && depth < 8; depth++) {
+    if (wrapped.ephemeralMessage) return { kind: 'disappearing' };
+    wrapped = (wrapped.deviceSentMessage ?? wrapped.documentWithCaptionMessage ?? wrapped.viewOnceMessage
+      ?? wrapped.viewOnceMessageV2 ?? wrapped.viewOnceMessageV2Extension ?? wrapped.editedMessage
+      ?? wrapped.associatedChildMessage ?? wrapped.groupStatusMessage ?? wrapped.groupStatusMessageV2)?.message;
+  }
+  if (duration || num(m.ephemeralStartTimestamp) || m.keepInChat) return { kind: 'disappearing' };
+  // Protobuf scalar defaults are not evidence. A legacy/partial envelope
+  // without an explicit timer value never confirms permanence.
+  if (explicit === 0 || contextDuration === 0) return { kind: 'permanent' };
+  return undefined;
+}
+
 /** The id of the album a photo or video was sent in. */
 export function album(content: WAMessageContent | null | undefined): string | undefined {
   for (const m of [content, normalizeMessageContent(content)]) {
@@ -366,11 +440,27 @@ export function message(m: WAMessage, chat: string, id: (jid: string) => string,
   }
   const fromMe = !!m.key.fromMe;
   const out: Message = { id: m.key.id, chat, fromMe, ts: num(m.messageTimestamp as Num), kind: b.kind, text: b.text, status: status(m.status, fromMe ? 2 : 3) };
+  const ephemeral = messageEphemeral(m);
+  if (ephemeral) out.ephemeral = ephemeral;
   // One-to-one messages can arrive with an empty participant, not only a missing one.
   const who = fromMe ? me : (m.key.participant || m.participant || (isJidGroup(chat) ? undefined : chat));
   if (who) out.sender = id(who);
   if (m.pushName && !fromMe) out.senderName = m.pushName;
-  if (b.media) out.media = b.media;
+  if (b.media) {
+    out.media = b.kind === 'sticker' && !m.key.isViewOnce && stickerSound(m.message)
+      ? { ...b.media, stickerAudio: true } : b.media;
+  }
+  if (b.groupInvite) {
+    out.groupInvite = {
+      ...b.groupInvite,
+      canJoin: !!privateGroupInvite(m, chat, m.key.id, me ? [me] : [], id, Math.floor(Date.now() / 1000)),
+    };
+  }
+  if (!fromMe && !m.key.isViewOnce && m.messageStubType !== WAMessageStubType.REVOKE
+    && (b.kind === 'text' || b.kind === 'unsupported')) {
+    const buttons = interactiveButtons(m.message);
+    if (buttons.length) out.interactive = buttons.map(button => button.display);
+  }
   const c = b.context;
   const people = mentions(c, id);
   if (people) out.mentions = people;
@@ -381,7 +471,8 @@ export function message(m: WAMessage, chat: string, id: (jid: string) => string,
   Object.assign(out, preview(m.message));
   if (c?.stanzaId && c.quotedMessage) {
     const q = body(c.quotedMessage);
-    const quote: Quote = { id: c.stanzaId, text: q ? q.text || label(q.kind) : 'Message' };
+    const privateQuote = messageEphemeral({ message: c.quotedMessage })?.kind === 'disappearing';
+    const quote: Quote = { id: c.stanzaId, text: q && !privateQuote ? q.text || label(q.kind) : 'Message' };
     if (c.participant) quote.sender = id(jidNormalizedUser(c.participant));
     out.quote = quote;
   }

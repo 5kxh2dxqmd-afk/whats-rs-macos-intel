@@ -11,6 +11,9 @@ use crate::model::{
     MentionRef, Message, MessageReceipts, PollState, Quoted, Recipient,
 };
 
+#[path = "baileys/expiry.rs"]
+pub(super) mod expiry;
+
 const BRIDGE_MUTE_FOREVER: i64 = 9_007_199_254_740_991;
 
 /// Convert one frame without earlier frames. The worker can keep a `Mapping`
@@ -120,10 +123,38 @@ impl Mapping {
         };
         let mut pages: BTreeMap<String, Vec<Message>> = BTreeMap::new();
         let mut incoming = Vec::new();
+        let now = crate::util::now();
+        let expired: BTreeSet<_> = rows(value, "messages")
+            .filter(|row| expiry::State::from_row(row).expired_at(now))
+            .filter_map(|row| Some((nonempty(row, "chat")?, nonempty(row, "id")?)))
+            .collect();
+        let mut events = Vec::new();
+        for &(chat, id) in &expired {
+            if let Some(known) = self.messages.get_mut(chat) {
+                known.remove(id);
+                if self.latest.get(chat).is_some_and(|(_, latest)| latest == id) {
+                    let previous = known.values().max_by(|left, right| {
+                        (left.timestamp, &left.id).cmp(&(right.timestamp, &right.id))
+                    });
+                    let preview = previous.map(last_message);
+                    if let Some(message) = previous {
+                        self.latest.insert(chat.into(), (message.timestamp, message.id.clone()));
+                    } else {
+                        self.latest.remove(chat);
+                    }
+                    self.chat(chat).last = preview;
+                }
+            }
+            self.receipts.remove(&(chat.into(), id.into()));
+            events.push(Event::MessageDeleted { chat: chat.into(), id: id.into() });
+        }
         for row in rows(value, "messages") {
             let Some(mut message) = message(row) else {
                 continue;
             };
+            if expired.contains(&(message.chat.as_str(), message.id.as_str())) {
+                continue;
+            }
             let chat_id = message.chat.clone();
             let known = self.messages.entry(chat_id.clone()).or_default();
             let is_new = !known.contains_key(&message.id);
@@ -175,7 +206,6 @@ impl Mapping {
             }
             pages.entry(chat_id).or_default().push(message);
         }
-        let mut events = Vec::new();
         for (chat, mut messages) in pages {
             events.push(Event::ChatUpdated(Box::new(self.chats[&chat].clone())));
             messages.sort_by(|left, right| {
@@ -406,6 +436,11 @@ fn message(row: &Value) -> Option<Message> {
 }
 
 fn content(row: &Value, kind: &str, text: &str) -> Content {
+    if matches!(kind, "text" | "unsupported")
+        && let Some(card) = super::baileys::interactive::content(row, text)
+    {
+        return card;
+    }
     let attachment = &row["media"];
     let media = || Media {
         mime: string(attachment, "mime").unwrap_or_default().to_owned(),
@@ -453,13 +488,32 @@ fn content(row: &Value, kind: &str, text: &str) -> Content {
         "sticker" => Content::Sticker {
             media: media(),
             animated: false,
-            audio: None,
+            audio: (attachment["stickerAudio"].as_bool() == Some(true))
+                .then(crate::model::Motion::default),
         },
+        "stickerPack" => {
+            let pack = &attachment["stickerPack"];
+            Content::StickerPack {
+                name: string(pack, "name").unwrap_or_default().to_owned(),
+                publisher: string(pack, "publisher").unwrap_or_default().to_owned(),
+                count: unsigned(pack, "count").unwrap_or_default(),
+                caption: caption(),
+            }
+        }
         "location" => location(text).unwrap_or_else(|| unsupported(kind, text)),
         "contact" => Content::Contact {
             display_name: text.to_owned(),
             vcard: row["vcard"].as_str().unwrap_or_default().to_owned(),
         },
+        "groupInvite" => {
+            let invite = &row["groupInvite"];
+            Content::GroupInvitation {
+                name: nonempty(invite, "name").map(str::to_owned),
+                caption: caption(),
+                expires: invite["expiresAt"].as_i64().filter(|expires| *expires >= 0),
+                missing_join_fields: invite["canJoin"].as_bool() != Some(true),
+            }
+        }
         "poll" => poll_content(&row["poll"]).unwrap_or_else(|| Content::Poll {
             question: text.to_owned(),
             options: Vec::new(),
@@ -664,6 +718,48 @@ mod tests {
     const DIRECT: &str = "15550000010@s.whatsapp.net";
     const GROUP: &str = "sample@g.us";
     const PERSON: &str = "15550000011@s.whatsapp.net";
+
+    #[test]
+    fn only_explicit_sticker_audio_enables_a_motion_download() {
+        for (media, expected) in [
+            (json!({}), false),
+            (json!({"stickerAudio": false}), false),
+            (json!({"stickerAudio": "true"}), false),
+            (json!({"stickerAudio": true}), true),
+        ] {
+            let row = json!({"media": media});
+            let Content::Sticker { audio, .. } = content(&row, "sticker", "") else {
+                panic!("expected sticker");
+            };
+            assert_eq!(audio.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn an_expired_frame_only_removes_and_cannot_notify_or_update_the_preview() {
+        let mut mapping = Mapping::default();
+        let row = |ephemeral| json!({
+            "id": "vanished", "chat": DIRECT, "fromMe": false, "ts": 1,
+            "kind": "text", "text": "synthetic temporary text", "status": 3,
+            "ephemeral": ephemeral
+        });
+        let initial = json!({
+            "event": "messages", "origin": "history",
+            "messages": [row(json!({"kind": "disappearing", "expiresAt": i64::MAX}))]
+        });
+        assert!(mapping.events(&initial).iter().any(|event| matches!(event, Event::Messages { .. })));
+
+        let late = json!({
+            "event": "messages", "origin": "live",
+            "messages": [row(Value::Null), row(json!({"kind": "disappearing", "expiresAt": 1}))]
+        });
+        assert!(matches!(
+            &mapping.events(&late)[..],
+            [Event::MessageDeleted { chat, id }] if chat == DIRECT && id == "vanished"
+        ));
+        assert!(mapping.chats[DIRECT].last.is_none());
+        assert!(mapping.messages[DIRECT].is_empty());
+    }
 
     #[test]
     fn chat_patches_preserve_existing_fields_and_distinguish_unmute() {

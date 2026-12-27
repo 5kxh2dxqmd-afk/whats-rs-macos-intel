@@ -418,7 +418,7 @@ pub(super) fn response(w: &mut Worker<'_>, pending: Pending, value: &Value) -> R
                 if let Some(path) = path.filter(|path| valid_cache_file(path, staging.path())) {
                     w.archive.set_status_media_path(&id, &path)?;
                     w.archive.set_status_download_failed(&id, false)?;
-                    staging.keep();
+                    let _ = staging.keep();
                     remove_cached(w, &post);
                 } else {
                     w.archive.set_status_download_failed(&id, true)?;

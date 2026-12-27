@@ -6,13 +6,15 @@ use super::{Archive, Bridge, Command, Event, Request, Worker, baileys_mapping, m
 use crate::archive::Result;
 use crate::backend::{Refusal, Unsent};
 use crate::i18n::gettext;
-use crate::model::{ChatKind, Content, Delivery, PollDraft, ReplyTarget};
+use crate::model::{ChatKind, Content, Delivery, Message, PollDraft, ReplyTarget};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 const HISTORY_COUNT: usize = 50;
 const PHONE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(6);
 const PHONE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const PREFETCH_GAP: std::time::Duration = std::time::Duration::from_secs(300);
+const PREFETCH_MAX_PAGES: u8 = 5;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -20,6 +22,9 @@ pub(super) struct State {
     refreshing: HashSet<(String, String)>,
     history: HashMap<String, History>,
     cooldown: HashMap<String, Instant>,
+    prefetch_focus: Option<String>,
+    prefetch_due: Option<Instant>,
+    prefetched: HashMap<String, Prefetched>,
     early_pages: HashSet<String>,
     warned: HashSet<String>,
     phone_silent: bool,
@@ -29,8 +34,20 @@ pub(super) struct State {
 struct History {
     serial: u64,
     anchor: (i64, String),
-    explicit: bool,
+    audience: Audience,
     reply: Option<(String, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Audience {
+    Reader { explicit: bool },
+    Background,
+    Cancelled,
+}
+
+struct Prefetched {
+    anchor: String,
+    pages: u8,
 }
 
 pub(super) enum Pending {
@@ -75,9 +92,27 @@ pub(super) fn command(
             send_location(w, bridge, chat, latitude, longitude, quoting)?;
         }
         Command::FetchOlder { chat, explicit } => fetch(w, bridge, chat, explicit)?,
+        Command::ReloadHistory { chat, message } => reload(w, bridge, chat, message)?,
         cmd => return Ok(Some(cmd)),
     }
     Ok(None)
+}
+
+/// The UI only sends changes to this setting, so consume it even while offline.
+pub(super) fn local_command(w: &mut Worker<'_>, cmd: Command) -> Option<Command> {
+    let Command::SetHistoryPrefetch { on, focused } = cmd else {
+        return Some(cmd);
+    };
+    let focus = focused.filter(|_| on);
+    for (chat, history) in &mut w.extended.history {
+        if history.audience == Audience::Background && focus.as_ref() != Some(chat) {
+            // The RPC cannot be recalled. Retain its slot for deduplication,
+            // but never treat its completion as the reader's answer.
+            history.audience = Audience::Cancelled;
+        }
+    }
+    w.extended.prefetch_focus = focus;
+    None
 }
 
 fn ask(bridge: &mut Bridge, method: &str, params: Value, pending: Pending) {
@@ -340,17 +375,18 @@ pub(super) fn persist(archive: &Archive, value: &Value) -> Result<Option<Vec<Eve
 }
 
 fn fetch(w: &mut Worker<'_>, bridge: &mut Bridge, chat: String, explicit: bool) -> Result<()> {
-    if let Some(request) = w.extended.history.get_mut(&chat) {
-        request.explicit |= explicit;
+    if !history_allowed(&w.archive, &chat)? {
+        older_fetched(w, chat, true);
         return Ok(());
     }
-    let at = Instant::now();
-    w.extended.cooldown.retain(|_, until| *until > at);
+    if claim_history(w, &chat, None, explicit) {
+        return Ok(());
+    }
     if w.archive.history_start(&chat)? {
         older_fetched(w, chat, false);
         return Ok(());
     }
-    if w.extended.cooldown.contains_key(&chat) {
+    if cooling_down(&w.extended, &chat, Instant::now()) {
         older_fetched(w, chat, true);
         return Ok(());
     }
@@ -359,6 +395,70 @@ fn fetch(w: &mut Worker<'_>, bridge: &mut Bridge, chat: String, explicit: bool) 
         older_fetched(w, chat, true);
         return Ok(());
     };
+    start_history(w, bridge, anchor, Audience::Reader { explicit });
+    Ok(())
+}
+
+fn reload(w: &mut Worker<'_>, bridge: &mut Bridge, chat: String, id: String) -> Result<()> {
+    let Some(anchor) = reload_anchor(&w.archive, &chat, &id)? else {
+        older_fetched(w, chat, true);
+        w.ui.emit(Event::Error(
+            gettext(w.locale, "This message is no longer in the archive").into_owned(),
+        ));
+        return Ok(());
+    };
+    if claim_history(w, &chat, Some(&id), true) {
+        return Ok(());
+    }
+    if cooling_down(&w.extended, &chat, Instant::now()) {
+        older_fetched(w, chat, true);
+        return Ok(());
+    }
+    // A gap inside the archive can still need repair even when the phone has
+    // already said there is nothing before the start of this chat.
+    w.extended.warned.remove(&chat);
+    start_history(w, bridge, anchor, Audience::Reader { explicit: true });
+    Ok(())
+}
+
+fn reload_anchor(archive: &Archive, chat: &str, id: &str) -> Result<Option<Message>> {
+    if !history_allowed(archive, chat)? {
+        return Ok(None);
+    }
+    Ok(archive.message(chat, id)?.filter(|row| row.timestamp > 0))
+}
+
+fn history_allowed(archive: &Archive, chat: &str) -> Result<bool> {
+    Ok(archive.chat(chat)?.is_some_and(|row| !row.locked))
+}
+
+fn claim_history(w: &mut Worker<'_>, chat: &str, anchor: Option<&str>, explicit: bool) -> bool {
+    let Some(history) = w.extended.history.get_mut(chat) else {
+        return false;
+    };
+    let reader = matches!(history.audience, Audience::Reader { .. });
+    if anchor.is_none_or(|id| id == history.anchor.1) {
+        let was_explicit = history.audience == Audience::Reader { explicit: true };
+        history.audience = Audience::Reader {
+            explicit: explicit || was_explicit,
+        };
+    } else if !reader {
+        // A different in-flight anchor cannot repair this gap. Leave that
+        // request alone rather than waking the phone for the same chat twice.
+        older_fetched(w, chat.to_owned(), true);
+        w.ui.emit(Event::Error(
+            gettext(w.locale, "History is already being requested for this chat").into_owned(),
+        ));
+    }
+    true
+}
+
+fn cooling_down(state: &State, chat: &str, at: Instant) -> bool {
+    state.cooldown.get(chat).is_some_and(|until| *until > at)
+}
+
+fn start_history(w: &mut Worker<'_>, bridge: &mut Bridge, anchor: Message, audience: Audience) {
+    let chat = anchor.chat;
     w.extended.serial += 1;
     let serial = w.extended.serial;
     w.extended.history.insert(
@@ -366,7 +466,7 @@ fn fetch(w: &mut Worker<'_>, bridge: &mut Bridge, chat: String, explicit: bool) 
         History {
             serial,
             anchor: (anchor.timestamp, anchor.id.clone()),
-            explicit,
+            audience,
             reply: None,
         },
     );
@@ -376,6 +476,47 @@ fn fetch(w: &mut Worker<'_>, bridge: &mut Bridge, chat: String, explicit: bool) 
         json!({"chat": chat, "id": anchor.id, "count": HISTORY_COUNT}),
         Pending::History { chat, serial },
     );
+}
+
+fn prefetch_anchor(w: &Worker<'_>, at: Instant) -> Result<Option<Message>> {
+    let Some(chat) = w.extended.prefetch_focus.as_deref() else {
+        return Ok(None);
+    };
+    if !w.link.is_connected()
+        || !w.extended.history.is_empty()
+        || w.extended.prefetch_due.is_some_and(|due| due > at)
+        || cooling_down(&w.extended, chat, at)
+        || !history_allowed(&w.archive, chat)?
+        || w.archive.history_start(chat)?
+    {
+        return Ok(None);
+    }
+    Ok(w.archive.oldest(chat)?.filter(|row| {
+        row.timestamp > 0
+            && w.extended.prefetched.get(chat).is_none_or(|prefetched| {
+                prefetched.pages < PREFETCH_MAX_PAGES && prefetched.anchor != row.id
+            })
+    }))
+}
+
+/// Call on the supervisor's timer after `tick`; this may send one quiet RPC.
+pub(super) fn pump_prefetch(w: &mut Worker<'_>, bridge: &mut Bridge) -> Result<()> {
+    let at = Instant::now();
+    let Some(anchor) = prefetch_anchor(w, at)? else {
+        return Ok(());
+    };
+    let prefetched = w
+        .extended
+        .prefetched
+        .entry(anchor.chat.clone())
+        .or_insert_with(|| Prefetched {
+            anchor: String::new(),
+            pages: 0,
+        });
+    prefetched.anchor.clone_from(&anchor.id);
+    prefetched.pages += 1;
+    w.extended.prefetch_due = Some(at + PREFETCH_GAP);
+    start_history(w, bridge, anchor, Audience::Background);
     Ok(())
 }
 
@@ -394,9 +535,12 @@ fn history_response(w: &mut Worker<'_>, chat: String, serial: u64, value: &Value
             complete_history(w, chat);
         }
     } else {
-        let explicit = history.explicit;
+        let explicit = history.audience == (Audience::Reader { explicit: true });
+        let show_error = explicit
+            && value["error"] != "interrupted"
+            && history_allowed(&w.archive, &chat).unwrap_or(false);
         finish_history(w, chat);
-        if explicit && value["error"] != "interrupted" {
+        if show_error {
             w.ui.emit(Event::Error(
                 gettext(w.locale, "Could not request older messages from your phone").into_owned(),
             ));
@@ -441,22 +585,44 @@ pub(super) fn event(w: &mut Worker<'_>, value: &Value) {
 
 fn complete_history(w: &mut Worker<'_>, chat: String) {
     let history = &w.extended.history[&chat];
-    // Read the part of the page already committed. If the bridge's durable
-    // window is full, subsequent history frames still merge into this chat.
-    if let Ok(messages) = w.archive.messages(
-        &chat,
-        Some((history.anchor.0, &history.anchor.1)),
-        HISTORY_COUNT,
-    ) && !messages.is_empty()
-    {
-        w.ui.emit(Event::Messages {
-            chat: chat.clone(),
-            messages,
-            older: true,
-            complete: false,
-        });
+    let visible = history.audience != Audience::Cancelled
+        && history_allowed(&w.archive, &chat).unwrap_or(false);
+    if visible {
+        // The durable stream may still have parts of the page in flight.
+        match history.audience {
+            Audience::Reader { .. } => {
+                if let Ok(messages) = w.archive.messages(
+                    &chat,
+                    Some((history.anchor.0, &history.anchor.1)),
+                    HISTORY_COUNT,
+                ) && !messages.is_empty()
+                {
+                    w.ui.emit(Event::Messages {
+                        chat: chat.clone(),
+                        messages,
+                        older: true,
+                        complete: false,
+                    });
+                }
+            }
+            Audience::Background => {
+                if w.archive
+                    .oldest(&chat)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.id != history.anchor.1)
+                {
+                    w.ui.emit(Event::OlderFetched {
+                        chat: chat.clone(),
+                        more: true,
+                        silent: true,
+                    });
+                }
+            }
+            Audience::Cancelled => {}
+        }
     }
-    if std::mem::take(&mut w.extended.phone_silent) {
+    if visible && std::mem::take(&mut w.extended.phone_silent) {
         w.extended.warned.clear();
         w.ui.emit(Event::PhoneAnswered);
     }
@@ -473,11 +639,15 @@ fn older_fetched(w: &Worker<'_>, chat: String, more: bool) {
 }
 
 fn finish_history(w: &mut Worker<'_>, chat: String) {
-    w.extended.history.remove(&chat);
+    let Some(history) = w.extended.history.remove(&chat) else {
+        return;
+    };
     w.extended
         .cooldown
         .insert(chat.clone(), Instant::now() + PHONE_COOLDOWN);
-    older_fetched(w, chat, true);
+    if matches!(history.audience, Audience::Reader { .. }) {
+        older_fetched(w, chat, true);
+    }
 }
 
 pub(super) fn tick(w: &mut Worker<'_>) {
@@ -492,11 +662,14 @@ pub(super) fn tick(w: &mut Worker<'_>) {
                 .as_ref()
                 .is_some_and(|(_, until)| *until <= now)
         })
-        .map(|(chat, history)| (chat.clone(), history.explicit))
+        .map(|(chat, history)| (chat.clone(), history.audience))
         .collect();
-    for (chat, explicit) in expired {
+    for (chat, audience) in expired {
         finish_history(w, chat.clone());
-        if explicit && w.extended.warned.insert(chat) {
+        if audience == (Audience::Reader { explicit: true })
+            && history_allowed(&w.archive, &chat).unwrap_or(false)
+            && w.extended.warned.insert(chat)
+        {
             w.extended.phone_silent = true;
             w.ui.emit(Event::PhoneSilent(
                 gettext(
@@ -511,8 +684,10 @@ pub(super) fn tick(w: &mut Worker<'_>) {
 }
 
 pub(super) fn reset(w: &mut Worker<'_>) {
-    for (chat, _) in std::mem::take(&mut w.extended.history) {
-        older_fetched(w, chat, true);
+    for (chat, history) in std::mem::take(&mut w.extended.history) {
+        if matches!(history.audience, Audience::Reader { .. }) {
+            older_fetched(w, chat, true);
+        }
     }
     w.extended.cooldown.clear();
     w.extended.early_pages.clear();
@@ -525,8 +700,8 @@ pub(super) fn reset(w: &mut Worker<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Waker;
     use crate::backend::baileys::{Ui, persist as archive_frame};
+    use crate::backend::{LinkStatus, Waker};
     use crate::i18n::Locale;
     use std::sync::mpsc;
 
@@ -603,7 +778,7 @@ mod tests {
             History {
                 serial: 1,
                 anchor: (20, "anchor".into()),
-                explicit: false,
+                audience: Audience::Reader { explicit: false },
                 reply: None,
             },
         );
@@ -649,13 +824,14 @@ mod tests {
             waker: Waker::default(),
         };
         let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        message(&w.archive, CHAT, "anchor", 20, "text");
         for (chat, id, explicit) in [(CHAT, "x", true), (OTHER, "y", false)] {
             w.extended.history.insert(
                 chat.into(),
                 History {
                     serial: 1,
                     anchor: (20, "anchor".into()),
-                    explicit,
+                    audience: Audience::Reader { explicit },
                     reply: Some((id.into(), Instant::now())),
                 },
             );
@@ -727,5 +903,149 @@ mod tests {
                 .try_iter()
                 .any(|event| matches!(event, Event::Error(_)))
         );
+    }
+
+    #[test]
+    fn reload_uses_the_selected_message_even_when_older_history_is_exhausted() {
+        let archive = Archive::in_memory().unwrap();
+        message(&archive, CHAT, "oldest", 10, "text");
+        message(&archive, CHAT, "selected", 20, "text");
+        archive.set_history_start(CHAT).unwrap();
+        assert_eq!(
+            reload_anchor(&archive, CHAT, "selected")
+                .unwrap()
+                .unwrap()
+                .id,
+            "selected"
+        );
+        assert!(reload_anchor(&archive, CHAT, "unknown").unwrap().is_none());
+        archive.set_locked(CHAT, true).unwrap();
+        assert!(reload_anchor(&archive, CHAT, "selected").unwrap().is_none());
+    }
+
+    #[test]
+    fn prefetch_requires_opt_in_and_focused_unlocked_chat_and_respects_its_budget() {
+        let (events, _) = mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        message(&w.archive, CHAT, "anchor", 20, "text");
+        message(&w.archive, OTHER, "other", 10, "text");
+        let at = Instant::now();
+        assert!(
+            local_command(
+                &mut w,
+                Command::SetHistoryPrefetch {
+                    on: true,
+                    focused: Some(CHAT.into())
+                }
+            )
+            .is_none()
+        );
+        assert!(prefetch_anchor(&w, at).unwrap().is_none());
+        w.link = LinkStatus::Connected;
+        assert_eq!(prefetch_anchor(&w, at).unwrap().unwrap().id, "anchor");
+        w.archive.set_locked(CHAT, true).unwrap();
+        assert!(prefetch_anchor(&w, at).unwrap().is_none());
+        w.archive.set_locked(CHAT, false).unwrap();
+
+        w.extended.prefetch_due = Some(at + PREFETCH_GAP);
+        assert!(prefetch_anchor(&w, at).unwrap().is_none());
+        w.extended.prefetched.insert(
+            CHAT.into(),
+            Prefetched {
+                anchor: "anchor".into(),
+                pages: 1,
+            },
+        );
+        let later = at + PREFETCH_GAP;
+        assert!(prefetch_anchor(&w, later).unwrap().is_none());
+        message(&w.archive, CHAT, "older", 5, "text");
+        assert_eq!(prefetch_anchor(&w, later).unwrap().unwrap().id, "older");
+        w.extended.prefetched.get_mut(CHAT).unwrap().pages = PREFETCH_MAX_PAGES;
+        assert!(prefetch_anchor(&w, later).unwrap().is_none());
+        local_command(
+            &mut w,
+            Command::SetHistoryPrefetch {
+                on: false,
+                focused: Some(OTHER.into()),
+            },
+        );
+        assert!(prefetch_anchor(&w, later).unwrap().is_none());
+    }
+
+    #[test]
+    fn focus_loss_cancels_background_delivery_but_keeps_the_rpc_slot_until_the_reply() {
+        let (events, received) = mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        w.link = LinkStatus::Connected;
+        message(&w.archive, CHAT, "anchor", 20, "text");
+        message(&w.archive, CHAT, "older", 10, "text");
+        message(&w.archive, OTHER, "other", 10, "text");
+        w.extended.prefetch_focus = Some(CHAT.into());
+        w.extended.history.insert(
+            CHAT.into(),
+            History {
+                serial: 1,
+                anchor: (20, "anchor".into()),
+                audience: Audience::Background,
+                reply: Some(("ours".into(), Instant::now() + PHONE_PATIENCE)),
+            },
+        );
+        local_command(
+            &mut w,
+            Command::SetHistoryPrefetch {
+                on: true,
+                focused: Some(OTHER.into()),
+            },
+        );
+        assert!(w.extended.history[CHAT].audience == Audience::Cancelled);
+        assert!(prefetch_anchor(&w, Instant::now()).unwrap().is_none());
+        event(
+            &mut w,
+            &json!({"event": "historyPage", "requestId": "ours"}),
+        );
+        assert!(received.try_recv().is_err());
+        assert_eq!(
+            prefetch_anchor(&w, Instant::now()).unwrap().unwrap().chat,
+            OTHER
+        );
+
+        w.extended.history.insert(
+            CHAT.into(),
+            History {
+                serial: 2,
+                anchor: (20, "anchor".into()),
+                audience: Audience::Background,
+                reply: Some(("next".into(), Instant::now() + PHONE_PATIENCE)),
+            },
+        );
+        assert!(claim_history(&mut w, CHAT, Some("anchor"), true));
+        assert!(w.extended.history[CHAT].audience == (Audience::Reader { explicit: true }));
+        local_command(
+            &mut w,
+            Command::SetHistoryPrefetch {
+                on: false,
+                focused: None,
+            },
+        );
+        event(
+            &mut w,
+            &json!({"event": "historyPage", "requestId": "next"}),
+        );
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Event::Messages { older: true, .. })
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Event::OlderFetched { silent: false, .. })
+        ));
     }
 }

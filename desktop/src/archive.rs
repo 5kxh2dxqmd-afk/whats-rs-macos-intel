@@ -938,6 +938,16 @@ impl Archive {
             .collect();
         let next_ids: std::collections::HashSet<&str> =
             communities.iter().map(|(c, _)| c.id.as_str()).collect();
+        let current_parents: std::collections::HashMap<&str, &str> = communities
+            .iter()
+            .filter(|(_, loaded)| *loaded)
+            .flat_map(|(community, _)| {
+                community
+                    .subgroups
+                    .iter()
+                    .map(|subgroup| (subgroup.id.as_str(), community.id.as_str()))
+            })
+            .collect();
 
         // Clear links for communities no longer present in the participating snapshot.
         for old_id in &prev_ids {
@@ -993,6 +1003,15 @@ impl Archive {
                     .unwrap_or(&[])
             };
             for subgroup in effective_subgroups {
+                // A confirmed new parent supersedes a cached link when
+                // the previous parent's list could not be refreshed.
+                if !*subgroups_loaded
+                    && current_parents
+                        .get(subgroup.id.as_str())
+                        .is_some_and(|parent| *parent != community.id.as_str())
+                {
+                    continue;
+                }
                 self.connection.execute(
                     "INSERT INTO community_subgroups (
                         community_id, subgroup_id, name, participant_count,

@@ -7,9 +7,11 @@ import type { WASocket } from 'baileys';
 import { CallCenter } from '../src/calls.ts';
 import type { CallManagerLike, MediaLike } from '../src/calls.ts';
 import {
-  JpegSplitter, audioCaptureArgs, parseAvfoundationDevices, parseDshowDevices, playbackArgs, previewEncodeArgs, remoteVideoArgs, videoCaptureArgs,
+  JpegSplitter, audioCaptureArgs, parseAvfoundationDevices, parseDshowDevices, parsePulseDevices,
+  planWithCatalog, playbackArgs, previewEncodeArgs, remoteVideoArgs, resolveCallDevice, videoCaptureArgs,
 } from '../src/media.ts';
-import type { MediaPlan } from '../src/media.ts';
+import type { InputSpec, MediaPlan } from '../src/media.ts';
+import type { CallDeviceChoices, CallDeviceKind } from '../src/protocol.ts';
 
 const PN = '919800000001@s.whatsapp.net';
 const LID = '12345@lid';
@@ -95,15 +97,19 @@ class FakeMedia implements MediaLike {
   frames: Buffer[] = [];
   onFrame?: (jpeg: Buffer, source: 'remote' | 'local') => void;
   callId?: string;
+  speakerMuted = false;
+  routes: [CallDeviceKind, InputSpec | undefined][] = [];
   startAudio() { this.audio++ }
   enableVideo() { this.video++; if (this.failVideo) throw this.failVideo; }
   failVideo: Error | undefined;
   disableVideo() { this.disabled++ }
   watchRemoteVideo() { this.remote++ }
+  setSpeakerMuted(muted: boolean) { this.speakerMuted = muted; }
+  setDevice(kind: CallDeviceKind, route: InputSpec | undefined) { this.routes.push([kind, route]); }
   destroy() { this.destroyed = true }
 }
 
-function setup(prepare?: (video: boolean) => Promise<MediaPlan>) {
+function setup(prepare?: (video: boolean, devices?: CallDeviceChoices) => Promise<MediaPlan>, findDevice?: typeof resolveCallDevice) {
   const manager = new FakeManager();
   const live: any[] = [];
   const media: FakeMedia[] = [];
@@ -112,7 +118,8 @@ function setup(prepare?: (video: boolean) => Promise<MediaPlan>) {
   const center = new CallCenter(manager as unknown as CallManagerLike, {
     emit: e => live.push(e),
     id: jid => jid === LID ? PN : jid,
-    prepare: async video => { prepareCalls.push(video); if (prepareError) throw prepareError; return prepare ? prepare(video) : PLAN; },
+    prepare: async (video, devices) => { prepareCalls.push(video); if (prepareError) throw prepareError; return prepare ? prepare(video, devices) : PLAN; },
+    findDevice,
     media: (call, _plan, onFrame) => {
       const m = new FakeMedia();
       media.push(m);
@@ -132,6 +139,59 @@ function setup(prepare?: (video: boolean) => Promise<MediaPlan>) {
 
 const callEvents = (live: any[]) => live.filter(e => e.event === 'call').map(e => e.call);
 const lastCall = (live: any[]) => callEvents(live).at(-1);
+
+test('device preferences resolve against the correct kind and fall back on stale ids', async () => {
+  const microphone = { id: 'a'.repeat(64), label: 'USB mic', route: PLAN.audio };
+  const speaker = { id: 'b'.repeat(64), label: 'USB speaker', route: { format: 'pulse', input: 'alsa_output.usb' } as const };
+  const catalog = { choices: { microphone: [microphone], speaker: [speaker], camera: [] },
+    defaults: { microphone: { format: 'pulse', input: 'default' } as const } };
+  const defaults = planWithCatalog(PLAN, catalog, false, { microphone: speaker.id, speaker: speaker.id });
+  assert.equal(defaults.audio.input, 'default');
+  assert.deepEqual(defaults.speaker, speaker.route);
+  assert.deepEqual(defaults.devices, { selected: { microphone: null, speaker: speaker.id, camera: null }, unavailable: ['microphone'] });
+  const picked = planWithCatalog(PLAN, catalog, false, { microphone: microphone.id, speaker: null });
+  assert.equal(picked.audio, microphone.route);
+  assert.equal(picked.speaker, undefined);
+  await assert.rejects(resolveCallDevice('microphone', 'audio=Unlisted'), /no longer available/);
+  assert.deepEqual(parsePulseDevices('Auto-detected sinks:\n * alsa_output.usb [USB speaker]\n   -option [Never a device]'),
+    [{ name: 'alsa_output.usb', label: 'USB speaker' }]);
+});
+
+test('speaker mute stays local and device selection publishes only after routing succeeds', async () => {
+  const preferred = { microphone: 'preferred mic' };
+  const { center, live, media, manager } = setup(async (_video, choices) => {
+    assert.deepEqual(choices, preferred);
+    return PLAN;
+  }, async (kind, id) => {
+    if (kind !== 'camera' || id !== 'listed camera') throw new Error('Unknown device');
+    return PLAN.video;
+  });
+  await center.place({ chat: PN, video: false, devices: preferred });
+  center.speakerMute({ id: 'C1', muted: true });
+  assert.equal(media[0]!.speakerMuted, true);
+  assert.equal(manager.call.muted, false);
+  assert.equal(lastCall(live).speakerMuted, true);
+
+  await assert.rejects(center.device({ id: 'C1', kind: 'camera', device: 'not listed' }), /Unknown device/);
+  await center.device({ id: 'C1', kind: 'camera', device: 'listed camera' });
+  assert.deepEqual(media[0]!.routes, [['camera', PLAN.video]]);
+  assert.equal(lastCall(live).devices.selected.camera, 'listed camera');
+  await center.hangup({ id: 'C1' });
+  await assert.rejects(center.device({ id: 'C1', kind: 'camera', device: null }), /already ended/);
+});
+
+test('a device lookup cannot start capture after the call has ended', async () => {
+  let finishLookup!: (route: InputSpec | undefined) => void;
+  const lookup = new Promise<InputSpec | undefined>(resolve => { finishLookup = resolve; });
+  const { center, live, media } = setup(undefined, () => lookup);
+  await center.place({ chat: PN, video: false });
+  const change = center.device({ id: 'C1', kind: 'camera', device: 'listed camera' });
+  await center.hangup({ id: 'C1' });
+  finishLookup(PLAN.video);
+  await assert.rejects(change, /already ended/);
+  assert.deepEqual(media[0]!.routes, []);
+  assert.equal(lastCall(live).phase, 'ended');
+});
 
 test('places a direct call, starts media, mutes, and ends through call events', async () => {
   const { manager, center, live, media, prepares } = setup();

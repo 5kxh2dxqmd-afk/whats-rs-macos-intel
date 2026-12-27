@@ -122,22 +122,45 @@ fn mark(archive: &Archive, value: &Value, events: &mut Vec<Event>) -> Result<()>
             local: false,
         });
     }
-    if let Some(pinned) = value["pinned"].as_bool() {
-        // The wire supplies no author or expiry. The bridge's pin RPC uses 30 days.
-        let changed = if pinned {
-            let pinner = Pinner {
-                by_me: false,
-                sender: String::new(),
-            };
-            archive.pin_from(chat, id, at, at + PinDuration::Days30.secs(), &pinner)?
-        } else {
-            archive.unpin(chat, id, at)?
-        };
-        if changed {
-            push_pins(archive, chat, at, events)?;
-        }
+    if let Some(pinned) = value["pinned"].as_bool()
+        && persist_pin(archive, chat, id, pinned, value, at)?
+    {
+        push_pins(archive, chat, at, events)?;
     }
     Ok(())
+}
+
+fn persist_pin(
+    archive: &Archive,
+    chat: &str,
+    id: &str,
+    pinned: bool,
+    value: &Value,
+    now: i64,
+) -> Result<bool> {
+    let pinned_at = value["pinnedAt"].as_i64().filter(|&at| at > 0);
+    let at = pinned_at.unwrap_or(now);
+    if !pinned {
+        return archive.unpin(chat, id, at);
+    }
+    let duration = value["pinDuration"]
+        .as_i64()
+        .and_then(actions::pin_duration);
+    if duration.is_none()
+        && archive
+            .chat_pins(chat, pinned_at.unwrap_or(0))?
+            .iter()
+            .any(|pin| pin.id == id && pinned_at.is_none_or(|at| at == pin.pinned_at))
+    {
+        // An echo without duration must not extend an already recorded pin.
+        return Ok(false);
+    }
+    let expires_at = at.saturating_add(duration.unwrap_or(PinDuration::Days30).secs());
+    let pinner = Pinner {
+        by_me: false,
+        sender: String::new(),
+    };
+    archive.pin_from(chat, id, at, expires_at, &pinner)
 }
 
 /// Keep the original bubble when the caller has identified a revoke for everyone.
@@ -287,9 +310,6 @@ fn backfill(archive: &Archive, value: &Value, events: &mut Vec<Event>) -> Result
             match kind {
                 "messages" if row["count"].as_u64().is_some_and(|count| count > 0) => {
                     message.forwarded = true;
-                    if row["count"].as_u64().is_some_and(|count| count >= 5) {
-                        archive.set_meta(&format!("baileys_forwarding:{chat}:{id}"), "1")?;
-                    }
                 }
                 "mentions" if !message.edited => {
                     let Some(rows) = row["mentions"].as_array() else {
@@ -525,6 +545,31 @@ mod tests {
         ] {
             assert!(persist(&archive, &event).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn an_expired_timed_pin_is_not_revived_by_replay_or_a_legacy_echo() {
+        let archive = Archive::in_memory().unwrap();
+        insert(&archive, CHAT, "text");
+        let pinned_at = now() - PinDuration::Hours24.secs() - 60;
+        let frame = json!({
+            "event": "mark", "chat": CHAT, "id": ID,
+            "pinned": true, "pinnedAt": pinned_at, "pinDuration": 86400,
+        });
+        apply(&archive, frame.clone());
+        apply(&archive, frame);
+        apply(
+            &archive,
+            json!({
+                "event": "mark", "chat": CHAT, "id": ID, "pinned": true,
+            }),
+        );
+        assert!(archive.chat_pins(CHAT, now()).unwrap().is_empty());
+        let original = archive.chat_pins(CHAT, pinned_at).unwrap();
+        assert_eq!(
+            original[0].expires_at,
+            pinned_at + PinDuration::Hours24.secs()
+        );
     }
 
     #[test]

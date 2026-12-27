@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 mod cache;
 mod gifs;
-mod stickers;
+pub(super) mod stickers;
 
 const SEARCH_LIMIT: usize = 50;
 const STARRED_LIMIT: usize = 200;

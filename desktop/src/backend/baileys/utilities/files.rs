@@ -177,7 +177,7 @@ fn remember_folder(dir: &Path) {
     }
 }
 
-fn attachment_name(name: &str) -> String {
+pub(super) fn attachment_name(name: &str) -> String {
     let name: String = name
         .rsplit(['/', '\\'])
         .next()
@@ -260,7 +260,11 @@ fn save_copy(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn save_album_copy(source: &Path, folder: &Path, safe_name: &str) -> io::Result<PathBuf> {
+pub(super) fn save_album_copy(
+    source: &Path,
+    folder: &Path,
+    safe_name: &str,
+) -> io::Result<PathBuf> {
     let mut input = open_file(source)?;
     let mut output = tempfile::NamedTempFile::new_in(folder)?;
     io::copy(&mut input, &mut output)?;

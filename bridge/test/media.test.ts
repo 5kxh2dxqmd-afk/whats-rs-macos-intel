@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import type { ChildProcess } from 'node:child_process';
 import { MediaSession } from '../src/media.ts';
 import type { MediaPlan } from '../src/media.ts';
 
@@ -18,8 +19,9 @@ class FakeCall extends EventEmitter {
   isGroup = false;
   players: any[] = [];
   unsubscribed = 0;
+  incoming = new PassThrough();
   receiver = {
-    subscribe: () => new PassThrough(),
+    subscribe: () => this.incoming,
     video: () => new PassThrough(),
   };
   videoReceiver = new EventEmitter();
@@ -28,6 +30,104 @@ class FakeCall extends EventEmitter {
     return { unsubscribe: () => { this.unsubscribed++ } };
   }
 }
+
+class FakeProcess extends EventEmitter {
+  pid = 123;
+  exitCode: number | null = null;
+  signalCode: string | null = null;
+  stdin = new PassThrough();
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  killed = false;
+  received: Buffer[] = [];
+  args: string[];
+  constructor(args: string[]) {
+    super();
+    this.args = args;
+    this.stdin.on('data', chunk => this.received.push(chunk));
+  }
+  kill() {
+    this.killed = true;
+    this.signalCode = 'SIGTERM';
+    this.emit('close', null, this.signalCode);
+    return true;
+  }
+}
+
+function syntheticMedia() {
+  const call = new FakeCall();
+  const children: FakeProcess[] = [];
+  const session = new MediaSession({
+    call: call as never, plan: PLAN, onProblem: () => {},
+    spawn: (_cmd, args) => {
+      const child = new FakeProcess(args);
+      children.push(child);
+      queueMicrotask(() => {
+        if (args.includes('audio=Broken')) {
+          child.exitCode = 1;
+          child.emit('close', 1);
+        } else {
+          child.stdout.write(Buffer.alloc(4));
+        }
+      });
+      return child as unknown as ChildProcess;
+    },
+  });
+  return { session, call, children };
+}
+
+test('speaker mute stops playback, drains incoming PCM, and reopens without replay', async () => {
+  const { session, call, children } = syntheticMedia();
+  try {
+    session.startAudio();
+    const [mic, speaker] = children;
+    call.incoming.write(Buffer.from('before'));
+    assert.equal(Buffer.concat(speaker!.received).toString(), 'before');
+    session.setSpeakerMuted(true);
+    assert.equal(speaker!.killed, true);
+    assert.equal(mic!.killed, false);
+    call.incoming.write(Buffer.from('muted'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await session.setDevice('speaker', { format: 'pulse', input: 'alsa_output.usb' });
+    assert.equal(children.length, 2);
+    session.setSpeakerMuted(false);
+    const resumed = children.at(-1)!;
+    assert.deepEqual(resumed.args.slice(-4), ['pulse', '-device', 'alsa_output.usb', 'ZapFast call']);
+    call.incoming.write(Buffer.from('after'));
+    assert.equal(Buffer.concat(resumed.received).toString(), 'after');
+    assert.equal(call.players.length, 1);
+  } finally {
+    session.destroy();
+  }
+});
+
+test('microphone and camera can rebind while preserving the other media', async () => {
+  const { session, children } = syntheticMedia();
+  try {
+    session.startAudio();
+    const [firstMic, speaker] = children;
+    await session.setDevice('microphone', { format: 'dshow', input: 'audio=USB' });
+    assert.equal(firstMic!.killed, true);
+    assert.equal(speaker!.killed, false);
+    assert.ok(children.at(-1)!.args.includes('audio=USB'));
+    await assert.rejects(session.setDevice('microphone', { format: 'dshow', input: 'audio=Broken' }), /Could not open/);
+    assert.ok(children.at(-1)!.args.includes('audio=USB'), 'the last working capture is reopened');
+
+    const before = children.length;
+    await session.setDevice('camera', { format: 'dshow', input: 'video=USB' });
+    assert.equal(children.length, before, 'an off camera must stay off');
+    session.enableVideo();
+    const camera = children[before]!;
+    assert.ok(camera.args.includes('video=USB'));
+    await session.setDevice('camera', PLAN.video);
+    assert.equal(camera.killed, true);
+    assert.ok(children.at(-2)!.args.includes('video=Camera'));
+    assert.equal(session.videoActive, true);
+    assert.equal(speaker!.killed, false);
+  } finally {
+    session.destroy();
+  }
+});
 
 function breakStop(player: any) {
   const original = player.stop;

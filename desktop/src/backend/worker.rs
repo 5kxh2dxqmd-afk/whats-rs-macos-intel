@@ -74,6 +74,15 @@ mod wasa_recovery;
 #[cfg(test)]
 mod write_batching;
 
+// Expose the legacy composer implementation to the Baileys backend.
+pub(super) async fn fetch_link_preview(url: String) -> Option<crate::model::ComposedPreview> {
+    link_preview::fetch(url).await
+}
+
+pub(super) fn link_preview_host_allowed(url: &reqwest::Url) -> bool {
+    link_preview::literal_host_allowed(url)
+}
+
 use super::{
     Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, PendingFavorite, Refusal,
     SendTurn, Unsent, Waker, read_sync::ReadSync,
@@ -156,6 +165,18 @@ fn sticker_failure(locale: crate::i18n::Locale, failure: &str) -> String {
             crate::i18n::gettext(locale, "This picture is too large to draw on")
         }
         "A pack needs a name" => crate::i18n::gettext(locale, "A pack needs a name"),
+        "Copy the full signal.art link" => crate::i18n::gettext(locale, "Copy the full signal.art link"),
+        "A Signal sticker could not be read" => crate::i18n::gettext(locale, "A Signal sticker could not be read"),
+        "Signal sticker pack download timed out" => crate::i18n::gettext(locale, "Signal sticker pack download timed out"),
+        "The Signal sticker pack exceeds its download limit" => crate::i18n::gettext(locale, "The Signal sticker pack exceeds its download limit"),
+        "Unexpected encoding in the signal.art response" => crate::i18n::gettext(locale, "Unexpected encoding in the signal.art response"),
+        "The signal.art response was incomplete" => crate::i18n::gettext(locale, "The signal.art response was incomplete"),
+        "Could not read the signal.art response" => crate::i18n::gettext(locale, "Could not read the signal.art response"),
+        "Could not create the sticker pack folder" => crate::i18n::gettext(locale, "Could not create the sticker pack folder"),
+        "Could not inspect the sticker pack folder" => crate::i18n::gettext(locale, "Could not inspect the sticker pack folder"),
+        "Could not stage the sticker pack" => crate::i18n::gettext(locale, "Could not stage the sticker pack"),
+        "Could not write the sticker pack" => crate::i18n::gettext(locale, "Could not write the sticker pack"),
+        "Could not publish the sticker pack" => crate::i18n::gettext(locale, "Could not publish the sticker pack"),
         "Missing pack_id. Copy the full signal.art link" => {
             crate::i18n::gettext(locale, "Missing pack_id. Copy the full signal.art link")
         }

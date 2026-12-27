@@ -55,6 +55,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
         return;
     };
+    if app.chat_hidden_by_lock(preview.chat()) {
+        app.actions.push(Action::CloseImagePreview);
+        return;
+    }
     let album = std::mem::take(&mut app.viewer_media);
     let palette = app.palette;
     // The album the viewer browses, and where this picture sits in it.
