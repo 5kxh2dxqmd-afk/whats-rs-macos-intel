@@ -1678,7 +1678,7 @@ fn storage_usage(ui: &mut egui::Ui, app: &mut App) {
             palette.text,
         );
         ui.with_layout(super::mirror::from_end(ui, Align::Center), |ui| {
-            let clearing = app.storage_clearing;
+            let clearing = app.storage_clear_token.is_some();
             let label = crate::i18n::gettext(locale, "Clear…");
             let clear = ui
                 .add_enabled_ui(measured && total > 0 && !clearing, |ui| {
@@ -2082,7 +2082,9 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if crate::updates::ENABLED && let Some(update) = &app.update {
+        if crate::updates::ENABLED
+            && let Some(update) = &app.update
+        {
             let label = crate::i18n::gettext(app.locale, "Update to {version}")
                 .replace("{version}", &update.version);
             if theme::soft_button(ui, &palette, Some(Icon::Download), &label, false).clicked() {

@@ -1293,8 +1293,8 @@ pub enum Command {
         token: u64,
     },
     /// Deletes the files in this account's media cache, never the archive,
-    /// so attachments download again when viewed. Answered like
-    /// `LoadStorageStats`, with `cleared` set.
+    /// so attachments download again when viewed. Answered with
+    /// `Event::StorageStats` with `cleared` set, or `Event::StorageClearFailed`.
     ClearMediaCache {
         token: u64,
     },
@@ -1648,6 +1648,11 @@ pub enum Event {
         stats: Option<StorageStats>,
         token: u64,
         cleared: bool,
+    },
+    /// The cache clear was refused before deleting any files.
+    StorageClearFailed {
+        token: u64,
+        error: String,
     },
     /// Files selected for the composer, to go as documents when `documents`.
     Picked {
@@ -2098,6 +2103,8 @@ pub enum Refusal {
     Blocked,
     /// There is no WhatsApp connection.
     Offline,
+    /// This backend does not support sending this kind of message.
+    Unavailable,
     /// The message being replied to cannot be quoted, because its row or its
     /// original protobuf is missing, unreadable, or deleted (a view-once
     /// message is quoted from its row, without one). Sending anyway

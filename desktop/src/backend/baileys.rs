@@ -180,6 +180,16 @@ impl Ui {
     fn link(&self, state: LinkStatus) {
         self.emit(Event::Link(state));
     }
+
+    fn unavailable(&self, locale: Locale) {
+        self.emit(Event::Error(
+            gettext(
+                locale,
+                "This action is not available in this version of ZapFast.",
+            )
+            .into_owned(),
+        ));
+    }
 }
 
 pub(super) async fn run(
@@ -253,7 +263,9 @@ pub(super) async fn run(
                     return;
                 }
                 None | Some(Command::Shutdown) => return,
-                _ => {}
+                Some(command) => {
+                    let _ = reject_command(&ui, locale, None, command);
+                }
             }
         }
     }
@@ -811,14 +823,6 @@ impl<'a> Worker<'a> {
                     complete,
                 });
             }
-            Command::FetchOlder { chat, .. } => {
-                self.ui.emit(Event::Messages {
-                    chat,
-                    messages: Vec::new(),
-                    older: true,
-                    complete: true,
-                });
-            }
             Command::EnsureChat { chat, name } => {
                 self.archive.ensure_chat(&chat, &name)?;
                 self.emit_chat(&chat)?;
@@ -867,7 +871,7 @@ impl<'a> Worker<'a> {
                     bridge.ask("presence", json!({ "online": online }), Request::Quiet);
                 }
             }
-            _ => {}
+            command => reject_command(self.ui, self.locale, Some(&self.archive), command)?,
         }
         Ok(Action::Continue)
     }
@@ -905,6 +909,587 @@ impl<'a> Worker<'a> {
             reason,
         });
     }
+}
+
+/// Complete requests using the same events as the UI's normal failure paths.
+/// The archive is optional because commands can also arrive while it is locked.
+fn reject_command(
+    ui: &Ui,
+    locale: Locale,
+    archive: Option<&Archive>,
+    command: Command,
+) -> crate::archive::Result<()> {
+    use Command::*;
+
+    let unavailable = || {
+        gettext(
+            locale,
+            "This action is not available in this version of ZapFast.",
+        )
+        .into_owned()
+    };
+    let refuse_send = |chat, quoting, unsent| {
+        ui.emit(Event::SendRefused {
+            chat,
+            quoting,
+            unsent,
+            reason: Refusal::Unavailable,
+        });
+    };
+
+    match command {
+        SendFiles {
+            chat,
+            paths,
+            documents,
+            view_once,
+            caption,
+            quoting,
+            ..
+        } => {
+            refuse_send(
+                chat,
+                quoting,
+                Unsent::Files {
+                    paths,
+                    documents,
+                    view_once,
+                    caption,
+                },
+            );
+        }
+        SendImage {
+            chat,
+            width,
+            height,
+            rgba,
+            view_once,
+            caption,
+            quoting,
+            ..
+        } => {
+            refuse_send(
+                chat,
+                quoting,
+                Unsent::Image {
+                    width,
+                    height,
+                    rgba,
+                    view_once,
+                    caption,
+                },
+            );
+        }
+        SendVoice {
+            chat,
+            samples,
+            quoting,
+        } => refuse_send(chat, quoting, Unsent::Voice(samples)),
+        SendLocation {
+            chat,
+            latitude,
+            longitude,
+            quoting,
+        } => {
+            refuse_send(
+                chat,
+                quoting,
+                Unsent::Location {
+                    latitude,
+                    longitude,
+                },
+            );
+        }
+        SendSticker { chat, quoting, .. } if quoting.is_some() => {
+            refuse_send(chat, quoting, Unsent::Sticker);
+        }
+        SendGif { chat, quoting, .. } if quoting.is_some() => {
+            refuse_send(chat, quoting, Unsent::Gif);
+        }
+        // Text is supported, but reaches here if opening the archive failed.
+        SendText {
+            chat,
+            text,
+            quoting,
+            ..
+        } => ui.emit(Event::SendRefused {
+            chat,
+            quoting,
+            unsent: Unsent::Text(text),
+            reason: Refusal::Offline,
+        }),
+        EditText { chat, id, text, .. } => {
+            ui.emit(Event::EditRefused { chat, id, text });
+            ui.unavailable(locale);
+        }
+        CreatePoll { chat, .. } => ui.emit(Event::PollCreated {
+            chat,
+            error: Some(unavailable()),
+        }),
+        VotePoll { chat, message, .. } => {
+            ui.emit(Event::PollVoted {
+                chat,
+                message,
+                error: Some(unavailable()),
+            });
+        }
+        ReplyInteractive { chat, message, .. } => {
+            ui.emit(Event::InteractiveReplyState {
+                chat,
+                message,
+                pending: false,
+            });
+            ui.unavailable(locale);
+        }
+        SendStatusText { attempt, .. } | SendStatusImage { attempt, .. } => {
+            ui.emit(Event::StatusFailed {
+                attempt,
+                error: unavailable(),
+            });
+        }
+        StartCall {
+            chat,
+            video,
+            generation,
+            ..
+        } => {
+            ui.emit(Event::Call(Box::new(
+                crate::calls::CallUpdate::placing(generation, chat, video).not_placed(),
+            )));
+            ui.unavailable(locale);
+        }
+        JoinCallLink {
+            video, generation, ..
+        } => {
+            ui.emit(Event::Call(Box::new(
+                crate::calls::CallUpdate::placing(generation, String::new(), video).not_placed(),
+            )));
+            ui.unavailable(locale);
+        }
+        ClearCallLog { .. } => ui.emit(Event::CallLogClearFailed),
+        SetAccountPrivacy { kind, .. } => {
+            ui.emit(Event::AccountPrivacyFailed { kind });
+            ui.unavailable(locale);
+        }
+        SetMuted(chat, _)
+        | SetLocked(chat, _)
+        | SetPinned(chat, _)
+        | SetFavorite(chat, _)
+        | MarkUnread(chat)
+        | LeaveGroup { chat, .. }
+        | SetChatSound { chat, .. }
+        | SetChatVoiceSpeed { chat, .. } => {
+            if let Some(archive) = archive
+                && let Some(row) = archive.chat(&chat)?
+            {
+                ui.emit(Event::ChatUpdated(Box::new(row)));
+            }
+            ui.unavailable(locale);
+        }
+        SetDisappearingTimer { chat, .. } => {
+            ui.emit(Event::TimerSaving {
+                chat,
+                saving: false,
+            });
+            ui.unavailable(locale);
+        }
+        SetGroupName { chat, .. }
+        | SetGroupDescription { chat, .. }
+        | SetGroupPicture { chat, .. } => {
+            ui.emit(Event::GroupSaving {
+                chat,
+                saving: false,
+            });
+            ui.unavailable(locale);
+        }
+        CreateGroup { request, .. } => {
+            ui.emit(Event::GroupCreated {
+                request,
+                result: Err(crate::new_group::CreateFailure::Failed),
+            });
+            ui.unavailable(locale);
+        }
+        GroupInviteLink { chat, reset } => {
+            ui.emit(Event::GroupInviteLink {
+                chat,
+                reset,
+                result: Err(crate::group_admin::Failure::Failed),
+            });
+            ui.unavailable(locale);
+        }
+        AddGroupMembers { chat, .. } => {
+            ui.emit(Event::GroupMembersAdded {
+                chat,
+                result: Err(crate::group_admin::Failure::Failed),
+            });
+            ui.unavailable(locale);
+        }
+        JoinCommunitySubgroup {
+            community,
+            subgroup,
+        } => {
+            ui.emit(Event::SubgroupJoined {
+                community,
+                subgroup,
+                error: Some(unavailable()),
+            });
+        }
+        NewContact { request, .. } => ui.emit(Event::ContactFailed {
+            request,
+            error: unavailable(),
+        }),
+        PreviewInvite(target) => ui.emit(Event::InvitePreview {
+            target,
+            result: Err(unavailable()),
+        }),
+        JoinInvite(target) => ui.emit(Event::InviteJoined {
+            target,
+            result: Err(unavailable()),
+        }),
+        ExportChat { request, .. } => {
+            ui.emit(Event::ChatExportFinished {
+                request,
+                result: Err(unavailable()),
+            });
+        }
+        LoadUntil { chat, .. } => {
+            ui.emit(Event::HistoryUnavailable {
+                chat,
+                error: unavailable(),
+            });
+        }
+        ReloadHistory { chat, .. } => {
+            ui.emit(Event::OlderFetched {
+                chat,
+                more: false,
+                silent: false,
+            });
+            ui.unavailable(locale);
+        }
+        Download {
+            card,
+            chat,
+            message,
+            manual,
+        } => {
+            ui.emit(Event::Media {
+                card,
+                chat,
+                message,
+                result: Err(unavailable()),
+            });
+            if manual {
+                ui.unavailable(locale);
+            }
+        }
+        DownloadMotion { chat, message } => {
+            ui.emit(Event::Motion {
+                chat,
+                message,
+                result: Err(unavailable()),
+            });
+        }
+        AttachmentMissing {
+            chat,
+            message,
+            card,
+            ..
+        } => {
+            ui.emit(Event::Media {
+                card,
+                chat,
+                message,
+                result: Err(unavailable()),
+            });
+            ui.unavailable(locale);
+        }
+        InspectPicture { target, .. } => {
+            ui.emit(Event::PictureInspected {
+                target,
+                result: Err(unavailable()),
+            });
+        }
+        SamplePicture { target, .. } => {
+            ui.emit(Event::PictureSampled {
+                target,
+                result: Err(unavailable()),
+            });
+        }
+        ApplyPictureEdit { target, .. } => {
+            ui.emit(Event::PictureEdited {
+                target,
+                result: Err(unavailable()),
+            });
+        }
+        PreparePicturePreview { target, .. } => {
+            ui.emit(Event::PicturePreviewReady {
+                target,
+                image: None,
+            });
+        }
+        ViewStickerPack { .. } => ui.emit(Event::StickerPackPreview(Err(unavailable()))),
+        SearchGifs {
+            query,
+            offset,
+            request,
+            ..
+        } => ui.emit(Event::Gifs {
+            query,
+            offset,
+            request,
+            results: Err(crate::model::GifError {
+                message: unavailable(),
+                bad_key: false,
+            }),
+        }),
+        ListChatShared { request, .. } => {
+            ui.emit(Event::ChatShared {
+                request,
+                result: Err(unavailable()),
+            });
+        }
+        CheckForUpdates => ui.emit(Event::UpdateChecked(Err(unavailable()))),
+        InspectUpdate => ui.emit(Event::UpdateSupport(Err(unavailable()))),
+        DownloadUpdate { .. } => ui.emit(Event::UpdateDownloaded(Err(unavailable()))),
+        InstallUpdate { .. } => ui.emit(Event::UpdateInstalling(Err(unavailable()))),
+        ClearMediaCache { token } => ui.emit(Event::StorageClearFailed {
+            token,
+            error: unavailable(),
+        }),
+        FetchLinkPreview { url } => ui.emit(Event::LinkPreview { url, preview: None }),
+        FetchAccountPrivacy => ui.emit(Event::AccountPrivacy {
+            values: Vec::new(),
+            failed: true,
+        }),
+        FetchAvatar { id, full, .. } => {
+            ui.emit(Event::Avatar {
+                id,
+                full,
+                path: None,
+                changed: false,
+            });
+        }
+        SearchMessages { query } => {
+            ui.emit(Event::SearchHits {
+                query,
+                messages: Vec::new(),
+            });
+        }
+        SearchChatMessages { request, .. } => ui.emit(Event::ChatSearchFailed(request)),
+        RecentStickers => ui.emit(Event::Stickers {
+            favorites: Vec::new(),
+            packs: Vec::new(),
+            recent: Vec::new(),
+            received: Vec::new(),
+            emojis: HashMap::new(),
+        }),
+        RefreshCommunities => {
+            let communities = archive
+                .map(Archive::communities)
+                .transpose()?
+                .unwrap_or_default();
+            ui.emit(Event::Communities(communities));
+        }
+        FetchOlder { chat, explicit } => {
+            ui.emit(Event::OlderFetched {
+                chat,
+                more: false,
+                silent: false,
+            });
+            if explicit {
+                ui.unavailable(locale);
+            }
+        }
+
+        // User actions with no pending result or recoverable payload.
+        SendContact { .. }
+        | SendSticker { .. }
+        | SendGif { .. }
+        | SendStickerPack { .. }
+        | Forward { .. }
+        | React { .. }
+        | Revoke { .. }
+        | DeleteLocal { .. }
+        | SetArchived(..)
+        | DeleteChat(_)
+        | ClearChat(_)
+        | SetStar { .. }
+        | SetMessagePinned { .. }
+        | SetBlocked { .. }
+        | CreateLabel { .. }
+        | UpdateLabel { .. }
+        | DeleteLabel(_)
+        | SetChatLabels { .. }
+        | PickFiles { .. }
+        | PickStatusImage { .. }
+        | AnswerCall
+        | DeclineCall
+        | HangupCall
+        | SetCallMuted(_)
+        | SetCallSpeakerMuted(_)
+        | SetCallCamera(_)
+        | SetCallMicrophone(_)
+        | SetCallSpeaker(_)
+        | SetCallCameraDevice(_)
+        | SaveSticker { .. }
+        | RemoveRecentSticker { .. }
+        | ForgetSticker { .. }
+        | ImportStickerUrl { .. }
+        | PickStickerArchive
+        | PickNotificationSound { .. }
+        | PickChatSound(_)
+        | PickDownloadFolder
+        | PickWallpaperImage
+        | RemoveWallpaperImage
+        | SetProfile { .. }
+        | PickProfilePicture
+        | SetProfilePicture(_)
+        | PickGroupPicture(_)
+        | PickNewGroupPicture
+        | SetGroupPermission { .. }
+        | ChangeGroupMember { .. }
+        | SaveAttachmentAs { .. }
+        | OpenLog(_)
+        | ShowFileInFolder { .. }
+        | SaveAttachments { .. }
+        | PrepareClipboardImage(_)
+        | DeleteStickerPack { .. }
+        | AddStickerPack { .. }
+        | PickStickerPicture
+        | MakeSticker { .. }
+        | CreateStickerPack { .. }
+        | SetStickerPack { .. }
+        | SaveContact { .. }
+        | SetProxy(_)
+        | PairWithPhone(_)
+        | Unlink
+        | StartOverArchive => ui.unavailable(locale),
+
+        // Passive UI queries and settings replay can run on every chat or
+        // account switch. They must not generate a stream of error toasts.
+        FetchBlocklist
+        | ForwardLimit { .. }
+        | RefreshPoll { .. }
+        | LoadPins(_)
+        | LoadChatMedia { .. }
+        | LoadStarred
+        | RefreshCallDevices
+        | LoadCallLog
+        | LoadStatuses
+        | FetchStatusMedia { .. }
+        | FetchGifAnimation { .. }
+        | LoadStorageStats { .. }
+        | SetChatExportAllowed(_)
+        | CancelChatExport
+        | SetHistoryPrefetch { .. }
+        | SetDownloadFolder(_)
+        | SetPreferredDevices(_)
+        | SetKeepChatsArchived(_)
+        | AdoptSound { .. }
+        | AdoptChatSounds
+        | MarkStatusViewed { .. }
+        | MarkPlayed { .. }
+        | WatchReceipts(_)
+        | Composing { .. }
+        | SaveDraft { .. }
+        | MarkRead { .. }
+        | LoadChat { .. }
+        | EnsureChat { .. }
+        | RemoveAccount
+        | Reconnect
+        | Relink
+        | Resumed
+        | SetLocale(_)
+        | SetOnline(_)
+        | Shutdown => {}
+
+        // Completion messages belong to the legacy worker's own jobs.
+        BlocklistFetched { .. }
+        | BlockedSet { .. }
+        | PollHistoryFailed { .. }
+        | PollCreated { .. }
+        | PollVoted { .. }
+        | PollDecoded { .. }
+        | ChatExportTarget { .. }
+        | ChatExportProgress { .. }
+        | ChatExportFinished { .. }
+        | ReadSyncFinished { .. }
+        | UnreadSyncFinished { .. }
+        | Starred { .. }
+        | OlderSent { .. }
+        | OlderFailed { .. }
+        | GroupInfoFailed { .. }
+        | EditSent { .. }
+        | EditSettled { .. }
+        | RevokeAccepted { .. }
+        | RevokeFailed { .. }
+        | MessageDeletedForMe { .. }
+        | StatusPosted { .. }
+        | StatusDownloaded { .. }
+        | StatusFailed { .. }
+        | FavoritePushed { .. }
+        | FavoritesPushed
+        | FavoritesRecovered { .. }
+        | FirstNamesRecovered { .. }
+        | BotNames { .. }
+        | StarsRecovered { .. }
+        | WasaRootsRecovered { .. }
+        | FavoriteFetched { .. }
+        | ChatSoundsAdopted(_)
+        | TimerSet { .. }
+        | GroupCreated { .. }
+        | GroupManaged { .. }
+        | GroupEdited { .. }
+        | ProfileSaved { .. }
+        | StickerPackImported { .. }
+        | StickerPackViewed { .. }
+        | StickerPicturePicked { .. }
+        | StickerMade { .. }
+        | PicturePreviewReady { .. }
+        | PictureInspected { .. }
+        | PictureSampled { .. }
+        | PictureEdited { .. }
+        | ContactSaved { .. }
+        | ContactChecked { .. }
+        | Archived { .. }
+        | ChatDeleted { .. }
+        | ChatCleared { .. }
+        | MessagePinned { .. }
+        | FavoritesSent { .. }
+        | Sent { .. }
+        | Downloaded { .. }
+        | MotionDownloaded { .. }
+        | StickerFetched { .. }
+        | AvatarFetched { .. }
+        | AvatarFailed { .. }
+        | MeInfo { .. }
+        | GifResults { .. }
+        | GifAnimated { .. }
+        | StorageMeasured { .. }
+        | Picked { .. }
+        | Outbound { .. }
+        | StickerFiled { .. }
+        | StickerUploadFailed { .. }
+        | LearnNumbers(_)
+        | GroupRecipients { .. }
+        | ResolveMessageSecret { .. }
+        | ReactionSent { .. }
+        | GroupInfo { .. }
+        | GroupCommunityMeta { .. }
+        | CommunitiesLoaded { .. }
+        | CommunitiesRefreshFailed { .. }
+        | JoinSubgroupResult { .. }
+        | PairCode { .. }
+        | ReceiptsPrivacy { .. }
+        | AccountPrivacy { .. }
+        | AccountPrivacySaved { .. }
+        | AccountPrivacyFailed { .. }
+        | ChannelMutes(_)
+        | ChannelNames { .. }
+        | ChannelPictures(_)
+        | InviteJoined { .. } => {}
+    }
+    Ok(())
 }
 
 fn hello_store(reply: &Value) -> Option<&str> {
@@ -1263,6 +1848,148 @@ mod tests {
         assert!(matches!(
             received.try_recv().unwrap(),
             Event::Error(message) if message == "De verbindingsservice is niet beschikbaar. Maak opnieuw verbinding voordat je dit apparaat ontkoppelt."
+        ));
+    }
+
+    #[test]
+    fn unsupported_file_send_returns_only_the_refused_draft() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        let target = ReplyTarget::from("quoted-message");
+        let path = PathBuf::from("fixture.jpg");
+        worker
+            .command(
+                Command::SendFiles {
+                    chat: CHAT.into(),
+                    paths: vec![path.clone()],
+                    documents: false,
+                    view_once: true,
+                    caption: Some("fixture caption".into()),
+                    mentions: Vec::new(),
+                    quoting: Some(target.clone()),
+                },
+                None,
+            )
+            .unwrap();
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::SendRefused { chat, quoting: Some(quote),
+                unsent: Unsent::Files { paths, documents: false, view_once: true, caption: Some(caption) },
+                reason: Refusal::Unavailable }]
+                if chat == CHAT && quote == &target && paths.as_slice() == std::slice::from_ref(&path)
+                    && caption == "fixture caption"
+        ));
+    }
+
+    #[test]
+    fn unsupported_cache_clear_returns_a_failure_for_the_request() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::Dutch);
+        worker
+            .command(Command::ClearMediaCache { token: 7 }, None)
+            .unwrap();
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::StorageClearFailed { token: 7, error }]
+                if error == "Deze actie is niet beschikbaar in deze versie van ZapFast."
+        ));
+    }
+
+    #[test]
+    fn refusal_unwinds_an_optimistic_chat_change_and_a_pending_status() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.archive.ensure_chat(CHAT, "Fixture").unwrap();
+        worker
+            .command(Command::SetLocked(CHAT.into(), true), None)
+            .unwrap();
+        worker
+            .command(
+                Command::SendStatusText {
+                    attempt: 17,
+                    text: "synthetic status".into(),
+                    background: 0,
+                },
+                None,
+            )
+            .unwrap();
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::ChatUpdated(chat), Event::Error(_), Event::StatusFailed { attempt: 17, error }]
+                if chat.id == CHAT && !chat.locked && !error.is_empty()
+        ));
+    }
+
+    #[test]
+    fn automatic_requests_do_not_toast_but_manual_download_gets_feedback() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        let download = |manual| Command::Download {
+            manual,
+            card: Some(0),
+            chat: CHAT.into(),
+            message: "fixture".into(),
+        };
+        for command in [
+            Command::FetchAvatar {
+                id: CHAT.into(),
+                full: true,
+                force: false,
+            },
+            Command::FetchAccountPrivacy,
+            Command::RefreshCommunities,
+            Command::FetchOlder {
+                chat: CHAT.into(),
+                explicit: false,
+            },
+            Command::SetPreferredDevices(Default::default()),
+            download(false),
+        ] {
+            worker.command(command, None).unwrap();
+        }
+        let quiet: Vec<_> = received.try_iter().collect();
+        assert!(quiet.iter().all(|event| !matches!(event, Event::Error(_))));
+        assert!(quiet.iter().any(|event| matches!(
+            event,
+            Event::Media {
+                card: Some(0),
+                result: Err(_),
+                ..
+            }
+        )));
+        assert!(quiet.iter().any(|event| matches!(
+            event,
+            Event::OlderFetched {
+                more: false,
+                silent: false,
+                ..
+            }
+        )));
+
+        worker.command(download(true), None).unwrap();
+        let manual: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            manual.as_slice(),
+            [Event::Media { result: Err(_), .. }, Event::Error(_)]
         ));
     }
 

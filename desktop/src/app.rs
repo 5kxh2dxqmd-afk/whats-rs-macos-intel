@@ -4958,6 +4958,9 @@ impl App {
                 cleared,
             } => {
                 if cleared {
+                    if self.storage_clear_token == Some(token) {
+                        self.storage_clear_token = None;
+                    }
                     // The files are gone whichever measurement this answers:
                     // what is on screen downloads again rather than drawing
                     // as broken.
@@ -4973,12 +4976,17 @@ impl App {
                     }
                 }
                 if token == self.storage_token {
-                    if cleared {
-                        self.storage_clearing = false;
-                    }
                     // A failed measurement leaves the last numbers in place.
                     if stats.is_some() {
                         self.storage_stats = stats;
+                    }
+                }
+            }
+            Event::StorageClearFailed { token, error } => {
+                if self.storage_clear_token == Some(token) {
+                    self.storage_clear_token = None;
+                    if live {
+                        self.toast_error(error);
                     }
                 }
             }
@@ -7650,6 +7658,10 @@ impl App {
             Refusal::Offline => crate::i18n::gettext(
                 self.locale,
                 "Not sent: ZapFast is not connected to WhatsApp.",
+            ),
+            Refusal::Unavailable => crate::i18n::gettext(
+                self.locale,
+                "This action is not available in this version of ZapFast.",
             ),
             Refusal::QuoteUnavailable => crate::i18n::gettext(
                 self.locale,
@@ -12736,8 +12748,8 @@ impl App {
             Action::ClearMediaCache(id) => {
                 if let Some(account) = self.accounts.iter_mut().find(|known| known.id == id) {
                     account.storage_token += 1;
-                    account.storage_clearing = true;
                     let token = account.storage_token;
+                    account.storage_clear_token = Some(token);
                     account.backend.send(Command::ClearMediaCache { token });
                 }
             }
@@ -27194,11 +27206,11 @@ mod tests {
             .push(photo);
         let id = app.account().id.clone();
         app.apply(Action::ClearMediaCache(id), &ctx);
-        assert!(app.storage_clearing);
         let token = match commands.try_recv() {
             Ok(Command::ClearMediaCache { token }) => token,
             other => panic!("the account's backend empties its cache: {other:?}"),
         };
+        assert_eq!(app.storage_clear_token, Some(token));
         assert!(token > asked);
         // The measurement asked for before the clear arrives late and is dropped.
         let stats = |images| crate::model::StorageStats {
@@ -27217,9 +27229,57 @@ mod tests {
         }
         app.handle_events();
         assert_eq!(app.storage_stats, Some(stats(0)));
-        assert!(!app.storage_clearing);
+        assert_eq!(app.storage_clear_token, None);
         let shown = &app.conversations[chat].messages[0];
         assert_eq!(shown.content.media().unwrap().path, None);
+    }
+
+    #[test]
+    fn a_cache_clear_failure_finishes_only_its_request_even_after_remeasurement() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let id = app.account().id.clone();
+        app.apply(Action::ClearMediaCache(id), &ctx);
+        let Command::ClearMediaCache { token } = commands.try_recv().unwrap() else {
+            panic!("expected a cache clear request");
+        };
+
+        app.apply(Action::Open(Page::Settings), &ctx);
+        let measurement = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                Command::LoadStorageStats { token } => Some(token),
+                _ => None,
+            })
+            .unwrap();
+        assert!(measurement > token);
+        let stats = crate::model::StorageStats {
+            images: 2,
+            image_bytes: 24,
+            ..Default::default()
+        };
+        app.apply_backend_event(
+            Event::StorageStats {
+                token: measurement,
+                stats: Some(stats),
+                cleared: false,
+            },
+            true,
+        );
+        let fail = |token| Event::StorageClearFailed {
+            token,
+            error: "Cache clear unavailable".into(),
+        };
+        app.apply_backend_event(fail(token - 1), true);
+        assert_eq!(app.storage_clear_token, Some(token));
+        assert!(error_toasts(&app).is_empty());
+
+        app.apply_backend_event(fail(token), true);
+        app.apply_backend_event(fail(token), true);
+        assert_eq!(app.storage_clear_token, None);
+        assert_eq!(app.storage_stats, Some(stats));
+        assert_eq!(error_toasts(&app), ["Cache clear unavailable"]);
     }
 
     /// Home moves to the oldest loaded message first; Home again there asks
@@ -27751,6 +27811,38 @@ mod tests {
             .filter(|toast| toast.kind == ToastKind::Error)
             .map(|toast| toast.message.clone())
             .collect()
+    }
+
+    #[test]
+    fn an_unavailable_attachment_send_restores_the_draft_and_shows_one_accurate_toast() {
+        let mut app = app();
+        app.locale = crate::i18n::Locale::Dutch;
+        let chat = "fixture@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Fixture".into()));
+        app.open_chat = Some(chat.into());
+        app.apply_backend_event(
+            refused(
+                chat,
+                Some("quoted"),
+                Unsent::Files {
+                    paths: vec!["fixture.jpg".into()],
+                    documents: false,
+                    view_once: true,
+                    caption: Some("Caption fixture".into()),
+                },
+                Refusal::Unavailable,
+            ),
+            true,
+        );
+
+        assert_eq!(app.pending.len(), 1);
+        assert!(app.pending_view_once);
+        assert_eq!(app.composer, "Caption fixture");
+        assert_eq!(app.reply_to.as_deref(), Some("quoted"));
+        assert_eq!(
+            error_toasts(&app),
+            ["Deze actie is niet beschikbaar in deze versie van ZapFast."]
+        );
     }
 
     /// Checks that refusing a text send restores both draft text and the original quote target.
