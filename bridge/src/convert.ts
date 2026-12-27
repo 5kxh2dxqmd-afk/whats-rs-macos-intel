@@ -1,7 +1,7 @@
 /** Pure conversions from Baileys shapes to the contract in protocol.ts. */
 import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType } from 'baileys';
 import type { WAMessage, WAMessageContent } from 'baileys';
-import type { Kind, Link, Media, Mention, Message, Quote, Status } from './protocol.ts';
+import type { Kind, Link, Media, Mention, Message, Poll, Quote, Status } from './protocol.ts';
 
 type Num = number | { toNumber(): number } | null | undefined;
 export const num = (v: Num): number => (v == null ? 0 : typeof v === 'number' ? v : v.toNumber());
@@ -156,6 +156,32 @@ function pollBody(poll: { name?: string | null; contextInfo?: Context }): Body {
   return withContext({ kind: 'poll', text: poll.name ?? '' }, poll.contextInfo);
 }
 
+function pollCreation(m: WAMessageContent) {
+  return m.pollCreationMessage ?? m.pollCreationMessageV2 ?? m.pollCreationMessageV3
+    ?? m.pollCreationMessageV5 ?? m.pollCreationMessageV6;
+}
+
+/** Only named, uniquely identifiable text options can be selected by the desktop. */
+export function textPoll(content: WAMessageContent | null | undefined): Poll | undefined {
+  if (viewOnce(content)) return undefined;
+  let m = normalizeMessageContent(content);
+  for (let depth = 0; m && depth < 8; depth++) {
+    const poll = pollCreation(m);
+    if (!poll) {
+      m = normalizeMessageContent(m.pollCreationMessageV4?.message);
+      continue;
+    }
+    const options = (poll.options ?? []).map(option => option.optionName ?? '');
+    if (!poll.name || options.length < 2 || options.some(option => !option.trim())
+      || new Set(options).size !== options.length
+      || poll.pollContentType === proto.Message.PollContentType.IMAGE
+      || poll.options?.some(option => option.optionHash)) return undefined;
+    const count = poll.selectableOptionsCount ?? 0;
+    return { question: poll.name, options, selectableCount: count > 0 ? Math.min(count, options.length) : options.length };
+  }
+  return undefined;
+}
+
 function convert(content: WAMessageContent | null | undefined, depth: number): Body | undefined {
   const m = normalizeMessageContent(content);
   if (!m) return undefined;
@@ -244,8 +270,7 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
 
   const snapshot = m.pollResultSnapshotMessage ?? m.pollResultSnapshotMessageV3;
   if (snapshot) return pollBody(snapshot);
-  const poll = m.pollCreationMessage ?? m.pollCreationMessageV2 ?? m.pollCreationMessageV3
-    ?? m.pollCreationMessageV5 ?? m.pollCreationMessageV6;
+  const poll = pollCreation(m);
   if (poll) return pollBody(poll);
   const pollV4 = m.pollCreationMessageV4?.message;
   if (pollV4) {

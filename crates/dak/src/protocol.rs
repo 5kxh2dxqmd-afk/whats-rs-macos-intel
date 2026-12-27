@@ -37,6 +37,100 @@ pub struct Mention {
     pub user: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Poll {
+    pub question: String,
+    pub options: Vec<String>,
+    pub selectable_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PollResults {
+    pub poll: Poll,
+    /// Known votes per option, in poll order.
+    pub counts: Vec<usize>,
+    /// Our selected options, as zero-based indexes.
+    pub selected: Vec<usize>,
+}
+
+/// Reply to `groupMetadata` or a confirmed public invite join.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSnapshot {
+    pub chat: String,
+    pub subject: String,
+    pub description: String,
+    pub people: Vec<String>,
+    pub admins: Vec<String>,
+    pub creators: Vec<String>,
+    pub admin: bool,
+    pub locked: bool,
+    pub announce: bool,
+    pub members_add: bool,
+    pub approval: bool,
+    pub timer: u32,
+    pub parent: Option<String>,
+    pub community: bool,
+    pub community_announcement: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupParticipantResult {
+    pub id: String,
+    pub status: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupInvitePreview {
+    pub chat: String,
+    pub subject: String,
+    pub description: Option<String>,
+    pub members: Option<usize>,
+    pub approval: bool,
+}
+
+/// Groups RPC consumers can opt in without changing the older engine's event handling.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum GroupActionEvent {
+    GroupChanged {
+        chat: String,
+        #[serde(default)]
+        left: bool,
+        #[serde(default)]
+        rejoined: bool,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryRequest {
+    pub request_id: String,
+}
+
+/// The timed-pin view of a `mark` frame. Legacy marks omit timing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinMark {
+    pub chat: String,
+    pub id: String,
+    pub pinned: bool,
+    /// Unix seconds when WhatsApp filed the pin or unpin.
+    pub pinned_at: Option<i64>,
+    /// Pin duration in seconds: 86,400, 604,800 or 2,592,000.
+    pub pin_duration: Option<i64>,
+}
+
+/// Additive events for clients supporting on-demand history and polls. The legacy
+/// event parser skips these until its consumers opt in.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum ChatActionEvent {
+    PollResults { chat: String, id: String, #[serde(flatten)] results: PollResults },
+    HistoryPage { #[serde(rename = "requestId")] request_id: String },
+}
+
 /// Mentions recovered for a message stored before the app understood them.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MentionUpdate {
@@ -127,11 +221,47 @@ pub struct Contact {
     pub notify: Option<String>,
 }
 
+/// The registration result, with an independent save outcome when requested.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContactCheck {
+    pub jid: Option<String>,
+    pub saved: Option<bool>,
+}
+
+/// A confirmed WhatsApp contact may use a different canonical id after sync.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SavedContact {
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct StatusUpdate {
     pub chat: String,
     pub id: String,
     pub status: u8,
+}
+
+/// A 24-hour status post, independent of message delivery ticks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Story {
+    pub id: String,
+    pub sender: String,
+    pub sender_name: Option<String>,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: String,
+    pub text: String,
+    pub media: Option<Media>,
+    pub background: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum StoryEvent {
+    StatusPosts { posts: Vec<Story> },
+    StatusRevoked { id: String },
+    StatusViewed { id: String },
 }
 
 /// When someone got, read or played one of our messages, in Unix seconds.
@@ -306,6 +436,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pin_timing_is_additive_to_mark_frames() {
+        let timed = r#"{"event":"mark","chat":"1@s.whatsapp.net","id":"m","pinned":true,"pinnedAt":123,"pinDuration":86400}"#;
+        let mark: PinMark = serde_json::from_str(timed).unwrap();
+        assert_eq!(mark.pinned_at, Some(123));
+        assert_eq!(mark.pin_duration, Some(86_400));
+        assert!(matches!(serde_json::from_str::<Event>(timed).unwrap(), Event::Mark { pinned: Some(true), .. }));
+
+        let legacy: PinMark = serde_json::from_str(
+            r#"{"event":"mark","chat":"1@s.whatsapp.net","id":"m","pinned":true}"#,
+        ).unwrap();
+        assert_eq!(legacy.pinned_at, None);
+        assert_eq!(legacy.pin_duration, None);
+    }
+
+    #[test]
     fn call_events_parse_with_their_optional_fields() {
         let line = r#"{"event":"call","call":{"id":"C1","chat":"1@s.whatsapp.net","direction":"incoming","group":false,"video":true,"videoOn":false,"muted":false,"phase":"ringing","name":"Meera"}}"#;
         let Ok(Line::Event { event: Event::Call { call }, .. }) = parse(line) else { panic!("call event must parse") };
@@ -366,5 +511,22 @@ mod tests {
         assert!(matches!(parse(online_only), Ok(Line::Event { event: Event::Presence { online: true, typing: false, .. }, .. })));
         let away = r#"{"event":"presence","chat":"1@s.whatsapp.net","online":false,"lastSeen":1700000000}"#;
         assert!(matches!(parse(away), Ok(Line::Event { event: Event::Presence { online: false, typing: false, last_seen: Some(1700000000), .. }, .. })));
+    }
+
+    #[test]
+    fn poll_results_and_history_page_parse() {
+        let poll = r#"{"event":"pollResults","seq":42,"chat":"1@s.whatsapp.net","id":"P","poll":{"question":"When?","options":["Monday","Friday"],"selectableCount":1},"counts":[2,1],"selected":[0]}"#;
+        let Ok(ChatActionEvent::PollResults { chat, id, results }) = serde_json::from_str(poll) else {
+            panic!("poll results must parse");
+        };
+        assert_eq!((chat.as_str(), id.as_str()), ("1@s.whatsapp.net", "P"));
+        assert_eq!(results.poll.selectable_count, 1);
+        assert_eq!(results.counts, [2, 1]);
+        assert_eq!(results.selected, [0]);
+        assert!(matches!(parse(poll), Ok(Line::Event { seq: Some(42), event: Event::Unknown })));
+        let page = r#"{"event":"historyPage","requestId":"H"}"#;
+        assert!(matches!(serde_json::from_str(page), Ok(ChatActionEvent::HistoryPage { request_id }) if request_id == "H"));
+        let request: HistoryRequest = serde_json::from_str(r#"{"requestId":"H"}"#).unwrap();
+        assert_eq!(request.request_id, "H");
     }
 }

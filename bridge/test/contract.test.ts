@@ -39,7 +39,7 @@ const msg = (id: string, message: proto.IMessage, extra: object = {}) => ({ key:
 const receive = (m: any, type: 'notify' | 'append' = 'notify') => sock.ev.emit('messages.upsert', { messages: [m], type });
 
 test('the socket offers every function the bridge calls', () => {
-  for (const f of ['connect', 'destroy', 'getStatus', 'logout', 'sendMessage', 'readMessages', 'chatModify', 'sendPresenceUpdate', 'requestPairingCode', 'groupFetchAllParticipating', 'updateMediaMessage'] as const)
+  for (const f of ['connect', 'destroy', 'getStatus', 'logout', 'sendMessage', 'fetchMessageHistory', 'readMessages', 'chatModify', 'sendPresenceUpdate', 'requestPairingCode', 'groupFetchAllParticipating', 'updateMediaMessage'] as const)
     assert.equal(typeof sock[f], 'function', f);
   assert.equal(sock.getStatus(), 'idle');
 });

@@ -13,6 +13,12 @@ export type Kind =
 /** Status: 0 failed, 1 sending, 2 sent, 3 delivered, 4 read. */
 export type Status = 0 | 1 | 2 | 3 | 4;
 
+/** A time-limited WhatsApp status post, separate from conversation messages. */
+export interface Story {
+  id: string; sender: string; senderName?: string; fromMe: boolean; ts: number;
+  kind: 'text' | 'image' | 'video' | 'gif'; text: string; media?: Media; background?: number;
+}
+
 export interface Media { mime?: string; name?: string; size?: number; width?: number; height?: number; seconds?: number;
   /** The loudness of a voice message over time: 64 steps from 0 to 100, base64. */
   waveform?: string }
@@ -21,6 +27,15 @@ export interface Link { url: string; title: string; text?: string }
 export interface Quote { id: string; sender?: string; text: string }
 /** Someone mentioned in a message. `user` is the raw @user placeholder; `id` is the person's canonical id. */
 export interface Mention { id: string; user: string }
+
+export interface Poll { question: string; options: string[]; selectableCount: number }
+export interface PollResults {
+  poll: Poll;
+  /** Known votes per option, in poll order. */
+  counts: number[];
+  /** This account's current selection, using zero-based option indexes. */
+  selected: number[];
+}
 
 export interface Message {
   id: string;
@@ -44,6 +59,8 @@ export interface Message {
   link?: Link;
   /** People mentioned in `text`; WhatsApp writes @number placeholders that clients replace with names. */
   mentions?: Mention[];
+  /** The vCard of a single contact; older frames only have its display name in text. */
+  vcard?: string;
 }
 
 /** Absent means unchanged. */
@@ -62,7 +79,20 @@ export interface Chat {
 
 export interface Receipt { chat: string; id: string; person: string; delivered?: number; read?: number; played?: number }
 
-export interface Contact { id: string; name?: string; notify?: string }
+export interface Contact { id: string; name?: string; notify?: string; firstName?: string | null }
+
+export interface SaveContact {
+  name: string;
+  firstName?: string;
+  /** Also save in the primary phone's address book. The WhatsApp contact always syncs. */
+  toPhone: boolean;
+}
+
+export interface ContactCheck {
+  jid: string | null;
+  /** Present only after a registered number was found and saving was requested. */
+  saved?: boolean;
+}
 
 export type ConnectionState = 'connecting' | 'pairing' | 'open' | 'offline' | 'unlinked' | 'replaced';
 
@@ -93,17 +123,24 @@ export interface CallInfo {
 }
 
 /** Kept until the app confirms them, so a crash on either side loses nothing. */
+/** Seconds: 24 hours, 7 days or 30 days. */
+export type PinDuration = 86400 | 604800 | 2592000;
+
 export type DurableEvent =
   | { event: 'chats'; chats: Chat[] }
   | { event: 'contacts'; contacts: Contact[] }
   /** `origin` history is old news; offline and live messages count as unread, only live ones notify. */
   | { event: 'messages'; messages: Message[]; origin: 'history' | 'offline' | 'live' }
   | { event: 'status'; updates: { chat: string; id: string; status: Status }[] }
+  | { event: 'statusPosts'; posts: Story[] }
+  | { event: 'statusRevoked'; id: string }
+  | { event: 'statusViewed'; id: string }
   /** When someone got, read or played one of our messages, in Unix seconds. Absent means not known to have. */
   | { event: 'receipts'; updates: Receipt[] }
   | { event: 'edit'; chat: string; id: string; text: string; mentions?: Mention[] }
   | { event: 'delete'; chat: string; id: string }
   | { event: 'reaction'; chat: string; id: string; sender: string; emoji: string }
+  | ({ event: 'pollResults'; chat: string; id: string } & PollResults)
   | { event: 'chatGone'; chat: string }
   /** Its messages are gone, the chat stays. */
   | { event: 'chatCleared'; chat: string }
@@ -120,15 +157,54 @@ export type DurableEvent =
   /** Everyone in a group, replacing who was known. */
   | { event: 'members'; chat: string; people: string[] }
   /** Absent means unchanged. `gone` removes the message from this account only. */
-  | { event: 'mark'; chat: string; id: string; starred?: boolean; pinned?: boolean; gone?: boolean }
+  | { event: 'mark'; chat: string; id: string; starred?: boolean; pinned?: boolean; pinnedAt?: number; pinDuration?: PinDuration; gone?: boolean }
   | { event: 'merge'; from: string; to: string };
+
+export interface GroupSnapshot {
+  chat: string;
+  subject: string;
+  description: string;
+  people: string[];
+  admins: string[];
+  creators: string[];
+  admin: boolean;
+  locked: boolean;
+  announce: boolean;
+  membersAdd: boolean;
+  approval: boolean;
+  timer: number;
+  parent?: string;
+  community: boolean;
+  communityAnnouncement: boolean;
+}
+
+export type GroupEdit =
+  | { kind: 'subject' | 'description'; text: string }
+  | { kind: 'permission'; permission: 'info' | 'messages' | 'add' | 'approval'; members: boolean }
+  | { kind: 'participants'; action: 'add' | 'remove' | 'promote' | 'demote'; people: string[] }
+  /** An already prepared, square JPEG; null removes the picture. */
+  | { kind: 'picture'; jpeg: string | null };
+
+export interface GroupParticipantResult { id: string; status: number }
+
+export interface GroupInvitePreview {
+  chat: string;
+  subject: string;
+  description?: string;
+  members?: number;
+  approval: boolean;
+}
 
 export type LiveEvent =
   | { event: 'connection'; state: ConnectionState; qr?: string; user?: { id: string; name?: string; username?: string }; detail?: string }
   | { event: 'history'; progress: number }
+  /** Phone supplied an on-demand batch with this session id (which it may omit). */
+  | { event: 'historyPage'; requestId: string }
   /** Someone in the chat is online, typing, or both, plus when they were last seen (Unix seconds). Live only; reset on reconnect. */
   | { event: 'presence'; chat: string; online: boolean; typing: boolean; lastSeen?: number; recording?: boolean; participant?: string }
   | { event: 'photoChanged'; chat: string; removed: boolean }
+  /** Metadata of a participating group may have changed. */
+  | { event: 'groupChanged'; chat: string; left?: boolean; rejoined?: boolean }
   /** A call appeared, changed phase, or ended. */
   | { event: 'call'; call: CallInfo }
   /** One JPEG picture: the other side's video, or our camera for the self-view. */
@@ -143,29 +219,58 @@ export type Outgoing =
 /** `store` changes when event numbering starts over. */
 export interface Hello { protocol: number; store: string; bridge: string; baileys: string; node: string }
 
+/** An older bridge requires a top-level path and rejects the advanced form
+ * before uploading. Never include both forms in a request. */
+export type SendFile = {
+  chat: string; id: string; voice?: boolean; caption?: string; fresh?: boolean;
+} & (
+  | { path: string; media?: never }
+  | { path?: never; media: { path: string; quote?: string; mentions?: string[]; viewOnce?: boolean; gifPlayback?: boolean } }
+);
+
+/** Bounded requests omit `dir`: older bridges cannot start an unlimited
+ * transfer on an automatic request they do not understand. */
+export type Download = { chat: string; id: string } & (
+  | { dir: string; bounded?: never }
+  | { dir?: never; bounded: { dir: string; maxBytes: number } }
+);
+
 export interface Methods {
   hello: { params: { protocol: number }; result: Hello };
   ack: { params: { seq: number }; result: null };
   connect: { params: Record<string, never>; result: null };
   pair: { params: { phone: string }; result: { code: string } };
+  checkContact: { params: { phone: string; save?: SaveContact }; result: ContactCheck };
+  saveContact: { params: { id: string } & SaveContact; result: { id: string } };
+  sendContact: { params: { chat: string; id: string; name: string; vcard: string; fresh?: boolean }; result: { ts: number } };
   /** `fresh`: nothing was said in this chat before, so our default message timer applies. */
   send: { params: { chat: string; id: string; text: string; mentions?: string[]; quote?: string; at?: number; fresh?: boolean }; result: { ts: number } };
   edit: { params: { chat: string; id: string; text: string; mentions?: string[] }; result: null };
-  sendFile: { params: { chat: string; id: string; path: string; voice?: boolean; caption?: string; fresh?: boolean }; result: { ts: number } };
+  sendFile: { params: SendFile; result: { ts: number } };
+  /** Use the oldest loaded message's id. The reply only confirms the request was sent. */
+  fetchHistory: { params: { chat: string; id: string; count?: number }; result: { requestId: string } };
+  sendPoll: { params: { chat: string; id: string; fresh?: boolean } & Poll; result: { ts: number } };
+  /** An empty selection withdraws a previous vote. */
+  votePoll: { params: { chat: string; id: string; selected: number[] }; result: null };
+  pollResults: { params: { chat: string; id: string }; result: PollResults };
+  sendLocation: { params: { chat: string; id: string; latitude: number; longitude: number; name?: string; address?: string; fresh?: boolean }; result: { ts: number } };
   react: { params: { chat: string; id: string; emoji: string }; result: null };
   forward: { params: { chat: string; id: string; to: string }; result: null };
   star: { params: { chat: string; id: string; starred: boolean }; result: null };
   /** Pins last 30 days, WhatsApp's longest choice. */
-  pin: { params: { chat: string; id: string; pinned: boolean }; result: null };
+  pin: { params: { chat: string; id: string; pinned: boolean; duration?: PinDuration }; result: null };
   /** `everyone` takes the message back; otherwise it is only removed from this account. */
   remove: { params: { chat: string; id: string; everyone: boolean }; result: null };
   read: { params: { chat: string; ids: string[] }; result: null };
+  postStatus: { params: { text: string; background: number } | { path: string; caption?: string }; result: Story };
+  statusMedia: { params: { id: string; sender: string; dir: string; automatic: boolean }; result: { path: string } };
+  viewStatus: { params: { id: string; sender: string }; result: null };
   typing: { params: { chat: string; active: boolean }; result: null };
   /** Our own availability: contacts see us online only while the app window is focused. */
   presence: { params: { online: boolean }; result: null };
   /** Starts presence and typing updates for these chats. Repeats are ignored until reconnect. */
   watch: { params: { chats: string[] }; result: null };
-  download: { params: { chat: string; id: string; dir: string }; result: { path: string } };
+  download: { params: Download; result: { path: string } };
   profilePhoto: { params: { chat: string }; result: { path: string | null } };
   /** The large version, for looking at. */
   fullPhoto: { params: { chat: string }; result: { path: string | null } };
@@ -173,7 +278,9 @@ export interface Methods {
   disappearing: { params: { chat: string; seconds: number }; result: null };
   block: { params: { chat: string; blocked: boolean }; result: null };
   clear: { params: { chat: string }; result: null };
-  deleteChat: { params: { chat: string }; result: null };
+  // The scoped form omits the top-level chat so older bridges cannot mistake
+  // it for a legacy whole-chat deletion.
+  deleteChat: { params: { chat: string } | { boundary: { chat: string; id: string; ts: number } }; result: null };
   leave: { params: { chat: string }; result: null };
   callLink: { params: { video: boolean }; result: { url: string } };
   /** Starts a voice or video call in a chat (a group chat rings everyone in it). */
@@ -196,6 +303,11 @@ export interface Methods {
   /** `path` is a square JPEG, or null to remove the photo. */
   setPhoto: { params: { path: string | null }; result: null };
   createGroup: { params: { name: string; people: string[] }; result: { chat: string } };
+  groupMetadata: { params: { chat: string }; result: GroupSnapshot };
+  groupEdit: { params: { chat: string; edit: GroupEdit }; result: null | { people: GroupParticipantResult[] } };
+  groupInviteLink: { params: { chat: string; reset: boolean }; result: { code: string } };
+  groupInvitePreview: { params: { code: string }; result: GroupInvitePreview };
+  groupInviteJoin: { params: { code: string }; result: GroupSnapshot };
   logout: { params: Record<string, never>; result: null };
   shutdown: { params: Record<string, never>; result: null };
 }

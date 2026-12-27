@@ -9,6 +9,12 @@ test('handshake, errors and clean exit', async () => {
   assert.match(hello.baileys, /^\d+\.\d+\.\d+/);
   await assert.rejects(b.call('nope'), /unknown method/);
   await assert.rejects(b.call('send', { chat: 'x', id: '1', text: 'x' }), /offline/);
+  const target = { chat: '101@s.whatsapp.net', id: 'M1' };
+  await assert.rejects(b.call('fetchHistory', target), /history anchor not found/);
+  await assert.rejects(b.call('sendPoll', { ...target, question: 'When?', options: ['Now', 'Later'], selectableCount: 1 }), /offline/);
+  await assert.rejects(b.call('votePoll', { ...target, selected: [0] }), /poll not found/);
+  await assert.rejects(b.call('pollResults', target), /poll not found/);
+  await assert.rejects(b.call('sendLocation', { ...target, latitude: 0, longitude: 0 }), /offline/);
   b.child.stdin.write('not json\n');
   assert.equal((await b.call('ack', { seq: 0 })), null);
   await b.call('shutdown');

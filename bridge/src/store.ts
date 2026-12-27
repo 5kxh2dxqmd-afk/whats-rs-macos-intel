@@ -2,6 +2,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { DurableEvent } from './protocol.ts';
 
+interface PollVote {
+  sender: string;
+  ts: number;
+  voteId: string;
+  selected: number[];
+}
+
 /**
  * Bridge-side state: events the app has not confirmed yet, and the original
  * encoded messages, which replies, downloads and WhatsApp's retry requests need.
@@ -10,7 +17,7 @@ export class Store {
   /** Names this numbering of events. A new file means a new numbering. */
   readonly id: string;
   #db: DatabaseSync;
-  #push; #ack; #pending; #putRaw; #getRaw; #getRawAny; #putAlias; #getAlias; #last;
+  #push; #ack; #pending; #putRaw; #getRaw; #getRawAny; #putAlias; #getAlias; #last; #putVote; #votes;
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path);
@@ -26,7 +33,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS done (task TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS expiry (chat TEXT PRIMARY KEY, seconds INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS members (chat TEXT PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS alias (lid TEXT PRIMARY KEY, pn TEXT NOT NULL) WITHOUT ROWID;`);
+      CREATE TABLE IF NOT EXISTS alias (lid TEXT PRIMARY KEY, pn TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS blocked_quotes (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (chat, id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS poll_votes (
+        chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL,
+        ts INTEGER NOT NULL, vote_id TEXT NOT NULL, selected TEXT NOT NULL,
+        PRIMARY KEY (chat, id, sender)
+      ) WITHOUT ROWID;`);
     if (!this.#db.prepare('SELECT id FROM identity').get()) this.#db.prepare('INSERT INTO identity VALUES (?)').run(randomUUID());
     this.id = (this.#db.prepare('SELECT id FROM identity').get() as { id: string }).id;
     const p = (sql: string) => this.#db.prepare(sql);
@@ -41,6 +54,10 @@ export class Store {
     this.#putAlias = p('INSERT INTO alias VALUES (?, ?) ON CONFLICT DO UPDATE SET pn = excluded.pn WHERE pn <> excluded.pn');
     this.#getAlias = p('SELECT pn FROM alias WHERE lid = ?');
     this.#last = p('SELECT body FROM raw WHERE chat = ? ORDER BY ts DESC LIMIT 50');
+    this.#putVote = p(`INSERT INTO poll_votes VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO UPDATE SET ts = excluded.ts, vote_id = excluded.vote_id, selected = excluded.selected
+      WHERE (excluded.ts, excluded.vote_id) > (poll_votes.ts, poll_votes.vote_id)`);
+    this.#votes = p('SELECT sender, selected FROM poll_votes WHERE chat = ? AND id = ? ORDER BY ts DESC, vote_id DESC');
   }
 
   #tx = 0;
@@ -91,8 +108,7 @@ export class Store {
     if (!due.length) return false;
     this.transaction(() => {
       for (const {chat,id} of due) {
-        this.#db.prepare('DELETE FROM raw WHERE chat=? AND id=?').run(chat,id);
-        this.#db.prepare('DELETE FROM deadlines WHERE chat=? AND id=?').run(chat,id);
+        this.dropMessage(chat, id);
         this.push({event:'delete', chat:resolve(chat), id});
       }
     });
@@ -101,6 +117,26 @@ export class Store {
   getRaw(chat: string, id: string): Uint8Array | undefined {
     const row = (this.#getRaw.get(chat, id) ?? this.#getRawAny.get(id, chat)) as { body: Uint8Array } | undefined;
     return row?.body;
+  }
+  /** Keep a quote blocked even if the original is still cached or replayed in history. */
+  blockQuote(chat: string, id: string) {
+    this.#db.prepare('INSERT OR IGNORE INTO blocked_quotes VALUES (?, ?)').run(chat, id);
+  }
+  isQuoteBlocked(chat: string, id: string): boolean {
+    return !!this.#db.prepare('SELECT 1 FROM blocked_quotes WHERE chat = ? AND id = ?').get(chat, id);
+  }
+  putPollVote(chat: string, id: string, { sender, ts, voteId, selected }: PollVote): boolean {
+    return !!this.#putVote.run(chat, id, sender, ts, voteId, JSON.stringify(selected)).changes;
+  }
+  /** Newest first, so the caller can collapse voters whose identities have since merged. */
+  pollVotes(chat: string, id: string): { sender: string; selected: number[] }[] {
+    const rows = this.#votes.all(chat, id) as { sender: string; selected: string }[];
+    return rows.map(({ sender, selected }) => ({ sender, selected: JSON.parse(selected) as number[] }));
+  }
+  dropMessage(chat: string, id: string) {
+    this.#db.prepare('DELETE FROM poll_votes WHERE chat=? AND id=?').run(chat, id);
+    this.#db.prepare('DELETE FROM deadlines WHERE chat=? AND id=?').run(chat, id);
+    this.#db.prepare('DELETE FROM raw WHERE chat=? AND id=?').run(chat, id);
   }
   /** The newest messages of a chat, newest first. */
   lastRaw(chat: string): Uint8Array[] { return (this.#last.all(chat) as { body: Uint8Array }[]).map(r => r.body) }
@@ -118,6 +154,8 @@ export class Store {
     return this.#db.prepare('SELECT chat, id, ts, body FROM raw WHERE (chat, id) > (?, ?) ORDER BY chat, id LIMIT ?').all(chat, id, limit) as { chat: string; id: string; ts: number; body: Uint8Array }[];
   }
   dropRaw(chat: string) {
+    this.#db.prepare('DELETE FROM blocked_quotes WHERE chat = ?').run(chat);
+    this.#db.prepare('DELETE FROM poll_votes WHERE chat = ?').run(chat);
     this.#db.prepare('DELETE FROM deadlines WHERE chat = ?').run(chat);
     this.#db.prepare('DELETE FROM raw WHERE chat = ?').run(chat);
   }
@@ -141,12 +179,18 @@ export class Store {
   putAlias(lid: string, pn: string): boolean {
     return this.transaction(() => {
       const moved = Number(this.#putAlias.run(lid, pn).changes) > 0;
-      if (moved) for (const table of ['raw', 'expiry', 'deadlines']) this.#db.prepare(`UPDATE OR REPLACE ${table} SET chat = ? WHERE chat = ?`).run(pn, lid);
+      if (moved) {
+        for (const table of ['raw', 'expiry', 'deadlines', 'blocked_quotes']) this.#db.prepare(`UPDATE OR REPLACE ${table} SET chat = ? WHERE chat = ?`).run(pn, lid);
+        this.#db.prepare(`INSERT INTO poll_votes SELECT ?, id, sender, ts, vote_id, selected FROM poll_votes WHERE chat = ?
+          ON CONFLICT DO UPDATE SET ts = excluded.ts, vote_id = excluded.vote_id, selected = excluded.selected
+          WHERE (excluded.ts, excluded.vote_id) > (poll_votes.ts, poll_votes.vote_id)`).run(pn, lid);
+        this.#db.prepare('DELETE FROM poll_votes WHERE chat = ?').run(lid);
+      }
       return moved;
     });
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done;') }
+  wipe() { this.#db.exec('DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM blocked_quotes; DELETE FROM poll_votes; DELETE FROM raw; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done;') }
   close() { this.#db.close() }
 }

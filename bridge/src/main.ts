@@ -62,15 +62,26 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     }
     case 'connect': return wa.connect();
     case 'pair': return wa.pair(params);
+    case 'checkContact': return wa.checkContact(params);
+    case 'saveContact': return wa.saveContact(params);
+    case 'sendContact': return wa.sendContact(params);
     case 'send': return wa.send(params);
     case 'edit': return wa.edit(params);
     case 'sendFile': return wa.sendFile(params);
+    case 'fetchHistory': return wa.fetchHistory(params);
+    case 'sendPoll': return wa.sendPoll(params);
+    case 'votePoll': return wa.votePoll(params);
+    case 'pollResults': return wa.pollResults(params);
+    case 'sendLocation': return wa.sendLocation(params);
     case 'react': return wa.react(params);
     case 'forward': return wa.forward(params);
     case 'star': return wa.star(params);
     case 'pin': return wa.pin(params);
     case 'remove': return wa.remove(params);
     case 'read': return wa.read(params);
+    case 'postStatus': return wa.postStatus(params);
+    case 'statusMedia': return wa.statusMedia(params);
+    case 'viewStatus': return wa.viewStatus(params);
     case 'typing': return wa.typing(params);
     case 'presence': return wa.presence(params);
     case 'watch': return wa.watch(params);
@@ -97,6 +108,11 @@ const call = async (method: Method, params: never): Promise<unknown> => {
     case 'setProfile': return wa.setProfile(params);
     case 'setPhoto': return wa.setPhoto(params);
     case 'createGroup': return wa.createGroup(params);
+    case 'groupMetadata': return wa.groupMetadata(params);
+    case 'groupEdit': return wa.groupEdit(params);
+    case 'groupInviteLink': return wa.groupInviteLink(params);
+    case 'groupInvitePreview': return wa.groupInvitePreview(params);
+    case 'groupInviteJoin': return wa.groupInviteJoin(params);
     case 'logout': return wa.logout();
     case 'shutdown': setImmediate(() => void shutdown()); return null;
     default: throw new Error(`unknown method ${String(method satisfies never)}`);

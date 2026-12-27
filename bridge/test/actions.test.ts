@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, test } from 'node:test';
-import type { WASocket } from 'baileys';
+import { proto } from 'baileys';
+import type { downloadMediaMessage, WASocket } from 'baileys';
 import { Store } from '../src/store.ts';
 import { WhatsApp } from '../src/wa.ts';
 import { body } from '../src/convert.ts';
@@ -45,6 +48,7 @@ class FakeSocket extends EventEmitter {
     if (id && this.server !== 'silent') this.confirm(id, this.server === 'ok' ? undefined : this.server);
     return { key: {}, messageTimestamp: 1 };
   }
+  async fetchMessageHistory(...a: any[]) { this.calls.push(['history', ...a]); return 'request-H1' }
   async chatModify(...a: any[]) { this.calls.push(['modify', ...a]) }
   async fetchBlocklist() { this.emit('blocklist.set', { blocklist: [OTHER] }); return [OTHER] }
   async updateBlockStatus(...a: any[]) { this.calls.push(['block', ...a]) }
@@ -96,6 +100,234 @@ test('a message lookup never crosses unrelated chats on an ID collision', async 
   assert.ok(store.getRaw(PEER, 'M1'));
   assert.equal(store.getRaw(OTHER, 'M1'), undefined);
   await assert.rejects(wa.forward({chat:OTHER, id:'M1', to:ME}), /not found/);
+});
+
+test('text replies require a stored quote in the same chat, including known aliases', async () => {
+  const lid = '90123456789@lid';
+  receive({ key: { remoteJid: lid, remoteJidAlt: PEER, id: 'M1', fromMe: false } });
+  const reply = { chat: PEER, id: 'R1', text: 'Reply', quote: 'M1' };
+  await assert.rejects(wa.send({ ...reply, quote: 'missing' }), { message: 'quote not found' });
+  await assert.rejects(wa.send({ ...reply, quote: '' }), { message: 'quote not found' });
+  await assert.rejects(wa.send({ ...reply, chat: OTHER }), { message: 'quote not found' });
+  assert.equal(sock.calls.length, 0);
+
+  assert.deepEqual(await wa.send(reply), { ts: 1 });
+  const [, chat, , { quoted }] = sock.calls.at(-1)!;
+  assert.equal(chat, PEER);
+  assert.equal(quoted.key.id, 'M1');
+  assert.equal(quoted.key.remoteJid, lid);
+  assert.equal(quoted.key.remoteJidAlt, PEER);
+  assert.equal(quoted.message.conversation, 'hello');
+  await wa.send({ chat: PEER, id: 'R2', text: 'Plain text' });
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, { text: 'Plain text' }, { messageId: 'R2' }]);
+});
+
+test('text replies cannot quote a revoked, removed or view-once message', async () => {
+  const key = (id: string) => ({ remoteJid: PEER, id, fromMe: false });
+  receive({ key: key('revoked') });
+  sock.emit('messages.update', [{ key: key('revoked'), update: { message: null } }]);
+  receive({ key: key('revoked') }); // A history replay must not make this quoteable.
+  receive({ key: key('phone-deleted') });
+  sock.emit('messages.delete', { keys: [key('phone-deleted')] });
+  receive({ key: key('removed') });
+  await wa.remove({ chat: PEER, id: 'removed', everyone: false });
+  receive({ key: key('wrapped'), message: { viewOnceMessageV2: { message: { imageMessage: {} } } } });
+  receive({ key: { ...key('flagged'), isViewOnce: true }, message: { imageMessage: {} } });
+  receive({ key: key('revoke-stub'), messageStubType: proto.WebMessageInfo.StubType.REVOKE });
+
+  await wa.close();
+  store.close();
+  store = new Store(join(dir, 'bridge.db'));
+  wa = new WhatsApp(dir, store, e => live.push(e), () => {});
+  wa.attach(sock as unknown as WASocket, async () => {});
+  const sent = sock.calls.length;
+  for (const quote of ['revoked', 'phone-deleted', 'removed', 'wrapped', 'flagged', 'revoke-stub']) {
+    await assert.rejects(wa.send({ chat: PEER, id: 'R1', text: 'Reply', quote }), { message: 'quote not found' });
+  }
+  assert.equal(sock.calls.length, sent);
+});
+
+test('sendFile keeps existing file requests and opts in to scoped quotes and caption mentions', async () => {
+  const group = '12345@g.us';
+  receive({ key: { remoteJid: group, participant: PEER, id: 'M1', fromMe: false } });
+  const path = join(dir, 'fixture.png');
+  await assert.rejects(wa.sendFile({ chat: OTHER, id: 'F1', media: { path, quote: 'M1' } }), /quote not found/);
+  await assert.rejects(wa.sendFile({ chat: group, id: 'F1', caption: 'hello', media: { path, mentions: [PEER] } }), /invalid group mention/);
+  assert.equal(sock.calls.length, 0);
+
+  const caption = `hello @${PEER.split('@')[0]}`;
+  assert.deepEqual(await wa.sendFile({ chat: group, id: 'F1', caption, media: { path, quote: 'M1', mentions: [PEER] } }), { ts: 1 });
+  const [, chat, content, options] = sock.calls.at(-1);
+  assert.equal(chat, group);
+  assert.deepEqual(content, { image: { url: path }, mimetype: 'image/png', caption, mentions: [PEER] });
+  assert.equal(options.quoted.key.id, 'M1');
+  assert.equal(options.quoted.key.remoteJid, group);
+  await wa.sendFile({ chat: PEER, id: 'F2', path });
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, { image: { url: path }, mimetype: 'image/png' }, { messageId: 'F2' }]);
+});
+
+test('sendFile refuses combinations that would lose privacy options', async () => {
+  const path = join(dir, 'fixture.png');
+  const media = { path, viewOnce: true };
+  await assert.rejects(wa.sendFile({ chat: PEER, id: 'F1', media: { ...media, path: join(dir, 'fixture.mp4') } }), /view-once requires an image/);
+  await assert.rejects(wa.sendFile({ chat: PEER, id: 'F1', media: { ...media, quote: 'M1' } }), /without quote or mentions/);
+  await assert.rejects(wa.sendFile({ chat: PEER, id: 'F1', media: { ...media, mentions: [PEER] } }), /without quote or mentions/);
+  receive({ message: { viewOnceMessageV2: { message: { imageMessage: { caption: 'secret' } } } } });
+  await assert.rejects(wa.sendFile({ chat: PEER, id: 'F1', media: { path, quote: 'M1' } }), /quote not found/);
+  assert.equal(sock.calls.length, 0);
+  await wa.sendFile({ chat: PEER, id: 'F1', caption: 'private', media });
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, {
+    image: { url: path }, mimetype: 'image/png', caption: 'private', viewOnce: true,
+  }, { messageId: 'F1' }]);
+});
+
+test('sendFile sends picker MP4s with GIF playback without changing legacy videos', async () => {
+  const path = join(dir, 'picker.mp4');
+  await wa.sendFile({ chat: PEER, id: 'F1', media: { path, gifPlayback: true } });
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, {
+    video: { url: path }, mimetype: 'video/mp4', gifPlayback: true,
+  }, { messageId: 'F1' }]);
+  await wa.sendFile({ chat: PEER, id: 'F2', path });
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, {
+    video: { url: path }, mimetype: 'video/mp4',
+  }, { messageId: 'F2' }]);
+  await assert.rejects(wa.sendFile({ chat: PEER, id: 'F3', media: {
+    path: join(dir, 'still.jpg'), gifPlayback: true,
+  } }), /requires an MP4/);
+  assert.equal(sock.calls.length, 2);
+});
+
+test('automatic downloads bound both declared and actual bytes and never leave partial files', async () => {
+  const downloadDir = join(dir, 'attachments');
+  const request = { chat: PEER, id: 'M1', bounded: { dir: downloadDir, maxBytes: 5 } };
+  let reads = 0;
+  const transfer = ((async () => {
+    reads++;
+    return Readable.from([Buffer.from('abc'), Buffer.from('def')]);
+  }) as unknown) as typeof downloadMediaMessage;
+  const validPath = join(downloadDir, 'M1.png');
+
+  receive({ message: { imageMessage: { mimetype: 'image/png', fileLength: 6 } } });
+  await assert.rejects(wa.download(request, transfer), /exceeds automatic download limit/);
+  assert.equal(reads, 0);
+  receive({ message: { imageMessage: { mimetype: 'image/png', fileLength: 4 } } });
+  await assert.rejects(wa.download(request, transfer), /exceeds automatic download limit/);
+  assert.equal(reads, 1);
+  assert.deepEqual(readdirSync(downloadDir), []);
+  assert.deepEqual(await wa.download({
+    ...request, bounded: { dir: downloadDir, maxBytes: 6 },
+  }, transfer), { path: validPath });
+  assert.equal(readFileSync(validPath, 'utf8'), 'abcdef');
+  assert.deepEqual(readdirSync(downloadDir), ['M1.png']);
+  assert.deepEqual(await wa.download({ chat: PEER, id: 'M1', dir: downloadDir }, transfer), { path: validPath });
+});
+
+test('download refuses view-once from either wrapper or key before opening a transfer', async () => {
+  const request = { chat: PEER, id: 'M1', bounded: { dir, maxBytes: 5 } };
+  const transfer = ((async () => { assert.fail('view-once download started'); }) as unknown) as typeof downloadMediaMessage;
+  const image = { imageMessage: { mimetype: 'image/png', fileLength: 1 } };
+  receive({ message: { viewOnceMessageV2: { message: image } } });
+  await assert.rejects(wa.download(request, transfer), /file not found/);
+  receive({ message: image, key: { remoteJid: PEER, id: 'M1', fromMe: false, isViewOnce: true } });
+  await assert.rejects(wa.download(request, transfer), /file not found/);
+  await assert.rejects(wa.download({ chat: PEER, id: 'M1', dir }, transfer), /file not found/);
+});
+
+test('history requests use the original key and timestamp; older pages arrive as history', async () => {
+  const lid = '90123456789@lid';
+  const key = { remoteJid: lid, remoteJidAlt: PEER, id: 'M1', fromMe: false };
+  receive({ key, messageTimestamp: 123 });
+  await assert.rejects(wa.fetchHistory({ chat: OTHER, id: 'M1' }), /anchor not found/);
+  await assert.rejects(wa.fetchHistory({ chat: PEER, id: 'M1', count: 51 }), /between 1 and 50/);
+  assert.deepEqual(await wa.fetchHistory({ chat: PEER, id: 'M1' }), { requestId: 'request-H1' });
+  const [, count, original, timestamp] = sock.calls.at(-1);
+  assert.equal(count, 50);
+  assert.equal(original.remoteJid, lid);
+  assert.equal(original.id, 'M1');
+  assert.equal(Number(timestamp), 123);
+
+  sock.emit('messaging-history.set', {
+    syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    peerDataRequestSessionId: 'request-H1',
+    chats: [{ id: PEER, unreadCount: 0 }],
+    contacts: [],
+    messages: [{ key: { remoteJid: PEER, id: 'older', fromMe: false }, message: { conversation: 'older' }, messageTimestamp: 12 }],
+  });
+  const events = drain();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].origin, 'history');
+  assert.equal(events[0].messages[0].id, 'older');
+  assert.deepEqual(live, [{ event: 'historyPage', requestId: 'request-H1' }]);
+});
+
+test('poll creation and static location sends use server-confirmed delivery', async () => {
+  const poll = { chat: PEER, id: 'P1', question: ' When? ', options: ['Now', ' Later '], selectableCount: 1 };
+  await assert.rejects(wa.sendPoll({ ...poll, options: [' Now', 'Now '] }), /distinct/);
+  await assert.rejects(wa.sendPoll({ ...poll, selectableCount: 3 }), /selection limit/);
+  await assert.rejects(wa.sendLocation({ chat: PEER, id: 'L1', latitude: 91, longitude: 0 }), /coordinates/);
+  assert.equal(sock.calls.length, 0);
+
+  assert.deepEqual(await wa.sendPoll(poll), { ts: 1 });
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, {
+    poll: { name: 'When?', values: ['Now', 'Later'], selectableCount: 1, messageSecret: undefined },
+  }, { messageId: 'P1' }]);
+  assert.deepEqual(await wa.sendLocation({ chat: PEER, id: 'L1', latitude: 0, longitude: -180, name: ' Place ' }), { ts: 1 });
+  assert.deepEqual(sock.calls.at(-1), ['send', PEER, {
+    location: { degreesLatitude: 0, degreesLongitude: -180, name: 'Place', address: undefined },
+  }, { messageId: 'L1' }]);
+  sock.server = '403';
+  await assert.rejects(wa.sendLocation({ chat: PEER, id: 'L2', latitude: 1, longitude: 2 }), /WhatsApp refused/);
+});
+
+test('poll votes replace per voter, ignore stale and cross-chat updates, and survive restart', async () => {
+  const key = { remoteJid: PEER, id: 'P', fromMe: false };
+  const hash = (name: string) => createHash('sha256').update(name).digest();
+  const poll = { question: 'When?', options: ['Now', 'Later'], selectableCount: 1 };
+  const pollMessage = {
+    messageContextInfo: { messageSecret: Buffer.alloc(32, 42) },
+    pollCreationMessageV3: { name: poll.question, options: poll.options.map(optionName => ({ optionName })), selectableOptionsCount: 1 },
+  };
+  const update = (remoteJid: string, id: string, ts: number, choices: string[]) => ({
+    pollUpdateMessageKey: { remoteJid, id, fromMe: false },
+    vote: { selectedOptions: choices.map(hash) },
+    senderTimestampMs: ts,
+  });
+  const vote = (...pollUpdates: ReturnType<typeof update>[]) => sock.emit('messages.update', [{ key, update: { pollUpdates } }]);
+  const events = receive({ key, message: pollMessage, pollUpdates: [update(PEER, 'V1', 1, ['Now'])] });
+  assert.deepEqual(events.at(-1), { event: 'pollResults', chat: PEER, id: 'P', poll, counts: [1, 0], selected: [] });
+  assert.ok(!JSON.stringify(events).includes('messageSecret'));
+  vote(update(OTHER, 'V2', 2, ['Later']));
+  assert.deepEqual(drain(), []);
+  vote(update(PEER, 'V3', 3, ['Later']));
+  assert.deepEqual(drain().at(-1).counts, [0, 1]);
+  vote(update(PEER, 'V3', 3, ['Later']), update(PEER, 'V2', 2, ['Now']));
+  assert.deepEqual(drain(), []);
+  vote(update(PEER, 'V4', 4, []));
+  assert.deepEqual(drain().at(-1).counts, [0, 0]);
+
+  await assert.rejects(wa.votePoll({ chat: OTHER, id: 'P', selected: [0] }), /poll not found/);
+  await assert.rejects(wa.votePoll({ chat: PEER, id: 'P', selected: [0, 1] }), /invalid poll selection/);
+  let ownVotes = 0;
+  sock.sendMessage = async (jid, content) => {
+    sock.calls.push(['vote', jid, content]);
+    ownVotes++;
+    return { key: { id: `self-${ownVotes}` }, messageTimestamp: 1 };
+  };
+  await wa.votePoll({ chat: PEER, id: 'P', selected: [1] });
+  const [action, jid, { pollVote: sentVote }] = sock.calls.at(-1);
+  assert.equal(action, 'vote');
+  assert.equal(jid, PEER);
+  assert.deepEqual({ ...sentVote.key }, key);
+  assert.deepEqual(sentVote.selectedOptions, ['Later']);
+  assert.deepEqual(drain().at(-1), { event: 'pollResults', chat: PEER, id: 'P', poll, counts: [0, 1], selected: [1] });
+  await wa.close();
+  store.close();
+  store = new Store(join(dir, 'bridge.db'));
+  wa = new WhatsApp(dir, store, e => live.push(e), () => {});
+  assert.deepEqual(await wa.pollResults({ chat: PEER, id: 'P' }), { poll, counts: [0, 1], selected: [1] });
+  wa.attach(sock as unknown as WASocket, async () => {});
+  await wa.votePoll({ chat: PEER, id: 'P', selected: [] });
+  assert.deepEqual(await wa.pollResults({ chat: PEER, id: 'P' }), { poll, counts: [0, 0], selected: [] });
 });
 
 test('editing uses the original key and only commits after acceptance', async () => {
@@ -214,6 +446,7 @@ test('forward, star, pin and remove reach WhatsApp and report back', async () =>
   assert.deepEqual(sock.calls[1][1], { star: { messages: [{ id: 'M1', fromMe: false }], star: true } });
   await wa.pin({ chat: PEER, id: 'M1', pinned: true });
   assert.equal(sock.calls[2][2].type, 1);
+  assert.equal(sock.calls[2][2].time, 2592000);
   await wa.pin({ chat: PEER, id: 'M1', pinned: false });
   assert.equal(sock.calls[3][2].type, 2);
   await wa.remove({ chat: PEER, id: 'M1', everyone: false });
@@ -222,26 +455,51 @@ test('forward, star, pin and remove reach WhatsApp and report back', async () =>
   assert.equal(sock.calls[5][2].delete.id, 'M1');
   assert.deepEqual(drain(), [
     { event: 'mark', chat: PEER, id: 'M1', starred: true },
-    { event: 'mark', chat: PEER, id: 'M1', pinned: true },
-    { event: 'mark', chat: PEER, id: 'M1', pinned: false },
+    { event: 'mark', chat: PEER, id: 'M1', pinned: true, pinnedAt: 1, pinDuration: 2592000 },
+    { event: 'mark', chat: PEER, id: 'M1', pinned: false, pinnedAt: 1 },
     { event: 'mark', chat: PEER, id: 'M1', gone: true },
     { event: 'delete', chat: PEER, id: 'M1' },
   ]);
   await assert.rejects(wa.star({ chat: PEER, id: 'nope', starred: true }), /not found/);
 });
 
+test('pins preserve the selected duration after acceptance and reject unsupported values', async () => {
+  receive();
+  for (const duration of [86400, 604800, 2592000] as const) {
+    await wa.pin({ chat: PEER, id: 'M1', pinned: true, duration });
+    assert.equal(sock.calls.at(-1)[2].time, duration);
+    assert.deepEqual(drain(), [
+      { event: 'mark', chat: PEER, id: 'M1', pinned: true, pinnedAt: 1, pinDuration: duration },
+    ]);
+  }
+  const sends = sock.calls.length;
+  for (const duration of [0, 86401, 604800.5, '86400', null]) {
+    const untrusted = { chat: PEER, id: 'M1', pinned: true, duration };
+    await assert.rejects(wa.pin(untrusted as Parameters<WhatsApp['pin']>[0]), /invalid pin duration/);
+  }
+  assert.equal(sock.calls.length, sends);
+  assert.deepEqual(drain(), []);
+
+  sock.sendMessage = async () => { throw new Error('rejected') };
+  await assert.rejects(wa.pin({ chat: PEER, id: 'M1', pinned: true, duration: 86400 }), /rejected/);
+  assert.deepEqual(drain(), []);
+});
+
 test('pins and stars made on the phone are followed', () => {
   receive();
-  sock.emit('messages.upsert', { messages: [{ key: { remoteJid: PEER, id: 'P1', fromMe: false }, message: { pinInChatMessage: { key: { id: 'M1' }, type: 1 } }, messageTimestamp: 6 }], type: 'notify' });
+  sock.emit('messages.upsert', { messages: [{ key: { remoteJid: PEER, id: 'P1', fromMe: false }, message: {
+    pinInChatMessage: { key: { id: 'M1' }, type: 1, senderTimestampMs: 5000 },
+    messageContextInfo: { messageAddOnDurationInSecs: 604800 },
+  }, messageTimestamp: 6 }], type: 'notify' });
   sock.emit('messages.update', [{ key: { remoteJid: PEER, id: 'M1' }, update: { starred: true } }]);
   assert.deepEqual(drain(), [
-    { event: 'mark', chat: PEER, id: 'M1', pinned: true },
+    { event: 'mark', chat: PEER, id: 'M1', pinned: true, pinnedAt: 5, pinDuration: 604800 },
     { event: 'messages', origin: 'live', messages: [{ id: 'P1', chat: PEER, sender: PEER, fromMe: false, ts: 6, kind: 'system', text: 'pinned a message.', status: 3 }] },
     { event: 'mark', chat: PEER, id: 'M1', starred: true },
   ]);
   sock.emit('messages.upsert', { messages: [{ key: { remoteJid: PEER, id: 'P2', fromMe: false }, message: { pinInChatMessage: { key: { id: 'M1' }, type: 2 } }, messageTimestamp: 7 }], type: 'notify' });
   assert.deepEqual(drain(), [
-    { event: 'mark', chat: PEER, id: 'M1', pinned: false },
+    { event: 'mark', chat: PEER, id: 'M1', pinned: false, pinnedAt: 7 },
     { event: 'messages', origin: 'live', messages: [{ id: 'P2', chat: PEER, sender: PEER, fromMe: false, ts: 7, kind: 'system', text: 'unpinned a message.', status: 3 }] },
   ]);
 });
@@ -395,6 +653,59 @@ test('view once messages only say that they came', () => {
     const m = receive({ message })[0].messages[0];
     assert.deepEqual([m.kind, m.text, m.media], ['viewOnce', '', undefined]);
   }
+});
+
+test('legacy clear and delete still clean up chats with no cached messages', async () => {
+  await wa.clear({ chat: PEER });
+  await wa.deleteChat({ chat: PEER });
+  assert.deepEqual(sock.calls, []);
+  assert.deepEqual(drain(), [
+    { event: 'chatCleared', chat: PEER },
+    { event: 'chatGone', chat: PEER },
+  ]);
+});
+
+const scopedDelete = (chat = PEER, id = 'M1', ts = 5) => ({ boundary: { chat, id, ts } });
+
+test('chat deletion requires a valid, scoped message boundary', async () => {
+  await assert.rejects(wa.deleteChat(scopedDelete()), /valid message boundary/);
+  receive({ messageTimestamp: 0 });
+  await assert.rejects(wa.deleteChat(scopedDelete()), /valid message boundary/);
+  await assert.rejects(wa.deleteChat(scopedDelete(OTHER)), /valid message boundary/);
+  await assert.rejects(wa.deleteChat(scopedDelete('status@broadcast')), /unsupported chat/);
+  await assert.rejects(wa.deleteChat({ chat: PEER, ...scopedDelete() }), /invalid scoped chat deletion/);
+  await assert.rejects(wa.deleteChat({} as { chat: string }));
+  assert.deepEqual(sock.calls, []);
+  assert.deepEqual(drain(), []);
+  assert.ok(store.getRaw(PEER, 'M1'));
+});
+
+test('chat deletion keeps a new message arriving at the boundary second', async () => {
+  receive();
+  receive({ key: { remoteJid: PEER, id: 'M3', fromMe: false }, messageTimestamp: 6 });
+  sock.chatModify = async (...args) => {
+    sock.calls.push(['modify', ...args]);
+    receive({ key: { remoteJid: PEER, id: 'M2', fromMe: false } });
+  };
+  await wa.deleteChat(scopedDelete());
+  const [, mod] = sock.calls.at(-1);
+  assert.equal(mod.delete, true);
+  assert.equal(mod.lastMessages[0].key.id, 'M1');
+  assert.deepEqual(drain(), [
+    { event: 'delete', chat: PEER, id: 'M1' },
+    { event: 'chatGone', chat: PEER },
+  ]);
+  assert.equal(store.getRaw(PEER, 'M1'), undefined);
+  assert.ok(store.getRaw(PEER, 'M2'));
+  assert.ok(store.getRaw(PEER, 'M3'));
+});
+
+test('refused chat deletion keeps raw history and emits no deletion', async () => {
+  receive();
+  sock.chatModify = async () => { throw new Error('fixture refusal') };
+  await assert.rejects(wa.deleteChat(scopedDelete()), /fixture refusal/);
+  assert.deepEqual(drain(), []);
+  assert.ok(store.getRaw(PEER, 'M1'));
 });
 
 test('photos sent together name their album', () => {
