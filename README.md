@@ -31,7 +31,7 @@ whats-rs is a free, open source, non-commercial project to learn how far a small
 
 ## Get started
 
-1. **Download** `whats-rs.exe` from a [GitHub release](https://github.com/parthkhxndelwal/whats-rs/releases) for Windows 10 or 11 x64. If the build you want has no published asset yet, [build it locally](#build-from-source).
+1. **Download** `whats-rs.exe` from a [GitHub release](https://github.com/parthkhxndelwal/whats-rs/releases) for Windows 10 or 11 x64. Published releases contain the default iced client described here, not the isolated `desktop/` preview. If the build you want has no published asset yet, [build it locally](#build-from-source).
 2. **Open the executable.** The app unpacks its own runtime on first launch. You can start chatting without installing Node.js.
 3. **Link your phone.** In WhatsApp, open **Linked devices → Link a device** and scan the QR code. You can also choose phone-number pairing in the desktop app.
 
@@ -86,6 +86,7 @@ flowchart LR
 | [Bridge](bridge/src/wa.ts) · [Protocol](bridge/src/protocol.ts) | WhatsApp events and the TypeScript ↔ Rust contract |
 | [Performance notes](docs/PERFORMANCE.md) | Memory measurements and rendering benchmarks |
 | [Release notes](docs/releases/) · [Release checklist](docs/DESKTOP-V1.md) · [Baileys notes](docs/BAILEYS.md) | Release metadata, compatibility and remaining device tests |
+| [Desktop preview notes](docs/releases/desktop-preview.md) | Isolated `desktop/` preview status, verification, packaging gate and limits |
 
 ## Build from source
 
@@ -127,9 +128,11 @@ The live check requests a QR code without pairing. The release check compares th
 The [Windows workflow](.github/workflows/windows.yml) builds and tests version tags. Stable `v*` tags trigger publication after those checks pass. Release candidates (`-rc.*`) are published as prereleases with reviewed notes.
 </details>
 
-### Staged upstream sources (`desktop/`)
+### Isolated desktop preview (`desktop/`)
 
-`desktop/` is a partial, source-only import of [ZapFast](https://github.com/crmne/zapfast) at commit `3e8b862`, excluded from the Cargo workspace and not built, packaged, or wired into the app or CI. The supported client is unchanged: the iced UI and Rust engine in `crates/dak` with the Baileys bridge in `bridge/`. See [UPSTREAM.md](UPSTREAM.md) for provenance, attribution and notices, the partial-import audit, and the refresh procedure.
+`desktop/` is a partial import of [ZapFast](https://github.com/crmne/zapfast) at commit `3e8b862`, now developed and packaged as an isolated, experimental Windows x64 desktop preview. It is excluded from the root Cargo workspace, CI, root `packaging/package.ps1`, and published releases; **there is no public preview release**. The default and supported client is unchanged: the iced UI and Rust engine in `crates/dak` with the Baileys bridge in `bridge/`. The preview is built separately from `desktop/` with the built `bridge/dist` and Node.js 26.3.1, packaged by `packaging/package-desktop.ps1`, and keeps its own `whats-rs-preview` profile namespace with no migration from the default client. Local checks at `6e5ed59` passed 133 bridge tests and 3,473 desktop library tests (27 ignored); an earlier debug ZIP passed simulated-bridge window, `hello`/`connect`, and shutdown smoke before branding changes. No live WhatsApp connection or optimized build has been verified.
+
+Default desktop packaging is blocked by a license gate until three crate notice/source gaps (`crc32c`, `oncemutex`, `openh264`) are resolved; `-LocalSmokeOnly` only creates a distinctly named, non-distributable local smoke ZIP. The preview has no MCP, media, or calls parity. See [desktop preview notes](docs/releases/desktop-preview.md) for reproducible PowerShell steps, the license gate and full limitations, and [UPSTREAM.md](UPSTREAM.md) for provenance, attribution, notices, and the refresh procedure.
 
 ## Contribute
 
@@ -159,4 +162,4 @@ The connection to WhatsApp is made by [Baileys](https://github.com/WhiskeySocket
 
 The MIT License covers this project's code. It grants no rights to the names, trademarks or artwork of others.
 
-Staged `desktop/` sources are not part of the current executable. They are a partial import of [ZapFast](https://github.com/crmne/zapfast), MIT © 2026 Carmine Paolino ([`desktop/LICENSE`](desktop/LICENSE)); imported assets keep their own licenses (Unicode CLDR emoji keywords, Lucide/Feather icons, Inter and Noto Color Emoji fonts, demo media). The notification sounds under `desktop/assets/sounds` are original whats-rs effects under the root [MIT License](LICENSE), not Pidgin files; historical Pidgin attribution is retained in the notices. See [Third-party notices](THIRD_PARTY_NOTICES.md) and [UPSTREAM.md](UPSTREAM.md).
+`desktop/` sources are not part of the default `whats-rs.exe` built by `packaging/package.ps1` or published in GitHub releases. They are a partial import of [ZapFast](https://github.com/crmne/zapfast), MIT © 2026 Carmine Paolino ([`desktop/LICENSE`](desktop/LICENSE)), separately packaged only by the opt-in isolated preview scripts, which bundle the desktop notices, crate notices and MPL sources and gate distribution on unresolved gaps. Imported assets keep their own licenses (Unicode CLDR emoji keywords, Lucide/Feather icons, Inter and Noto Color Emoji fonts, demo media). The notification sounds under `desktop/assets/sounds` are original whats-rs effects under the root [MIT License](LICENSE), not Pidgin files; historical Pidgin attribution is retained in the notices. See [Third-party notices](THIRD_PARTY_NOTICES.md), [desktop preview notes](docs/releases/desktop-preview.md), and [UPSTREAM.md](UPSTREAM.md).
