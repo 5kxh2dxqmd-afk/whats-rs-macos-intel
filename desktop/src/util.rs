@@ -1051,16 +1051,12 @@ pub fn hue(seed: &str) -> f32 {
     (hash % 360) as f32
 }
 
-/// Embedded SVG app logo used across platform surfaces.
-const MARK: &[u8] = include_bytes!("../packaging/icons/zapfast.svg");
-/// The same mark without its rim and shading, which blur below this size.
-const SMALL_MARK: &[u8] = include_bytes!("../packaging/icons/zapfast-small.svg");
-const SMALL_BELOW: usize = 40;
+/// The whats-rs mark shared with the classic client.
+const MARK: &[u8] = include_bytes!("../../crates/dak/assets/icon.svg");
 
 /// Rasterizes the logo to straight-alpha RGBA.
 pub fn app_icon_rgba(size: usize) -> Vec<u8> {
-    let mark = if size < SMALL_BELOW { SMALL_MARK } else { MARK };
-    match render_mark(mark, size) {
+    match render_mark(MARK, size) {
         Some(rgba) => rgba,
         // Fall back to an accent disc if the embedded SVG cannot render.
         None => plain_disc(size),
@@ -1108,17 +1104,17 @@ fn plain_disc(size: usize) -> Vec<u8> {
     rgba
 }
 
-/// Converts the logo to a monochrome macOS menu-bar template: the disc,
-/// with the bubble cut out of it.
+/// Converts the logo to a monochrome macOS menu-bar template, with the speech
+/// bubbles cut out of the rounded square.
 pub fn tray_template_rgba(size: usize) -> Vec<u8> {
-    // The flat mark at every size: a template has no room for shading.
-    let mut rgba = render_mark(SMALL_MARK, size).unwrap_or_else(|| plain_disc(size));
-    // The disc's green against the ink's says how much of a pixel is disc.
-    const INK: f32 = 14.0;
-    const DISC: f32 = 168.0;
+    let mut rgba = app_icon_rgba(size);
+    // Green channel values of the pine background and the darker of the two
+    // bubbles. Keep the background and drop both bubbles.
+    const PINE: f32 = 53.0;
+    const BUBBLE: f32 = 192.0;
     for pixel in rgba.as_chunks_mut::<4>().0 {
-        let disc = ((f32::from(pixel[1]) - INK) / (DISC - INK)).clamp(0.0, 1.0);
-        pixel[3] = (f32::from(pixel[3]) * disc).round() as u8;
+        let background = ((BUBBLE - f32::from(pixel[1])) / (BUBBLE - PINE)).clamp(0.0, 1.0);
+        pixel[3] = (f32::from(pixel[3]) * background).round() as u8;
         pixel[0] = 0;
         pixel[1] = 0;
         pixel[2] = 0;
@@ -1554,7 +1550,7 @@ mod tests {
         // tray that asks for the themed icon then draws a missing-icon
         // marker (#396).
         let svg = std::str::from_utf8(MARK).expect("the icon is UTF-8");
-        assert!(!svg.contains("<filter"), "packaging/icons/zapfast.svg");
+        assert!(!svg.contains("<filter"), "crates/dak/assets/icon.svg");
     }
 
     #[test]
@@ -1893,15 +1889,15 @@ mod tests {
     }
 
     #[test]
-    fn icon_is_opaque_in_the_middle_and_clear_at_the_corners() {
+    fn preview_icon_uses_the_whats_rs_mark_at_tray_size() {
         let icon = app_icon_rgba(32);
-        assert_eq!(icon[3], 0);
-        let middle = (16 * 32 + 16) * 4;
-        assert_eq!(icon[middle + 3], 255);
+        let pixel = |x: usize, y: usize| &icon[(y * 32 + x) * 4..][..4];
+        assert_eq!(pixel(0, 0)[3], 0);
+        assert_eq!(pixel(16, 16), [0x10, 0x35, 0x29, 255]);
+        assert_eq!(pixel(12, 10), [0xfa, 0xfa, 0xfa, 255]);
+        assert_eq!(pixel(18, 21), [0x21, 0xc0, 0x63, 255]);
     }
 
-    /// The menu-bar template is the disc with the bubble cut out: solid in
-    /// the bubble's middle, clear along its outline and outside the disc.
     #[test]
     fn the_tray_icon_counts_unread_chats_up_to_nine_and_more() {
         use super::{app_icon_rgba, tray_icons, tray_template_rgba};
@@ -1937,15 +1933,14 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_template_cuts_the_bubble_out_of_the_disc() {
+    fn the_tray_template_cuts_out_both_speech_bubbles() {
         let size = 64;
         let template = tray_template_rgba(size);
         let alpha = |x: usize, y: usize| template[(y * size + x) * 4 + 3];
         assert_eq!(alpha(0, 0), 0);
-        assert_eq!(alpha(32, 32), 255, "inside the bubble is disc");
-        assert_eq!(alpha(32, 4), 255, "so is the rim above it");
-        let outline = (0..32).map(|y| alpha(32, y)).min().unwrap();
-        assert!(outline < 40, "the outline is cut out: {outline}");
+        assert_eq!(alpha(32, 32), 255, "background between the bubbles");
+        assert_eq!(alpha(24, 20), 0, "upper speech bubble");
+        assert_eq!(alpha(36, 42), 0, "lower speech bubble");
         assert!(
             template
                 .as_chunks::<4>()
@@ -1953,13 +1948,6 @@ mod tests {
                 .iter()
                 .all(|p| p[..3] == [0, 0, 0])
         );
-    }
-
-    /// Both marks render, the large one with its filters.
-    #[test]
-    fn both_marks_render() {
-        assert!(render_mark(MARK, 128).is_some());
-        assert!(render_mark(SMALL_MARK, 22).is_some());
     }
 }
 

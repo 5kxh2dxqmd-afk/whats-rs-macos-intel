@@ -1066,7 +1066,7 @@ fn sections(app: &App) -> Vec<Section> {
     let mut about_section = Section::new(translated(locale, "About"));
     about_section.block(
         vec![
-            "ZapFast".into(),
+            crate::APP_NAME.into(),
             translated(locale, "Keyboard shortcuts"),
             translated(locale, "Source code"),
         ],
@@ -2054,7 +2054,7 @@ fn profile_field(
     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }
 
-/// The version, links to more about ZapFast, and who made it.
+/// The version, links to more about the app, and who made it.
 fn about(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     ui.horizontal(|ui| {
@@ -2064,7 +2064,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         super::mirror::vertical(ui, |ui| {
             theme::text(
                 ui,
-                format!("ZapFast {}", env!("CARGO_PKG_VERSION")),
+                format!("{} {}", crate::APP_NAME, env!("CARGO_PKG_VERSION")),
                 theme::semibold(16.0),
                 palette.text,
             );
@@ -2121,7 +2121,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         .clicked()
         {
             app.actions
-                .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
+                .push(Action::OpenUrl(crate::SOURCE_URL.to_owned()));
         }
     });
     ui.add_space(14.0);

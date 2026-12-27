@@ -45,13 +45,18 @@ fn every_macos_menu_label_is_asked_for_in_the_readers_language() {
         "ZapFast Help",
     ] {
         // The two words with two senses are asked for in their context, and
-        // only those: every other word as a plain message.
+        // branded messages reuse their translations with the preview name.
         let two_senses = matches!(label, "Edit" | "Zoom");
+        let branded = label.contains("ZapFast");
         let asked = menu.match_indices(&format!("\"{label}\"")).any(|(at, _)| {
             let before = menu[..at].trim_end();
-            let plain = before.ends_with("gettext(locale,");
-            let in_context = before.ends_with("\"application menu\",");
-            if two_senses { in_context } else { plain }
+            if two_senses {
+                before.ends_with("\"application menu\",")
+            } else if branded {
+                before.ends_with("app_label(locale,")
+            } else {
+                before.ends_with("gettext(locale,")
+            }
         });
         assert!(
             asked,

@@ -358,7 +358,7 @@ fn run() -> eframe::Result<()> {
     fastframe_titlebar::set_enabled(custom_titlebar);
     // A Cargo build has no application bundle to supply its Dock icon.
     #[cfg(target_os = "macos")]
-    if let Err(error) = fastframe_dock::set_icon(include_bytes!("../packaging/macos/icon-1024.png"))
+    if let Err(error) = fastframe_dock::set_icon(include_bytes!("../../crates/dak/assets/icon.png"))
     {
         log::warn!("could not set the Dock icon: {error}");
     }
@@ -475,7 +475,7 @@ fn run() -> eframe::Result<()> {
             #[cfg(not(target_os = "linux"))]
             drop(activation);
             eframe::run_native(
-                "ZapFast",
+                zapfast::APP_NAME,
                 native_options(demo, geometry, transparent),
                 Box::new(move |cc| {
                     let mut app = lease.take(&cc.egui_ctx);
@@ -671,7 +671,11 @@ fn native_options(
 ) -> eframe::NativeOptions {
     let default_size = demo_size_arg().unwrap_or([1180.0, 780.0]);
     let viewport = egui::ViewportBuilder::default()
-        .with_title(if demo { "ZapFast Demo" } else { "ZapFast" })
+        .with_title(if demo {
+            format!("{} Demo", zapfast::APP_NAME)
+        } else {
+            zapfast::APP_NAME.to_owned()
+        })
         .with_app_id(if demo {
             "zapfast-demo".to_owned()
         } else {

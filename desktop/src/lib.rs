@@ -1,4 +1,8 @@
-//! ZapFast internals exposed for diagnostics and tests.
+//! Desktop internals exposed for diagnostics and tests.
+
+/// The name displayed by the preview, independent of the Cargo package.
+pub const APP_NAME: &str = "whats-rs Preview";
+pub const SOURCE_URL: &str = "https://github.com/parthkhxndelwal/whats-rs";
 
 pub mod a11y;
 pub mod account;

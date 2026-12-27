@@ -31421,7 +31421,7 @@ mod tests {
     }
 
     /// The About dialog shows the mark the app ships, rendered at its pixel
-    /// size from the packaged SVG, not a disc drawn in the theme's colours.
+    /// size from the shared whats-rs SVG.
     #[test]
     fn about_shows_the_shipped_mark() {
         let mut app = app();

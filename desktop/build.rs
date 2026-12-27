@@ -6,12 +6,17 @@ fn main() {
 
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=packaging/windows/zapfast.ico");
+        let icon = "../crates/dak/assets/icon.ico";
+        println!("cargo:rerun-if-changed={icon}");
         let mut resource = winresource::WindowsResource::new();
         resource
-            .set_icon("packaging/windows/zapfast.ico")
-            .set("ProductName", "ZapFast")
-            .set("FileDescription", "ZapFast");
+            .set_icon(icon)
+            .set("ProductName", "whats-rs Preview")
+            .set(
+                "FileDescription",
+                "whats-rs Preview - an unofficial desktop client",
+            )
+            .set("OriginalFilename", "whats-rs.exe");
         if let Err(error) = resource.compile() {
             println!("cargo:warning=Windows resources not embedded: {error}");
         }

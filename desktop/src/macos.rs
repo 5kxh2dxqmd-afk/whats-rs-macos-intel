@@ -47,11 +47,11 @@ fn item(id: &str, text: &str, shortcut: Option<&str>) -> MenuItem {
 /// and outlives the window, so a language chosen later reaches it at the
 /// next start. AppKit's own items, which it localizes itself, stay as they are.
 fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
-    use crate::i18n::{gettext, pgettext};
+    use crate::i18n::{app_label, gettext, pgettext};
     let menu = Menu::new();
-    let app = Submenu::new("ZapFast", true);
+    let app = Submenu::new(crate::APP_NAME, true);
     app.append_items(&[
-        &item("about", gettext(locale, "About ZapFast").as_ref(), None),
+        &item("about", &app_label(locale, "About ZapFast"), None),
         &Native::separator(),
         &item(
             "settings",
@@ -61,13 +61,13 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
         &Native::separator(),
         &Native::services(None),
         &Native::separator(),
-        &Native::hide(Some(gettext(locale, "Hide ZapFast").as_ref())),
+        &Native::hide(Some(&app_label(locale, "Hide ZapFast"))),
         &Native::hide_others(None),
         &Native::show_all(None),
         &Native::separator(),
         &item(
             "quit",
-            gettext(locale, "Quit ZapFast").as_ref(),
+            &app_label(locale, "Quit ZapFast"),
             Some("Super+KeyQ"),
         ),
     ])?;
@@ -149,11 +149,7 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
         // The window's zoom, not the setting.
         &Native::maximize(Some(pgettext(locale, "application menu", "Zoom").as_ref())),
         &Native::separator(),
-        &item(
-            "show-window",
-            gettext(locale, "Show ZapFast").as_ref(),
-            None,
-        ),
+        &item("show-window", &app_label(locale, "Show ZapFast"), None),
     ])?;
     let help = Submenu::new(gettext(locale, "Help").as_ref(), true);
     help.append_items(&[
@@ -162,7 +158,7 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
             gettext(locale, "Keyboard Shortcuts").as_ref(),
             Some("Super+Slash"),
         ),
-        &item("help", gettext(locale, "ZapFast Help").as_ref(), None),
+        &item("help", &app_label(locale, "ZapFast Help"), None),
     ])?;
     menu.append_items(&[&app, &file, &edit, &view, &window, &help])?;
     window.set_as_windows_menu_for_nsapp();

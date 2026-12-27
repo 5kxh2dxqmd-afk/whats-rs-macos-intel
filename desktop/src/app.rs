@@ -1661,27 +1661,27 @@ fn tray_action(event: fastframe_tray::Event, window_hidden: bool) -> Option<Acti
     })
 }
 
-/// The tray item: ZapFast's icon, and a menu to show or hide the window,
+/// The tray item: the app icon, and a menu to show or hide the window,
 /// to lock it while an app lock password is set, and to quit. The title and
 /// the menu never name a chat, so they are safe while locked.
 ///
-/// "Lock ZapFast" is always in the menu, hidden without a password;
+/// The lock action is always in the menu, hidden without a password;
 /// `App::sync_tray` shows or hides it as the password is set or removed, and
 /// says the menu in the interface's language.
 fn tray_config(lockable: bool, locale: crate::i18n::Locale) -> fastframe_tray::Config {
-    use crate::i18n::gettext;
+    use crate::i18n::{app_label, gettext};
     use fastframe_tray::MenuItem;
     fastframe_tray::Config {
         id: "zapfast",
-        title: "ZapFast".into(),
+        title: crate::APP_NAME.into(),
         icon: crate::util::app_icon_rgba,
         template_icon: Some(crate::util::tray_template_rgba),
         // The icon changes with the unread count, which a host that has the
         // installed icon's name would draw instead.
         themed_icon: false,
         menu: vec![
-            MenuItem::action(TRAY_SHOW, gettext(locale, "Show or hide ZapFast")),
-            MenuItem::action(TRAY_LOCK, gettext(locale, "Lock ZapFast")).visible(lockable),
+            MenuItem::action(TRAY_SHOW, app_label(locale, "Show or hide ZapFast")),
+            MenuItem::action(TRAY_LOCK, app_label(locale, "Lock ZapFast")).visible(lockable),
             MenuItem::Separator,
             MenuItem::action(TRAY_QUIT, gettext(locale, "Quit")),
         ],
@@ -3011,9 +3011,9 @@ impl App {
         {
             tray.set_label(
                 TRAY_SHOW,
-                crate::i18n::gettext(locale, "Show or hide ZapFast"),
+                crate::i18n::app_label(locale, "Show or hide ZapFast"),
             );
-            tray.set_label(TRAY_LOCK, crate::i18n::gettext(locale, "Lock ZapFast"));
+            tray.set_label(TRAY_LOCK, crate::i18n::app_label(locale, "Lock ZapFast"));
             tray.set_label(TRAY_QUIT, crate::i18n::gettext(locale, "Quit"));
         }
         self.tray_locale = locale;
@@ -24888,11 +24888,16 @@ mod tests {
             Some(Action::LockApp)
         ));
         for lockable in [false, true] {
+            let config = super::tray_config(lockable, crate::i18n::Locale::default());
+            assert_eq!(config.title, "whats-rs Preview");
             assert_eq!(
-                super::tray_config(lockable, crate::i18n::Locale::default()).menu,
+                config.menu,
                 [
-                    fastframe_tray::MenuItem::action(super::TRAY_SHOW, "Show or hide ZapFast"),
-                    fastframe_tray::MenuItem::action(super::TRAY_LOCK, "Lock ZapFast")
+                    fastframe_tray::MenuItem::action(
+                        super::TRAY_SHOW,
+                        "Show or hide whats-rs Preview"
+                    ),
+                    fastframe_tray::MenuItem::action(super::TRAY_LOCK, "Lock whats-rs Preview")
                         .visible(lockable),
                     fastframe_tray::MenuItem::Separator,
                     fastframe_tray::MenuItem::action(super::TRAY_QUIT, "Quit"),
@@ -24913,10 +24918,12 @@ mod tests {
                 fastframe_tray::MenuItem::action(
                     super::TRAY_SHOW,
                     crate::i18n::gettext(Locale::Dutch, "Show or hide ZapFast")
+                        .replace("ZapFast", "whats-rs Preview")
                 ),
                 fastframe_tray::MenuItem::action(
                     super::TRAY_LOCK,
                     crate::i18n::gettext(Locale::Dutch, "Lock ZapFast")
+                        .replace("ZapFast", "whats-rs Preview")
                 )
                 .visible(false),
                 fastframe_tray::MenuItem::Separator,
