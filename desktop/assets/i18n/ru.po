@@ -1039,6 +1039,14 @@ msgstr "Система"
 msgid "No sound"
 msgstr "Звук упоминания"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "Мягкий хлопок"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "Двойной хлопок"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr ""
@@ -3209,10 +3217,6 @@ msgstr "Когда вас упоминают или отвечают вам в �
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "Звук сообщения"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Сигнал Pidgin"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

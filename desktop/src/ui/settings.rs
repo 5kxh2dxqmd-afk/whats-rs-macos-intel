@@ -2267,8 +2267,8 @@ fn sound_control(ui: &mut egui::Ui, app: &mut App, mention: bool) {
         app.settings.message_sound.clone()
     };
     let choices = [
-        (NotificationSound::Receive, "Pidgin".into()),
-        (NotificationSound::Alert, gettext(locale, "Pidgin alert")),
+        (NotificationSound::Receive, gettext(locale, "Soft pop")),
+        (NotificationSound::Alert, gettext(locale, "Double pop")),
         (NotificationSound::System, gettext(locale, "System default")),
         // Translators: no notification sound.
         (NotificationSound::None, pgettext(locale, "sound", "None")),

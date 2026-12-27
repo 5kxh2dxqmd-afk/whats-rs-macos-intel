@@ -963,6 +963,14 @@ msgstr "Sistem sesi"
 msgid "No sound"
 msgstr "Ses yok"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "Yumuşak pop"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "Çift pop"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr "Özel"
@@ -3085,10 +3093,6 @@ msgstr "Bir grupta sizden bahsedildiğinde veya size yanıt verildiğinde çalar
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "Mesaj sesi"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Pidgin uyarısı"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

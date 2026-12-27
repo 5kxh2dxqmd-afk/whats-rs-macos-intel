@@ -1029,6 +1029,14 @@ msgstr "Suara sistem"
 msgid "No sound"
 msgstr "Tanpa suara"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "Pop lembut"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "Pop ganda"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr "Kustom"
@@ -3176,10 +3184,6 @@ msgstr "Saat seseorang di grup menyebut Anda atau membalas pesan Anda."
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "Suara pesan masuk"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Pidgin alert"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

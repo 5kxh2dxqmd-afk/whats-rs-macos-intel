@@ -1035,6 +1035,14 @@ msgstr "Sistema"
 msgid "No sound"
 msgstr "Suono delle menzioni"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "Pop morbido"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "Doppio pop"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr ""
@@ -3195,10 +3203,6 @@ msgstr "Quando qualcuno ti menziona o ti risponde in un gruppo."
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "Suono dei messaggi"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Avviso di Pidgin"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

@@ -968,6 +968,14 @@ msgstr "Systémový zvuk"
 msgid "No sound"
 msgstr "Bez zvuku"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "Jemné lupnutí"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "Dvojité lupnutí"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr "Vlastní"
@@ -3096,10 +3104,6 @@ msgstr "Když vás někdo ve skupině zmíní nebo vám odpoví."
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "Zvuk zprávy"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Upozornění Pidgin"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

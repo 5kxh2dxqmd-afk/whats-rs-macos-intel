@@ -1034,6 +1034,14 @@ msgstr "Системний звук"
 msgid "No sound"
 msgstr "Без звуку"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "М'який поп"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "Подвійний поп"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr "Власний"
@@ -3215,10 +3223,6 @@ msgstr "Коли в групі згадують вас або відповіда
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "Звук повідомлення"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Сповіщення Pidgin"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

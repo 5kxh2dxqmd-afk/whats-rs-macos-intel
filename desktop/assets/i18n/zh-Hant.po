@@ -1027,6 +1027,14 @@ msgstr "系統"
 msgid "No sound"
 msgstr "提及提示音"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "輕柔短音"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "雙重短音"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr ""
@@ -3126,10 +3134,6 @@ msgstr "群組提及您或回覆您時播放。"
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "訊息提示音"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Pidgin 提示音"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

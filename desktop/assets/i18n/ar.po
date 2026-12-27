@@ -981,6 +981,14 @@ msgstr "صوت النظام"
 msgid "No sound"
 msgstr "بلا صوت"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "فرقعة ناعمة"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "فرقعة مزدوجة"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr "مخصص"
@@ -3122,10 +3130,6 @@ msgstr "عندما تتم الإشارة إليك أو الرد عليك في م
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "صوت الرسائل"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "تنبيه Pidgin"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

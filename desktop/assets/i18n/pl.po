@@ -1055,6 +1055,14 @@ msgstr "Dźwięk systemowy"
 msgid "No sound"
 msgstr "Bez dźwięku"
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr "Delikatny pop"
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr "Podwójny pop"
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr "Niestandardowy"
@@ -3263,10 +3271,6 @@ msgstr "Gdy w grupie pojawi się wzmianka o Tobie lub odpowiedź do Ciebie."
 #: src/ui/settings.rs:2206
 msgid "Message sound"
 msgstr "Dźwięk wiadomości"
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
-msgstr "Alert Pidgina"
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
 #: src/ui/call.rs:747

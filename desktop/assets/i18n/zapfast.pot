@@ -964,6 +964,14 @@ msgstr ""
 msgid "No sound"
 msgstr ""
 
+#: src/ui/chats.rs:3052 src/ui/settings.rs:2270
+msgid "Soft pop"
+msgstr ""
+
+#: src/ui/chats.rs:3053 src/ui/settings.rs:2271
+msgid "Double pop"
+msgstr ""
+
 #: src/ui/chats.rs:3025 src/ui/settings.rs:2230
 msgid "Custom"
 msgstr ""
@@ -2954,10 +2962,6 @@ msgstr ""
 
 #: src/ui/settings.rs:2206
 msgid "Message sound"
-msgstr ""
-
-#: src/ui/settings.rs:2223
-msgid "Pidgin alert"
 msgstr ""
 
 #: src/ui/settings.rs:2224 src/ui/settings.rs:2395 src/ui/call.rs:731
