@@ -269,7 +269,7 @@ fn run() -> eframe::Result<()> {
             }
             single_instance::Outcome::Surfaced => {
                 eprintln!(
-                    "ZapFast or FastsApp is already running; asked it to {}",
+                    "The whats-rs preview is already running; asked it to {}",
                     if target.is_some() {
                         "open the chat"
                     } else if invite.is_some() {
@@ -294,11 +294,10 @@ fn run() -> eframe::Result<()> {
         }
     };
     let default_filter = default_log_filter(cli.verbose);
-    // A demo must not create empty ZapFast directories that would prevent a
-    // later real launch from adopting the existing FastsApp session.
+    // Keep demo state separate from the linked preview profile.
     let demo_root = demo.then(|| {
         std::env::temp_dir().join(format!(
-            "zapfast-demo-{}-{}",
+            "whats-rs-preview-demo-{}-{}",
             std::process::id(),
             jiff::Timestamp::now().as_millisecond(),
         ))
@@ -309,10 +308,6 @@ fn run() -> eframe::Result<()> {
     };
     // A demo's folders are throwaway; remove them when the run returns.
     let _demo_root = demo_root.map(RemoveOnDrop);
-    if !demo {
-        dirs.adopt_previous_names()
-            .map_err(|error| eframe::Error::AppCreation(error.into()))?;
-    }
     // Do not open logs, settings, or either database unless their parent
     // directories have been created and secured successfully.
     dirs.ensure()
@@ -386,9 +381,6 @@ fn run() -> eframe::Result<()> {
         app.toast_error(error);
     }
     if let Some(guard) = &instance {
-        if let Some(error) = guard.legacy_unavailable() {
-            log::info!("not answering launches from 0.15 and earlier: {error}");
-        }
         app.set_remote_control(guard);
     }
     // The first launch owns the slot, so no verb reached a running copy and

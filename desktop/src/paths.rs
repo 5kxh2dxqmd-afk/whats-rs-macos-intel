@@ -1,13 +1,16 @@
-//! Where ZapFast keeps its files.
+//! Where the whats-rs preview keeps its files.
 //!
 //! Configuration, session state, and caches use separate standard platform
 //! directories. Clearing a cache does not remove device keys.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
 use crate::model::AccountId;
+
+pub(crate) const PREVIEW_NAME: &str = "whats-rs-preview";
 
 #[derive(Clone, Debug)]
 pub struct AppDirs {
@@ -19,93 +22,37 @@ pub struct AppDirs {
 }
 
 impl AppDirs {
-    /// The platform's folders, or the ones `ZAPFAST_CONFIG_DIR`,
-    /// `ZAPFAST_STATE_DIR` and `ZAPFAST_CACHE_DIR` name (#1147).
+    /// Use a preview subfolder of `DAK_DATA`, or the preview's platform folders.
+    /// Older apps can keep using the same `DAK_DATA` root.
     pub fn discover() -> Self {
-        Self::platform().with_overrides(|key| std::env::var_os(key))
+        Self::discover_with(|key| std::env::var_os(key), Self::platform)
+    }
+
+    fn discover_with(
+        lookup: impl FnOnce(&str) -> Option<OsString>,
+        platform: impl FnOnce() -> Self,
+    ) -> Self {
+        match lookup("DAK_DATA").filter(|path| !path.is_empty()) {
+            Some(root) => Self::under(&PathBuf::from(root).join(PREVIEW_NAME)),
+            None => platform(),
+        }
     }
 
     fn platform() -> Self {
-        match Self::of("zapfast") {
-            Some(dirs) => dirs,
-            None => {
-                let fallback = std::env::current_dir().unwrap_or_default();
-                Self {
-                    config: fallback.join("zapfast-config"),
-                    state: fallback.join("zapfast-state"),
-                    cache: fallback.join("zapfast-cache"),
-                    runtime: fallback.join("zapfast-run"),
-                }
-            }
-        }
-    }
-
-    /// Each variable is the folder itself, as an absolute path: a relative one
-    /// would name another folder with every place ZapFast starts from.
-    fn with_overrides(mut self, lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
-        let mut moved = false;
-        for (key, dir) in [
-            ("ZAPFAST_CONFIG_DIR", &mut self.config),
-            ("ZAPFAST_STATE_DIR", &mut self.state),
-            ("ZAPFAST_CACHE_DIR", &mut self.cache),
-        ] {
-            if let Some(path) = lookup(key).map(PathBuf::from).filter(|p| p.is_absolute()) {
-                *dir = path;
-                moved = true;
-            }
-        }
-        // Both keep a `stickers` folder: the saved ones and the phone's,
-        // which may be deleted.
-        if moved && self.cache == self.state {
-            self.cache.push("cache");
-        }
-        self
-    }
-
-    /// Standard platform directories for the app.
-    fn of(name: &str) -> Option<Self> {
-        let project = ProjectDirs::from("me", "paolino", name)?;
+        let Some(project) = ProjectDirs::from("dev", "whats-rs", PREVIEW_NAME) else {
+            let fallback = std::env::current_dir().unwrap_or_default();
+            return Self::under(&fallback.join(PREVIEW_NAME));
+        };
         let state = project
             .state_dir()
             .map(|path| path.to_path_buf())
             .unwrap_or_else(|| project.data_local_dir().to_path_buf());
-        Some(Self {
+        Self {
             config: project.config_dir().to_path_buf(),
             runtime: runtime_dir(&project, &state),
             state,
             cache: project.cache_dir().to_path_buf(),
-        })
-    }
-
-    /// Adopts earlier names, newest first, without replacing existing data.
-    /// Call only after acquiring the instance guard, and never for demo runs.
-    pub fn adopt_previous_names(&self) -> std::io::Result<()> {
-        // Only the app's own directories move. eframe's `app.ron` stays where
-        // it is: ZapFast keeps its window in the settings and builds no eframe
-        // storage to read that file (#874).
-        let platform = Self::platform();
-        for name in ["fastsapp", "fastwhatsapp"] {
-            if let Some(old) = Self::of(name) {
-                self.adopt(&old, &platform)?;
-            }
         }
-        Ok(())
-    }
-
-    /// Moves `old`'s folders to the platform's. One that a variable moved
-    /// away stays as the person set it up: it may be on another disk, or
-    /// belong to a second profile.
-    fn adopt(&self, old: &Self, platform: &Self) -> std::io::Result<()> {
-        for (from, usual, to) in [
-            (&old.config, &platform.config, &self.config),
-            (&old.state, &platform.state, &self.state),
-            (&old.cache, &platform.cache, &self.cache),
-        ] {
-            if to == usual {
-                adopt_directory(from, to)?;
-            }
-        }
-        Ok(())
     }
 
     /// Places all data under one directory for tests and temporary runs.
@@ -434,10 +381,7 @@ fn restrict_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Private directory for the instance lock and control channel. Uses
-/// `$XDG_RUNTIME_DIR` where there is one. Elsewhere the directory sits
-/// beside the state directory rather than inside it, because the state
-/// directory must not exist before an earlier name's data is adopted.
+/// Private directory for the instance lock and control channel.
 fn runtime_dir(project: &ProjectDirs, state: &Path) -> PathBuf {
     // Flatpak gives each sandbox a private runtime directory and shares only
     // this one between instances of the app.
@@ -446,14 +390,12 @@ fn runtime_dir(project: &ProjectDirs, state: &Path) -> PathBuf {
         project.runtime_dir().and_then(Path::parent),
         std::env::var_os("FLATPAK_ID"),
     ) {
-        return runtime.join("app").join(id);
+        return runtime.join("app").join(id).join(PREVIEW_NAME);
     }
     if let Some(runtime) = project.runtime_dir() {
         return runtime.to_path_buf();
     }
-    let mut name = state.file_name().unwrap_or_default().to_os_string();
-    name.push(".run");
-    state.with_file_name(name)
+    state.join("run")
 }
 
 /// Rename whole directories so SQLite databases travel with their WAL files.
@@ -473,8 +415,10 @@ mod tests {
     use super::*;
 
     fn root(name: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("zapfast-paths-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "whats-rs-preview-paths-{name}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -532,170 +476,94 @@ mod tests {
     }
 
     #[test]
-    fn rename_preserves_session_archive_settings_and_cached_files() {
-        for name in ["fastsapp", "fastwhatsapp"] {
-            let root = root(name);
-            let old = AppDirs::under(&root.join(name));
-            let new = AppDirs::under(&root.join("zapfast"));
-            old.ensure().unwrap();
-            for path in [
-                old.settings_file(),
-                old.session_db(),
-                old.state.join("session.db-wal"),
-                old.archive_db(),
-                old.state.join("archive.db-wal"),
-                old.saved_sticker_dir().join("pack/sticker.webp"),
-                old.media_cache_dir().join("photo.jpg"),
-            ] {
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, b"preserved").unwrap();
-            }
-            new.adopt(&old, &new).unwrap();
-            new.adopt(&old, &new).unwrap(); // A second launch is a no-op.
-            for path in [
-                new.settings_file(),
-                new.session_db(),
-                new.state.join("session.db-wal"),
-                new.archive_db(),
-                new.state.join("archive.db-wal"),
-                new.saved_sticker_dir().join("pack/sticker.webp"),
-                new.media_cache_dir().join("photo.jpg"),
-            ] {
-                assert_eq!(std::fs::read(path).unwrap(), b"preserved");
-            }
-            assert!(!old.config.exists());
-            assert!(!old.state.exists());
-            assert!(!old.cache.exists());
-            std::fs::remove_dir_all(root).unwrap();
+    fn dak_data_keeps_all_preview_paths_away_from_legacy_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let upstream = AppDirs::under(&root.path().join("zapfast"));
+        let legacy = AppDirs::under(root.path());
+        for dirs in [&upstream, &legacy] {
+            dirs.ensure().unwrap();
+            std::fs::write(dirs.settings_file(), b"legacy settings").unwrap();
+            std::fs::write(dirs.session_db(), b"legacy session").unwrap();
+            std::fs::write(dirs.archive_db(), b"legacy archive").unwrap();
+        }
+
+        let preview_root = root.path().join("whats-rs-preview");
+        let preview = AppDirs::discover_with(
+            |key| {
+                assert_eq!(key, "DAK_DATA");
+                Some(root.path().into())
+            },
+            || panic!("the explicit root takes precedence"),
+        );
+        assert_eq!(preview.config, preview_root.join("config"));
+        assert_eq!(preview.state, preview_root.join("state"));
+        assert_eq!(preview.cache, preview_root.join("cache"));
+        assert_eq!(preview.runtime, preview_root.join("run"));
+        preview.ensure().unwrap();
+        preview.adopt_single_account().unwrap();
+
+        let account = preview.account(&AccountId::first());
+        assert!(!preview.settings_file().exists());
+        assert!(!account.session_db().exists());
+        assert!(!account.archive_db().exists());
+        for dirs in [&upstream, &legacy] {
+            assert_eq!(
+                std::fs::read(dirs.settings_file()).unwrap(),
+                b"legacy settings"
+            );
+            assert_eq!(std::fs::read(dirs.session_db()).unwrap(), b"legacy session");
+            assert_eq!(std::fs::read(dirs.archive_db()).unwrap(), b"legacy archive");
         }
     }
 
     #[test]
-    fn newest_data_wins_without_merging_archives() {
-        let root = root("precedence");
-        let new = AppDirs::under(&root.join("zapfast"));
-        let recent = AppDirs::under(&root.join("fastsapp"));
-        let oldest = AppDirs::under(&root.join("fastwhatsapp"));
-        recent.ensure().unwrap();
-        oldest.ensure().unwrap();
-        std::fs::create_dir_all(&new.config).unwrap();
-        std::fs::write(new.settings_file(), b"new settings").unwrap();
-        std::fs::write(recent.settings_file(), b"old settings").unwrap();
-        std::fs::write(recent.archive_db(), b"recent archive").unwrap();
-        std::fs::write(oldest.archive_db(), b"oldest archive").unwrap();
-        new.adopt(&recent, &new).unwrap();
-        new.adopt(&oldest, &new).unwrap();
-        assert_eq!(std::fs::read(new.settings_file()).unwrap(), b"new settings");
-        assert_eq!(
-            std::fs::read(recent.settings_file()).unwrap(),
-            b"old settings"
-        );
-        assert_eq!(std::fs::read(new.archive_db()).unwrap(), b"recent archive");
-        assert_eq!(
-            std::fs::read(oldest.archive_db()).unwrap(),
-            b"oldest archive"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn shared_config_and_state_directory_moves_once() {
-        let root = root("shared");
-        let old = AppDirs {
-            config: root.join("old/data"),
-            state: root.join("old/data"),
-            cache: root.join("old/cache"),
-            runtime: root.join("old/run"),
-        };
-        let new = AppDirs {
-            config: root.join("new/data"),
-            state: root.join("new/data"),
-            cache: root.join("new/cache"),
-            runtime: root.join("new/run"),
-        };
-        old.ensure().unwrap();
-        std::fs::write(old.session_db(), b"session").unwrap();
-        new.adopt(&old, &new).unwrap();
-        assert_eq!(std::fs::read(new.session_db()).unwrap(), b"session");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Each variable moves its own folder and nothing else; an empty or
-    /// relative one changes nothing (#1147).
-    #[test]
-    fn the_folder_variables_move_one_folder_each() {
+    fn zapfast_folder_variables_are_ignored_with_no_dak_data() {
         let root = tempfile::tempdir().unwrap();
-        let usual = AppDirs::under(root.path());
-        let custom = root.path().join("my files");
-        let folders = |dirs: &AppDirs| {
-            [&dirs.config, &dirs.state, &dirs.cache, &dirs.runtime].map(PathBuf::clone)
-        };
-        for (index, key) in [
-            "ZAPFAST_CONFIG_DIR",
-            "ZAPFAST_STATE_DIR",
-            "ZAPFAST_CACHE_DIR",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let with = |value: std::ffi::OsString| {
-                folders(
-                    &usual
-                        .clone()
-                        .with_overrides(|asked| (asked == key).then(|| value.clone())),
-                )
-            };
-            let mut expected = folders(&usual);
-            assert_eq!(with("".into()), expected);
-            assert_eq!(with("my files".into()), expected);
-            expected[index] = custom.clone();
-            assert_eq!(with(custom.clone().into()), expected);
+        let platform_root = root.path().join("whats-rs-preview");
+        let upstream_root = root.path().join("zapfast");
+        for dak_data in [None, Some(OsString::new())] {
+            let dirs = AppDirs::discover_with(
+                |key| match key {
+                    "DAK_DATA" => dak_data,
+                    "ZAPFAST_CONFIG_DIR" | "ZAPFAST_STATE_DIR" | "ZAPFAST_CACHE_DIR" => {
+                        Some(upstream_root.as_path().into())
+                    }
+                    _ => None,
+                },
+                || AppDirs::under(&platform_root),
+            );
+            assert_eq!(dirs.config, platform_root.join("config"));
+            assert_eq!(dirs.state, platform_root.join("state"));
+            assert_eq!(dirs.cache, platform_root.join("cache"));
+            assert_eq!(dirs.runtime, platform_root.join("run"));
         }
     }
 
-    /// The saved stickers are never in a folder that counts as cache.
     #[test]
-    fn a_shared_state_and_cache_folder_keeps_the_saved_stickers_apart() {
-        let root = tempfile::tempdir().unwrap();
-        let shared = root.path().join("zap");
-        let dirs = AppDirs::under(root.path())
-            .with_overrides(|key| (key != "ZAPFAST_CONFIG_DIR").then(|| shared.clone().into()));
-        assert_eq!(dirs.state, shared);
-        assert_eq!(dirs.cache, shared.join("cache"));
-        let account = dirs.account(&AccountId::first());
-        assert_ne!(account.saved_sticker_dir(), account.sticker_cache_dir());
+    fn relative_dak_data_uses_a_preview_subfolder() {
+        let dirs = AppDirs::discover_with(
+            |_| Some("fixtures".into()),
+            || panic!("the explicit root takes precedence"),
+        );
+        assert_eq!(
+            dirs.config,
+            Path::new("fixtures").join("whats-rs-preview").join("config")
+        );
     }
 
     #[test]
-    fn a_folder_moved_by_a_variable_never_receives_an_earlier_names_files() {
-        let root = tempfile::tempdir().unwrap();
-        let old = AppDirs::under(&root.path().join("fastsapp"));
-        let usual = AppDirs::under(&root.path().join("zapfast"));
-        old.ensure().unwrap();
-        std::fs::write(old.session_db(), b"session").unwrap();
-        std::fs::write(old.settings_file(), b"settings").unwrap();
-        let mut moved = usual.clone();
-        moved.state = root.path().join("other disk");
-        moved.adopt(&old, &usual).unwrap();
-        assert!(!moved.state.exists());
-        assert_eq!(std::fs::read(old.session_db()).unwrap(), b"session");
-        assert_eq!(std::fs::read(usual.settings_file()).unwrap(), b"settings");
-    }
-
-    #[test]
-    fn failed_migration_leaves_source_available_for_retry() {
-        let root = root("failure");
-        let old = AppDirs::under(&root.join("old"));
-        let new = AppDirs::under(&root.join("blocked/new"));
-        old.ensure().unwrap();
-        std::fs::write(old.session_db(), b"session").unwrap();
-        std::fs::write(root.join("blocked"), b"not a directory").unwrap();
-        assert!(new.adopt(&old, &new).is_err());
-        assert_eq!(std::fs::read(old.session_db()).unwrap(), b"session");
-        std::fs::remove_file(root.join("blocked")).unwrap();
-        new.adopt(&old, &new).unwrap();
-        assert_eq!(std::fs::read(new.session_db()).unwrap(), b"session");
-        std::fs::remove_dir_all(root).unwrap();
+    fn default_paths_have_a_preview_namespace() {
+        let dirs = AppDirs::platform();
+        for dir in [&dirs.config, &dirs.state, &dirs.cache, &dirs.runtime] {
+            assert!(
+                dir.components().any(|component| {
+                    component.as_os_str() == "whats-rs-preview"
+                        || component.as_os_str() == "dev.whats-rs.whats-rs-preview"
+                }),
+                "{} is outside the preview namespace",
+                dir.display()
+            );
+        }
     }
 
     #[test]
