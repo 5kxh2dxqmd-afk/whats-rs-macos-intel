@@ -1,8 +1,11 @@
 # Third-party notices
 
-whats-rs is released under the MIT License (see [`LICENSE`](LICENSE)). The
-standalone Windows executable redistributes the following third-party
-components:
+whats-rs is released under the MIT License (see [`LICENSE`](LICENSE)).
+
+## Shipped in the current standalone executable
+
+The current standalone Windows executable redistributes the following
+third-party components:
 
 | Component | Version | License | License text |
 |---|---|---|---|
@@ -33,3 +36,19 @@ recorded in `Cargo.lock` and can be listed with `cargo metadata` or
 
 If you redistribute a modified build, keep these notices and license texts with
 it.
+
+## Staged `desktop/` package — not in the current executable
+
+`desktop/` is a partial, source-only import of [ZapFast](https://github.com/crmne/zapfast), staged for reference and possible selective reuse (see [`UPSTREAM.md`](UPSTREAM.md)). It is not built, packaged, or wired into whats-rs. **None of the sources, sounds, fonts, icons, emoji data, or demo media listed below are part of the current standalone executable.** Keep this attribution, and the applicable license text, with any future build or redistribution that includes them.
+
+| Component | Where in this repository | License | License text |
+|---|---|---|---|
+| ZapFast sources (partial upstream import) | `desktop/` | MIT, Copyright (c) 2026 Carmine Paolino | [`desktop/LICENSE`](desktop/LICENSE) |
+| Notification sounds (`receive.wav`, `alert.wav`) and generator (`generate.py`) | `desktop/assets/sounds/` | MIT, Copyright (c) 2026 Parth Khandelwal — original whats-rs effects, not upstream ZapFast or Pidgin | [`LICENSE`](LICENSE) (root MIT) and [`desktop/assets/sounds/README.md`](desktop/assets/sounds/README.md) |
+| Unicode CLDR 49 emoji keywords (`keywords-en.tsv`) | `desktop/assets/emoji/` | Unicode License, version 3 | [`desktop/THIRD-PARTY-NOTICES.md`](desktop/THIRD-PARTY-NOTICES.md) (full text) |
+| Lucide icons and Feather-derived icons | `desktop/assets/icons/` | ISC (Lucide) and MIT (Feather-derived icons) | [`desktop/assets/icons/LICENSE.txt`](desktop/assets/icons/LICENSE.txt) |
+| Inter license notice | `desktop/assets/fonts/Inter-LICENSE.txt` | SIL Open Font License 1.1 | [`desktop/assets/fonts/Inter-LICENSE.txt`](desktop/assets/fonts/Inter-LICENSE.txt) |
+| Noto Color Emoji (`NotoColorEmoji.ttf`) | `desktop/assets/fonts/` | SIL Open Font License 1.1 | [`desktop/assets/fonts/NotoColorEmoji-LICENSE.txt`](desktop/assets/fonts/NotoColorEmoji-LICENSE.txt) |
+| Demo media and fixtures | `desktop/assets/demo/` | CC0 1.0 / public domain; Spotifast logo MIT | [`desktop/assets/demo/SOURCES.md`](desktop/assets/demo/SOURCES.md) (per-file sources and changes) |
+
+Historical attribution: upstream ZapFast snapshot `3e8b8629f231a0fcf161ad3fec517b315b9c02c4` previously shipped Pidgin 2.14.14 `receive.wav` and `alert.wav` under GPLv2. Those files have been replaced by the original whats-rs effects above. The historical notice and full GPLv2 text are kept in [`desktop/THIRD-PARTY-NOTICES.md`](desktop/THIRD-PARTY-NOTICES.md#pidgin-notification-sounds-historical) and at the [pinned upstream commit](https://github.com/crmne/zapfast/blob/3e8b8629f231a0fcf161ad3fec517b315b9c02c4/THIRD-PARTY-NOTICES.md#pidgin-notification-sounds). No Pidgin/GPLv2 sounds remain in the tree; do not reuse the old Pidgin WAVs in a whats-rs build. The CLDR keywords and other desktop asset notices keep their own terms as described in [`desktop/assets/emoji/README.md`](desktop/assets/emoji/README.md) and the license files above. Per `desktop/assets/demo/SOURCES.md`, demo media is compiled only with ZapFast's `demo` feature; it is still present in this source tree. Desktop Rust crate dependencies are recorded in `desktop/Cargo.lock` but are not individually inventoried here; audit them before building or distributing the desktop crate.

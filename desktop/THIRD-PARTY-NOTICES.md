@@ -1,11 +1,14 @@
 # Third-party notices
 
-## Pidgin notification sounds
+## Pidgin notification sounds (historical)
 
-`assets/sounds/receive.wav` and `assets/sounds/alert.wav`, built into ZapFast,
-are Pidgin's message sounds from the Pidgin 2.14.14 source release
-(<https://pidgin.im>), unmodified, distributed under the GNU General Public
-License, version 2:
+Older ZapFast versions shipped `assets/sounds/receive.wav` and
+`assets/sounds/alert.wav` unmodified from `share/sounds/` in the Pidgin 2.14.14
+source release (<https://pidgin.im>). Pidgin distributed those sounds under
+the GNU General Public License, version 2, reproduced below for historical
+reference. The current files at those paths are
+[original synthesized whats-rs effects](assets/sounds/README.md), licensed
+under the project's root [MIT License](../LICENSE).
 
 ```text
 		    GNU GENERAL PUBLIC LICENSE

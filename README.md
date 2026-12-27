@@ -127,6 +127,10 @@ The live check requests a QR code without pairing. The release check compares th
 The [Windows workflow](.github/workflows/windows.yml) builds and tests version tags. Stable `v*` tags trigger publication after those checks pass. Release candidates (`-rc.*`) are published as prereleases with reviewed notes.
 </details>
 
+### Staged upstream sources (`desktop/`)
+
+`desktop/` is a partial, source-only import of [ZapFast](https://github.com/crmne/zapfast) at commit `3e8b862`, excluded from the Cargo workspace and not built, packaged, or wired into the app or CI. The supported client is unchanged: the iced UI and Rust engine in `crates/dak` with the Baileys bridge in `bridge/`. See [UPSTREAM.md](UPSTREAM.md) for provenance, attribution and notices, the partial-import audit, and the refresh procedure.
+
 ## Contribute
 
 New here? Pick a [good first issue](https://github.com/parthkhxndelwal/whats-rs/labels/good%20first%20issue) or browse the [feature backlog](https://github.com/parthkhxndelwal/whats-rs/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22whatsapp-web-parity%22). The [contributor guide](CONTRIBUTING.md) maps the code and test commands. For vulnerabilities, use [private security reporting](SECURITY.md).
@@ -154,3 +158,5 @@ The connection to WhatsApp is made by [Baileys](https://github.com/WhiskeySocket
 [MIT](LICENSE) © 2026 Parth Khandelwal · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Roboto](crates/dak/assets/fonts/OFL.txt)
 
 The MIT License covers this project's code. It grants no rights to the names, trademarks or artwork of others.
+
+Staged `desktop/` sources are not part of the current executable. They are a partial import of [ZapFast](https://github.com/crmne/zapfast), MIT © 2026 Carmine Paolino ([`desktop/LICENSE`](desktop/LICENSE)); imported assets keep their own licenses (Unicode CLDR emoji keywords, Lucide/Feather icons, Inter and Noto Color Emoji fonts, demo media). The notification sounds under `desktop/assets/sounds` are original whats-rs effects under the root [MIT License](LICENSE), not Pidgin files; historical Pidgin attribution is retained in the notices. See [Third-party notices](THIRD_PARTY_NOTICES.md) and [UPSTREAM.md](UPSTREAM.md).
