@@ -1536,14 +1536,35 @@ impl Archive {
             "SELECT {CHAT_COLUMNS} {CHAT_JOIN} ORDER BY c.last_activity DESC"
         ))?;
         let rows = statement.query_map([], chat_from_row)?;
-        rows.collect()
+        let mut chats = rows.collect::<Result<Vec<_>>>()?;
+        // Read all assignments once on startup, even for large chat lists.
+        let mut labels = self.connection.prepare(
+            "SELECT a.chat, a.label FROM local_chat_labels a
+             JOIN local_labels l ON l.id = a.label
+             ORDER BY l.created_at, l.rowid",
+        )?;
+        let mut assignments = std::collections::HashMap::<String, Vec<String>>::new();
+        let mut rows = labels.query([])?;
+        while let Some(row) = rows.next()? {
+            assignments.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        for chat in &mut chats {
+            if let Some(ids) = assignments.remove(&chat.id) {
+                chat.labels = ids;
+            }
+        }
+        Ok(chats)
     }
 
     pub fn chat(&self, id: &str) -> Result<Option<Chat>> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT {CHAT_COLUMNS} {CHAT_JOIN} WHERE c.id = ?1"
         ))?;
-        statement.query_row(params![id], chat_from_row).optional()
+        let mut chat = statement.query_row(params![id], chat_from_row).optional()?;
+        if let Some(row) = &mut chat {
+            row.labels = self.chat_labels(id)?;
+        }
+        Ok(chat)
     }
 
     pub fn bump_unread(&self, id: &str) -> Result<()> {

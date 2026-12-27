@@ -10107,7 +10107,16 @@ impl Worker {
                 let locale = self.locale;
 
                 tokio::task::spawn_blocking(move || {
-                    let results = search_gifs(locale, &query, &key, &dir, offset);
+                    let results = if key.trim().is_empty() {
+                        search_gifs(locale, &query, &key, &dir, offset)
+                    } else {
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|error| GifError {
+                                message: error.to_string(),
+                                bad_key: false,
+                            })
+                            .and_then(|()| search_gifs(locale, &query, &key, &dir, offset))
+                    };
                     let _ = commands.send(Command::GifResults {
                         query,
                         offset,
@@ -17116,7 +17125,7 @@ type GifResult = (Gif, Option<String>, Option<(String, &'static str)>);
 
 /// Searches GIPHY and downloads result stills. Animated previews are fetched
 /// when their tiles first show. Empty queries list trending GIFs.
-fn search_gifs(
+pub(super) fn search_gifs(
     locale: crate::i18n::Locale,
     query: &str,
     key: &str,
@@ -17127,12 +17136,13 @@ fn search_gifs(
         message,
         bad_key: false,
     };
-    if key.is_empty() {
+    if key.trim().is_empty() {
         return Err(GifError {
             message: crate::i18n::gettext(locale, "GIF search needs a GIPHY API key.").into_owned(),
             bad_key: true,
         });
     }
+    let key = percent_encode(key.trim());
     let url = if query.trim().is_empty() {
         format!(
             "https://api.giphy.com/v1/gifs/trending?api_key={key}&limit=24&offset={offset}&rating=pg-13"
@@ -17143,19 +17153,26 @@ fn search_gifs(
             percent_encode(query.trim())
         )
     };
+    let failure = |reason: &str| {
+        plain(
+            crate::i18n::gettext(locale, "GIPHY request failed: {error}").replace("{error}", reason),
+        )
+    };
     let body = match crate::proxy::agent()
         .get(&url)
         .config()
         .timeout_global(Some(GIF_TIMEOUT))
+        .max_redirects(0)
         .build()
         .call()
     {
-        Ok(mut response) => response.body_mut().read_to_string().map_err(|error| {
-            plain(
-                crate::i18n::gettext(locale, "GIPHY request failed: {error}")
-                    .replace("{error}", &error.to_string()),
-            )
-        })?,
+        Ok(mut response) if response.status().is_success() => response
+            .body_mut()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|_| failure("unreadable or oversized response"))?,
+        Ok(response) => return Err(failure(&response.status().as_u16().to_string())),
         // Treat 401 and 403 as API-key failures for the picker.
         Err(ureq::Error::StatusCode(code @ (401 | 403))) => {
             return Err(GifError {
@@ -17164,42 +17181,46 @@ fn search_gifs(
                 bad_key: true,
             });
         }
-        Err(error) => {
-            return Err(plain(
-                crate::i18n::gettext(locale, "GIPHY request failed: {error}")
-                    .replace("{error}", &error.to_string()),
-            ));
-        }
+        Err(ureq::Error::StatusCode(code)) => return Err(failure(&code.to_string())),
+        // Errors may contain the request URI and its API key.
+        Err(_) => return Err(failure("could not connect")),
     };
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
+    let json: serde_json::Value = serde_json::from_slice(&body).map_err(|error| {
         plain(
             crate::i18n::gettext(locale, "Invalid GIPHY response: {error}")
                 .replace("{error}", &error.to_string()),
         )
     })?;
-    if let Some(message) = json["meta"]["msg"].as_str()
-        && let Some(status) = json["meta"]["status"]
-            .as_u64()
-            .filter(|status| *status >= 400)
+    if let Some(status) = json["meta"]["status"]
+        .as_u64()
+        .filter(|status| *status >= 400)
     {
         return Err(GifError {
-            message: crate::i18n::gettext(locale, "GIPHY: {message}").replace("{message}", message),
+            message: failure(&status.to_string()).message,
             bad_key: status == 401 || status == 403,
         });
     }
     let data = json["data"]
         .as_array()
         .ok_or_else(|| plain("GIPHY response contained no results".to_owned()))?;
-    std::fs::create_dir_all(dir).map_err(|error| plain(error.to_string()))?;
     let mut gifs: Vec<GifResult> = data
         .iter()
+        .take(24)
         .filter_map(|item| {
-            let id = item["id"].as_str()?.to_owned();
+            let id = item["id"]
+                .as_str()
+                .filter(|id| safe_giphy_id(id))?
+                .to_owned();
             let images = &item["images"];
             let pick = |names: &[&str], field: &str| {
                 names
                     .iter()
-                    .find_map(|name| images[*name][field].as_str().map(str::to_owned))
+                    .find_map(|name| {
+                        images[*name][field]
+                            .as_str()
+                            .filter(|url| giphy_media_uri(url).is_some())
+                            .map(str::to_owned)
+                    })
             };
             let mp4 = pick(&["fixed_width", "downsized_small", "original"], "mp4")?;
             let still = pick(
@@ -17211,7 +17232,9 @@ fn search_gifs(
                 "url",
             );
             // A small WebP preview decodes in-process; an MP4 is the fallback.
-            let animated = gif_rendition(images);
+            let animated = gif_rendition(images)
+                .filter(|(url, _)| giphy_media_uri(url).is_some())
+                .or_else(|| Some((mp4.clone(), "mp4")));
             let animated_source = animated
                 .as_ref()
                 .map(|(url, extension)| (url.clone(), (*extension).to_owned()));
@@ -17239,18 +17262,16 @@ fn search_gifs(
     std::thread::scope(|scope| {
         for (gif, still, animated) in &mut gifs {
             let still_path = still.as_ref().map(|_| gif_path(dir, &gif.id, "jpg"));
-            let animated_path = animated
-                .as_ref()
-                .map(|(_, extension)| gif_path(dir, &gif.id, extension));
             if let Some(path) = &still_path
-                && path.exists()
+                && valid_gif_cache(path, "jpg")
             {
                 gif.still = Some(path.clone());
             }
-            if let Some(path) = &animated_path
-                && path.exists()
-            {
-                gif.animated = Some(path.clone());
+            if let Some((_, extension)) = animated.as_ref() {
+                let path = gif_path(dir, &gif.id, extension);
+                if valid_gif_cache(&path, extension) {
+                    gif.animated = Some(path);
+                }
             }
             if still.is_none() || gif.still.is_some() {
                 continue;
@@ -17278,8 +17299,24 @@ fn search_gifs(
 }
 
 /// Where one GIF result's rendition lives in the search cache.
-fn gif_path(dir: &Path, id: &str, extension: &str) -> PathBuf {
+pub(super) fn gif_path(dir: &Path, id: &str, extension: &str) -> PathBuf {
     dir.join(format!("{}.{}", sanitize(id), safe_extension(extension)))
+}
+
+pub(super) fn safe_giphy_id(id: &str) -> bool {
+    if !(1..=128).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return false;
+    }
+    let device = id.to_ascii_uppercase();
+    !matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !matches!(
+            device.as_bytes(),
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+        )
 }
 
 /// The animated rendition for a result tile: a small WebP, else an MP4.
@@ -17295,23 +17332,121 @@ fn gif_rendition(images: &serde_json::Value) -> Option<(String, &'static str)> {
 }
 
 /// Downloads one GIF thumbnail, returning its path once written.
-fn fetch_gif(url: &str, path: &Path) -> Option<PathBuf> {
-    let bytes = crate::proxy::agent()
-        .get(url)
+pub(super) fn fetch_gif(url: &str, path: &Path) -> Option<PathBuf> {
+    let extension = path.extension()?.to_str()?;
+    let bytes = download_giphy(url, gif_cache_limit(extension)?)?;
+    if !gif_signature(&bytes, extension) {
+        return None;
+    }
+    store_gif(path, &bytes).filter(|path| valid_gif_cache(path, extension))
+}
+
+/// Downloads the picker selection for upload through the usual media pipeline.
+pub(super) fn download_giphy_mp4(url: &str) -> Option<Vec<u8>> {
+    let bytes = download_giphy(url, GIF_MP4_LIMIT)?;
+    gif_signature(&bytes, "mp4").then_some(bytes)
+}
+
+pub(super) const GIF_MP4_LIMIT: u64 = 8 * 1024 * 1024;
+
+pub(super) fn giphy_media_uri(url: &str) -> Option<ureq::http::Uri> {
+    if url.len() > 4096 {
+        return None;
+    }
+    let uri: ureq::http::Uri = url.parse().ok()?;
+    let authority = uri.authority()?;
+    if uri.scheme_str() != Some("https") || authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host().to_ascii_lowercase();
+    let full_authority = authority.as_str().to_ascii_lowercase();
+    if full_authority != host && full_authority.strip_suffix(":443") != Some(host.as_str()) {
+        return None;
+    }
+    let subdomain = host.strip_suffix(".giphy.com")?;
+    (matches!(subdomain, "media" | "i")
+        || matches!(
+            subdomain.as_bytes(),
+            [b'm', b'e', b'd', b'i', b'a', b'0'..=b'9']
+        ))
+    .then_some(uri)
+}
+
+fn download_giphy(url: &str, limit: u64) -> Option<Vec<u8>> {
+    let uri = giphy_media_uri(url)?;
+    let mut response = crate::proxy::agent()
+        .get(uri)
         .config()
         .timeout_global(Some(GIF_TIMEOUT))
+        .max_redirects(0)
         .build()
         .call()
-        .and_then(|mut response| response.body_mut().read_to_vec())
         .ok()?;
-    store_gif(path, &bytes)
+    if !response.status().is_success() {
+        return None;
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .ok()
+}
+
+fn gif_cache_limit(extension: &str) -> Option<u64> {
+    match extension {
+        "jpg" => Some(1024 * 1024),
+        "webp" | "mp4" => Some(GIF_MP4_LIMIT),
+        _ => None,
+    }
+}
+
+fn gif_signature(bytes: &[u8], extension: &str) -> bool {
+    let webp = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP");
+    match extension {
+        "jpg" => {
+            webp || bytes.starts_with(b"\xff\xd8\xff")
+                || bytes.starts_with(b"GIF8")
+                || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        }
+        "webp" => webp,
+        "mp4" => bytes.get(4..8) == Some(b"ftyp"),
+        _ => false,
+    }
+}
+
+pub(super) fn valid_gif_cache(path: &Path, extension: &str) -> bool {
+    use std::io::Read;
+    let Some(limit) = gif_cache_limit(extension) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    if !meta.is_file() || meta.len() > limit {
+        return false;
+    }
+    let mut header = [0; 12];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && gif_signature(&header, extension)
 }
 
 /// Stores a downloaded GIF thumbnail only after all of its bytes are on disk.
-fn store_gif(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
-    let temporary = temporary_attachment_path(path);
+pub(super) fn store_gif(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let (temporary, mut file) = temporary_attachment_file(path).ok()?;
     let _staged = Staged(temporary.clone());
-    std::fs::write(&temporary, bytes).ok()?;
+    let written = file.write_all(bytes);
+    drop(file);
+    written.ok()?;
     // Windows does not replace an existing destination during rename. A file
     // already at the cache path came from another completed fetch.
     if std::fs::rename(&temporary, path).is_err() && !path.is_file() {

@@ -1,5 +1,18 @@
 //! Supervises one bridge process per desktop account.
 
+mod actions;
+mod calling;
+mod chats;
+mod contacts;
+mod extended;
+mod groups;
+mod incoming;
+mod local;
+mod media;
+mod profile;
+mod statuses;
+mod utilities;
+
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -78,18 +91,49 @@ struct Bridge {
 }
 
 enum Request {
+    Contacts(Box<contacts::Pending>),
+    Extended(Box<extended::Pending>),
+    Groups(Box<groups::Pending>),
+    Statuses(Box<statuses::Pending>),
+    Actions(Box<actions::Pending>),
+    Calling(Box<calling::Pending>),
+    Chats(Box<chats::Pending>),
+    Media(Box<media::Pending>),
+    Profile(Box<profile::Pending>),
     Hello,
     Connect,
     Ack,
     Pair(String),
-    Send(Value),
+    Send(Value, Option<ReplyTarget>),
     Logout { remove: bool },
     Quiet,
 }
 
 impl Bridge {
+    // A delayed RPC from the old account must never mutate the next archive.
+    fn forget_account_requests(&mut self) {
+        self.pending.retain(|_, (request, _)| {
+            matches!(
+                request,
+                Request::Hello | Request::Ack | Request::Connect | Request::Logout { .. }
+            )
+        });
+    }
+
     fn spawn(config: &Config) -> io::Result<Self> {
         let mut process = Process::new(&config.node);
+        // Resolve bundled tools beside the desktop executable, independently
+        // of the working directory used by Explorer or the login item.
+        #[cfg(windows)]
+        if let Some(root) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned)) {
+            let media = root.join("media");
+            for (key, file) in [("FFMPEG_PATH", "ffmpeg.exe"), ("FFPLAY_PATH", "ffplay.exe")] {
+                let tool = media.join(file);
+                if tool.is_file() {
+                    process.env(key, tool);
+                }
+            }
+        }
         process
             .arg("--no-warnings")
             .arg(&config.script)
@@ -213,6 +257,7 @@ pub(super) async fn run(
         match opened {
             Ok(archive) => {
                 let mut worker = Worker::new(&ui, archive, locale);
+                worker.dirs = Some(bridge_dirs.clone());
                 let result = worker.run(&config, &mut commands).await;
                 locale = worker.locale;
                 match result {
@@ -272,6 +317,13 @@ pub(super) async fn run(
 }
 
 struct Worker<'a> {
+    deferred: Option<mpsc::UnboundedSender<Command>>,
+    deferred_rx: UnboundedReceiver<Command>,
+    dirs: Option<AccountDirs>,
+    local: local::State,
+    calling: calling::State,
+    extended: extended::State,
+    statuses: statuses::State,
     ui: &'a Ui,
     archive: Archive,
     locale: Locale,
@@ -286,6 +338,13 @@ struct Worker<'a> {
 impl<'a> Worker<'a> {
     fn new(ui: &'a Ui, archive: Archive, locale: Locale) -> Self {
         Self {
+            deferred: None,
+            deferred_rx: mpsc::unbounded_channel().1,
+            dirs: None,
+            local: local::State::default(),
+            calling: calling::State::default(),
+            extended: extended::State::default(),
+            statuses: statuses::State::default(),
             ui,
             archive,
             locale,
@@ -300,10 +359,21 @@ impl<'a> Worker<'a> {
 
     fn link(&mut self, link: LinkStatus) {
         if self.link != link {
+            // Never carry a delayed send across a logout or reconnection.
+            if link.is_connected() {
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.deferred = Some(tx);
+                self.deferred_rx = rx;
+            } else {
+                self.deferred = None;
+                self.deferred_rx.close();
+            }
             if matches!(
                 link,
                 LinkStatus::Disconnected { .. } | LinkStatus::LoggedOut
             ) {
+                calling::reset(self);
+                extended::reset(self);
                 self.ui.emit(Event::Syncing(false));
             }
             self.ui.link(link.clone());
@@ -319,6 +389,8 @@ impl<'a> Worker<'a> {
         self.ui.emit(Event::Chats(self.archive.chats()?));
         self.ui.emit(Event::Contacts(self.archive.contacts()?));
         self.ui.emit(Event::Drafts(self.archive.drafts()?));
+        contacts::emit_labels(self)?;
+        statuses::publish(self)?;
         let mut backoff = Duration::from_secs(1);
         loop {
             self.link(LinkStatus::Connecting);
@@ -342,6 +414,10 @@ impl<'a> Worker<'a> {
                     _ => Ok(()),
                 };
                 bridge.stop().await;
+                self.deferred = None;
+                self.deferred_rx.close();
+                calling::reset(self);
+                extended::reset(self);
                 sends?;
                 (
                     if remove_pending {
@@ -415,6 +491,8 @@ impl<'a> Worker<'a> {
         let mut before_hello = Some(Vec::new());
         let mut tick = interval(Duration::from_secs(1));
         let mut heartbeat = Instant::now() + Duration::from_secs(20);
+        let (pictures, mut selected) = mpsc::unbounded_channel();
+        let mut picking = false;
         loop {
             let action = tokio::select! {
                 line = bridge.lines.next_line() => {
@@ -434,6 +512,29 @@ impl<'a> Worker<'a> {
                                 bridge.ask("connect", json!({}), Request::Connect);
                                 Action::Continue
                             }
+                            Some(Request::Chats(pending)) => {
+                                let next = pending.follow_up(&value);
+                                chats::response(self, *pending, &value)?;
+                                if let Some(command) = next {
+                                    self.command(command, Some(bridge))?
+                                } else {
+                                    Action::Continue
+                                }
+                            }
+                            Some(Request::Profile(mut pending)) => {
+                                let next = profile::group_picture(&mut pending, &value);
+                                profile::response(self, *pending, &value)?;
+                                if let Some(command) = next {
+                                    self.command(command, Some(bridge))?
+                                } else {
+                                    Action::Continue
+                                }
+                            }
+                            Some(Request::Statuses(p)) => {
+                                statuses::response(self, *p, &value)?;
+                                statuses::pump(self, bridge)?;
+                                Action::Continue
+                            }
                             Some(request) => self.response(request, &value)?,
                             None => Action::Continue,
                         }
@@ -448,7 +549,58 @@ impl<'a> Worker<'a> {
                         Action::Continue
                     }
                 }
+                Some(command) = self.deferred_rx.recv(), if self.deferred.is_some() => {
+                    self.command(command, Some(bridge))?
+                }
+                Some((owner, group, result)) = selected.recv() => {
+                    picking = false;
+                    if self.link.is_connected() && self.me == owner {
+                        match result {
+                            Some(Ok(jpeg)) => {
+                                let command = match group {
+                                    Some(chat) => Command::SetGroupPicture { chat, jpeg: Some(jpeg) },
+                                    None => Command::SetProfilePicture(jpeg),
+                                };
+                                self.command(command, Some(bridge))?
+                            }
+                            Some(Err(error)) => {
+                                self.ui.emit(Event::Error(error));
+                                Action::Continue
+                            }
+                            None => Action::Continue,
+                        }
+                    } else {
+                        Action::Continue
+                    }
+                }
                 command = commands.recv() => match command {
+                    Some(cmd @ (Command::PickProfilePicture | Command::PickGroupPicture(_))) if self.link.is_connected() && self.me.is_some() => {
+                        if !picking {
+                            let group = match cmd {
+                                Command::PickGroupPicture(chat) => {
+                                    if !groups::may_pick_picture(self, &chat)? {
+                                        self.ui.unavailable(self.locale);
+                                        continue;
+                                    }
+                                    Some(chat)
+                                }
+                                _ => None,
+                            };
+                            picking = true;
+                            let sender = pictures.clone();
+                            let owner = self.me.clone();
+                            let locale = self.locale;
+                            tokio::task::spawn_blocking(move || {
+                                let result = if group.is_some() {
+                                    groups::pick_picture(locale)
+                                } else {
+                                    profile::pick_profile_picture(locale)
+                                };
+                                let _ = sender.send((owner, group, result));
+                            });
+                        }
+                        Action::Continue
+                    }
                     None | Some(Command::Shutdown) => Action::Stop,
                     Some(Command::Unlink) if before_hello.is_some() => {
                         self.ui.emit(Event::Error(gettext(
@@ -460,6 +612,7 @@ impl<'a> Worker<'a> {
                     Some(command) => self.command(command, before_hello.is_none().then_some(&mut *bridge))?,
                 },
                 _ = tick.tick() => {
+                    extended::tick(self);
                     let now = Instant::now();
                     if bridge.writer_task.is_finished() || bridge.pending.values().any(|(_, deadline)| *deadline <= now) {
                         Action::Retry
@@ -475,6 +628,7 @@ impl<'a> Worker<'a> {
             if !matches!(action, Action::Continue) {
                 return Ok(action);
             }
+            calling::flush(self, bridge);
         }
     }
 
@@ -500,11 +654,22 @@ impl<'a> Worker<'a> {
         let sequence = value["seq"].as_u64();
         if let Some(seq) = sequence {
             if seq > self.sequence {
+                let cleanup = media::before_event(self, &value)?;
                 self.archive.begin_batch()?;
-                let events = persist(&self.archive, &value)?;
+                let events = if statuses::is_event(&value) {
+                    statuses::event(self, &value)?;
+                    Vec::new()
+                } else {
+                    persist(&self.archive, &value)?
+                };
                 self.archive.set_meta(SEQUENCE_KEY, &seq.to_string())?;
                 self.archive.end_batch()?;
                 self.sequence = seq;
+                media::after_commit(self, cleanup);
+                if statuses::is_event(&value) {
+                    statuses::publish(self)?;
+                    statuses::pump(self, bridge)?;
+                }
                 for event in events {
                     self.ui.emit(event);
                 }
@@ -512,7 +677,14 @@ impl<'a> Worker<'a> {
             bridge.ask("ack", json!({ "seq": seq }), Request::Ack);
             return Ok(());
         }
+        if statuses::is_event(&value) {
+            return statuses::event(self, &value);
+        }
         match value["event"].as_str() {
+            Some("historyPage") => extended::event(self, &value),
+            Some(name) if name.starts_with("call") => calling::event(self, &value),
+            Some("photoChanged") => profile::photo_changed(self, bridge, &value),
+            Some("groupChanged") => groups::event(self, bridge, &value)?,
             Some("connection") => match value["state"].as_str() {
                 Some("connecting") => self.link(LinkStatus::Connecting),
                 Some("pairing") => {
@@ -532,18 +704,18 @@ impl<'a> Worker<'a> {
                 }
                 Some("open") => {
                     if let Some(id) = string(&value["user"]["id"]) {
+                        if self.me.as_ref().is_some_and(|previous| previous != &id) {
+                            bridge.forget_account_requests();
+                        }
                         self.set_account(&id)?;
-                        self.me = Some(id.clone());
-                        self.ui.emit(Event::Me {
-                            id,
-                            lid: None,
-                            name: string(&value["user"]["name"]),
-                            about: None,
-                        });
+                        self.me = Some(id);
+                        profile::connected(self, bridge, value["user"]["name"].as_str())?;
                     }
                     self.link(LinkStatus::Connected);
+                    statuses::pump(self, bridge)?;
                     bridge.ask("presence", json!({ "online": self.online }), Request::Quiet);
                     if let Some(chat) = &self.watched_chat {
+                        groups::refresh(self, bridge, chat)?;
                         bridge.ask("watch", json!({ "chats": [chat] }), Request::Quiet);
                     }
                 }
@@ -559,9 +731,7 @@ impl<'a> Worker<'a> {
                     });
                 }
                 Some("unlinked") => {
-                    bridge.pending.retain(|_, (request, _)| {
-                        !matches!(request, Request::Send(_) | Request::Pair(_))
-                    });
+                    bridge.forget_account_requests();
                     self.logged_out()?;
                 }
                 _ => {}
@@ -595,6 +765,9 @@ impl<'a> Worker<'a> {
     }
 
     fn logged_out(&mut self) -> crate::archive::Result<()> {
+        self.local.reset_export();
+        self.extended = extended::State::default();
+        self.statuses = statuses::State::default();
         self.me = None;
         self.clear_watched_typing();
         self.watched_chat = None;
@@ -604,6 +777,7 @@ impl<'a> Worker<'a> {
         // The running bridge retains the store id and its sequence counter
         // when logout empties its outbox.
         self.archive.end_batch()?;
+        media::reset(self);
         self.link(LinkStatus::LoggedOut);
         Ok(())
     }
@@ -611,6 +785,15 @@ impl<'a> Worker<'a> {
     fn response(&mut self, request: Request, value: &Value) -> crate::archive::Result<Action> {
         let ok = value.get("ok");
         match request {
+            Request::Contacts(p) => contacts::response(self, *p, value)?,
+            Request::Extended(p) => extended::response(self, *p, value)?,
+            Request::Groups(p) => groups::response(self, *p, value)?,
+            Request::Statuses(p) => statuses::response(self, *p, value)?,
+            Request::Actions(p) => actions::response(self, *p, value)?,
+            Request::Calling(p) => calling::response(self, *p, value)?,
+            Request::Chats(p) => chats::response(self, *p, value)?,
+            Request::Media(p) => media::response(self, *p, value)?,
+            Request::Profile(p) => profile::response(self, *p, value)?,
             Request::Ack | Request::Connect if ok.is_none() => return Ok(Action::Retry),
             Request::Pair(phone) if !self.link.is_connected() => {
                 if let Some(code) = ok.and_then(|value| string(&value["code"])) {
@@ -633,7 +816,15 @@ impl<'a> Worker<'a> {
                     ));
                 }
             }
-            Request::Send(mut message) if !matches!(self.link, LinkStatus::LoggedOut) => {
+            Request::Send(mut message, quoting) if !matches!(self.link, LinkStatus::LoggedOut) => {
+                if quoting.is_some() && value["error"] == "quote not found" {
+                    if let (Some(chat), Some(text)) =
+                        (string(&message["chat"]), string(&message["text"]))
+                    {
+                        self.refuse_text(chat, text, quoting, Refusal::QuoteUnavailable);
+                        return Ok(Action::Continue);
+                    }
+                }
                 if let Some(timestamp) = ok
                     .and_then(|value| value["ts"].as_i64())
                     .filter(|ts| *ts > 0)
@@ -661,8 +852,22 @@ impl<'a> Worker<'a> {
     fn finish_interrupted_sends(&mut self, bridge: &mut Bridge) -> crate::archive::Result<()> {
         if !matches!(self.link, LinkStatus::LoggedOut) {
             for (_, (request, _)) in bridge.pending.drain() {
-                if let Request::Send(message) = request {
-                    self.finish_send(message, false)?;
+                match request {
+                    Request::Send(message, _) => self.finish_send(message, false)?,
+                    Request::Contacts(_)
+                    | Request::Extended(_)
+                    | Request::Groups(_)
+                    | Request::Statuses(_)
+                    | Request::Actions(_)
+                    | Request::Calling(_)
+                    | Request::Chats(_)
+                    | Request::Media(_)
+                    | Request::Profile(_) => {
+                        // A lost response cannot establish success. Never retry a mutation
+                        // blindly; let the feature unwind its own pending UI state.
+                        self.response(request, &json!({"error":"interrupted"}))?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -715,8 +920,66 @@ impl<'a> Worker<'a> {
     fn command(
         &mut self,
         command: Command,
-        bridge: Option<&mut Bridge>,
+        mut bridge: Option<&mut Bridge>,
     ) -> crate::archive::Result<Action> {
+        if matches!(command, Command::PickNewGroupPicture)
+            && let Some(dirs) = &self.dirs
+        {
+            let cache = dirs.media_cache_dir();
+            let locale = self.locale;
+            let ui = Ui {
+                events: self.ui.events.clone(),
+                waker: self.ui.waker.clone(),
+            };
+            tokio::task::spawn_blocking(move || {
+                if let Some(result) = groups::pick_new_picture(locale, &cache) {
+                    ui.emit(Event::NewGroupPicture(result));
+                }
+            });
+            return Ok(Action::Continue);
+        }
+        let Some(command) = local::command(self, command)? else {
+            return Ok(Action::Continue);
+        };
+        let Some(command) = calling::local_command(self, command)? else {
+            return Ok(Action::Continue);
+        };
+        let Some(command) = contacts::local_command(self, command)? else {
+            return Ok(Action::Continue);
+        };
+        let Some(command) = utilities::command(self, command)? else {
+            return Ok(Action::Continue);
+        };
+        let Some(command) = statuses::local(self, command)? else {
+            return Ok(Action::Continue);
+        };
+        let command = if self.link.is_connected()
+            && let Some(b) = bridge.as_deref_mut()
+        {
+            let mut next = Some(command);
+            for handle in [
+                actions::command,
+                chats::command,
+                media::command,
+                profile::command,
+                calling::command,
+                extended::command,
+                groups::command,
+                contacts::command,
+                statuses::command,
+            ] {
+                let Some(cmd) = next else {
+                    return Ok(Action::Continue);
+                };
+                next = handle(self, b, cmd)?;
+            }
+            let Some(cmd) = next else {
+                return Ok(Action::Continue);
+            };
+            cmd
+        } else {
+            command
+        };
         match command {
             Command::Shutdown => return Ok(Action::Stop),
             Command::SetLocale(locale) => self.locale = locale,
@@ -794,7 +1057,7 @@ impl<'a> Worker<'a> {
                             "text": row.content.summary() })),
                         "mentions": mentions.iter().filter_map(|id| id.split_once('@').map(|(user, _)| json!({ "id": id, "user": user }))).collect::<Vec<_>>(),
                     });
-                    bridge.ask("send", json!({ "chat": chat, "id": id, "text": text, "quote": quote, "mentions": mentions, "fresh": fresh }), Request::Send(fallback));
+                    bridge.ask("send", json!({ "chat": chat, "id": id, "text": text, "quote": quote, "mentions": mentions, "fresh": fresh }), Request::Send(fallback, quoting));
                 } else {
                     self.refuse_text(chat, text, quoting, Refusal::Offline);
                 }
@@ -804,6 +1067,7 @@ impl<'a> Worker<'a> {
                     self.clear_watched_typing();
                     self.watched_chat = Some(chat.clone());
                     if let Some(bridge) = bridge.filter(|_| self.link.is_connected()) {
+                        groups::refresh(self, bridge, &chat)?;
                         bridge.ask("watch", json!({ "chats": [chat] }), Request::Quiet);
                     }
                 }
@@ -1518,8 +1782,24 @@ fn message_id() -> String {
 }
 
 fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event>> {
+    if value["event"] == "contacts" {
+        return contacts::persist(archive, value);
+    }
+    if let Some(events) = extended::persist(archive, value)? {
+        return Ok(events);
+    }
+    if !matches!(value["event"].as_str(), Some("blocklist" | "chats"))
+        && let Some(events) = incoming::persist(archive, value)?
+    {
+        return Ok(events);
+    }
     let mut output = Vec::new();
     let kind = value["event"].as_str();
+    if matches!(kind, Some("blocklist" | "chats"))
+        && let Some(event) = chats::persist_blocklist(archive, value)?
+    {
+        output.push(event);
+    }
     match kind {
         Some("status") => return persist_status(archive, value),
         Some("delete" | "mark")
@@ -1536,21 +1816,12 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
         }
         Some("chatGone") => {
             if let Some(chat) = value["chat"].as_str() {
-                archive.delete_chat(chat)?;
-                output.push(Event::ChatRemoved { chat: chat.into() });
+                output.extend(chats::persist_chat_gone(archive, chat)?);
             }
             return Ok(output);
         }
         Some("chatCleared") => {
-            if let Some(chat) = value["chat"].as_str() {
-                archive.clear_chat(chat)?;
-                output.push(Event::ChatCleared {
-                    chat: chat.into(),
-                    through: i64::MAX,
-                    delete_starred: true,
-                    kept_starred: false,
-                });
-            }
+            // Older bridges omit the boundary. Only apply explicit ID deletions.
             return Ok(output);
         }
         _ => {}
@@ -1589,8 +1860,13 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
                 let origin = value["origin"].as_str();
                 let mut incoming = Vec::new();
                 let mut stored = Vec::new();
-                for message in messages {
-                    let is_new = archive.message(&chat, &message.id)?.is_none();
+                for mut message in messages {
+                    let previous = archive.message(&chat, &message.id)?;
+                    let is_new = previous.is_none();
+                    if let Some(previous) = &previous {
+                        baileys_mapping::preserve_poll(&mut message, previous);
+                    }
+                    media::preserve_replayed_path(&mut message, previous.as_ref());
                     archive.insert_message(&message, None)?;
                     if message.from_me && ChatKind::from_id(&chat) == ChatKind::Direct {
                         archive.settle_direct(&chat, &message.id)?;
@@ -1701,6 +1977,9 @@ fn persist_chat(
         }
     }
     archive.upsert_chat(&chat)?;
+    if let Some(patch) = patch {
+        chats::persist_flags(archive, &chat, patch)?;
+    }
     if patch.is_some_and(|patch| patch.get("unread").is_some()) {
         archive.set_unread(&chat.id, chat.unread)?;
         archive.set_marked_unread(&chat.id, chat.marked_unread)?;
@@ -1849,6 +2128,28 @@ mod tests {
             received.try_recv().unwrap(),
             Event::Error(message) if message == "De verbindingsservice is niet beschikbaar. Maak opnieuw verbinding voordat je dit apparaat ontkoppelt."
         ));
+    }
+
+    #[test]
+    fn missing_bridge_quote_restores_original_reply_without_a_failed_duplicate() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        let target = ReplyTarget::from("missing");
+        let message = json!({"chat":CHAT, "id":"reply", "text":"draft"});
+        worker
+            .response(
+                Request::Send(message, Some(target.clone())),
+                &json!({"error":"quote not found"}),
+            )
+            .unwrap();
+        assert!(matches!(received.try_recv().unwrap(), Event::SendRefused {
+            quoting: Some(quote), unsent: Unsent::Text(text), reason: Refusal::QuoteUnavailable, ..
+        } if quote == target && text == "draft"));
+        assert!(worker.archive.message(CHAT, "reply").unwrap().is_none());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::Event;
 use crate::model::{
     Chat, ChatActivity, ChatKind, Contact, Content, Delivery, LastMessage, LinkPreview, Media,
-    MentionRef, Message, MessageReceipts, Quoted, Recipient,
+    MentionRef, Message, MessageReceipts, PollState, Quoted, Recipient,
 };
 
 const BRIDGE_MUTE_FOREVER: i64 = 9_007_199_254_740_991;
@@ -128,6 +128,7 @@ impl Mapping {
             let known = self.messages.entry(chat_id.clone()).or_default();
             let is_new = !known.contains_key(&message.id);
             if let Some(previous) = known.get(&message.id) {
+                preserve_poll(&mut message, previous);
                 message.status = advance(previous.status, message.status);
                 message.delivered_at = previous.delivered_at;
                 message.read_at = previous.read_at;
@@ -457,13 +458,16 @@ fn content(row: &Value, kind: &str, text: &str) -> Content {
         "location" => location(text).unwrap_or_else(|| unsupported(kind, text)),
         "contact" => Content::Contact {
             display_name: text.to_owned(),
-            vcard: String::new(),
+            vcard: row["vcard"].as_str().unwrap_or_default().to_owned(),
         },
-        "poll" => Content::Poll {
+        "poll" => poll_content(&row["poll"]).unwrap_or_else(|| Content::Poll {
             question: text.to_owned(),
             options: Vec::new(),
-            state: Default::default(),
-        },
+            state: PollState {
+                refresh_needed: true,
+                ..PollState::default()
+            },
+        }),
         "deleted" => Content::Revoked,
         "viewOnce" => Content::PhoneOnly {
             view_once: true,
@@ -480,18 +484,69 @@ fn content(row: &Value, kind: &str, text: &str) -> Content {
     }
 }
 
+pub(super) fn valid_coordinates(latitude: f64, longitude: f64) -> bool {
+    (-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude)
+}
+
 fn location(text: &str) -> Option<Content> {
     let (latitude, longitude) = text.split_once(',')?;
-    let latitude: f64 = latitude.trim().parse().ok()?;
-    let longitude: f64 = longitude.trim().parse().ok()?;
-    ((-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude)).then_some(
-        Content::Location {
-            latitude,
-            longitude,
-            name: None,
-            address: None,
+    let latitude = latitude.trim().parse().ok()?;
+    let longitude = longitude.trim().parse().ok()?;
+    valid_coordinates(latitude, longitude).then_some(Content::Location {
+        latitude,
+        longitude,
+        name: None,
+        address: None,
+    })
+}
+
+pub(super) fn poll_content(row: &Value) -> Option<Content> {
+    let question = nonempty(row, "question")?.to_owned();
+    let options = row["options"]
+        .as_array()?
+        .iter()
+        .map(|option| {
+            option
+                .as_str()
+                .filter(|option| !option.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !(2..=12).contains(&options.len())
+        || options.iter().collect::<BTreeSet<_>>().len() != options.len()
+    {
+        return None;
+    }
+    let selectable = usize::try_from(row["selectableCount"].as_u64()?).ok()?;
+    if selectable > options.len() {
+        return None;
+    }
+    let selectable = if selectable == 0 {
+        options.len()
+    } else {
+        selectable
+    };
+    Some(Content::Poll {
+        question,
+        state: PollState {
+            selectable,
+            counts: vec![0; options.len()],
+            can_vote: true,
+            refresh_needed: true,
+            ..PollState::default()
         },
-    )
+        options,
+    })
+}
+
+/// A poll's message echo contains only its creation; the tally is separate.
+pub(super) fn preserve_poll(message: &mut Message, previous: &Message) {
+    if matches!(message.content, Content::Poll { .. })
+        && let Content::Poll { options, state, .. } = &previous.content
+        && (!options.is_empty() || state.refresh_failed)
+    {
+        message.content = previous.content.clone();
+    }
 }
 
 fn unsupported(kind: &str, text: &str) -> Content {
@@ -815,5 +870,49 @@ mod tests {
         ));
         assert!(events(&json!({"event": "history", "progress": "unknown"})).is_empty());
         assert!(events(&json!({"event": "connection", "state": "open"})).is_empty());
+    }
+
+    #[test]
+    fn location_checks_coordinates_including_zero_and_boundary_values() {
+        assert!(
+            matches!(content(&Value::Null, "location", "0, -180"), Content::Location { latitude, longitude, .. }
+                if latitude == 0.0 && longitude == -180.0)
+        );
+        assert!(
+            matches!(content(&Value::Null, "location", " -32.5, 80"), Content::Location { latitude, longitude, .. }
+                if latitude == -32.5 && longitude == 80.0)
+        );
+        assert!(matches!(
+            content(&Value::Null, "location", "NaN, 80"),
+            Content::Unsupported { .. }
+        ));
+        assert!(matches!(
+            content(&Value::Null, "location", "91, 80"),
+            Content::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn replayed_poll_creation_keeps_the_separate_tally() {
+        let frame = json!({
+            "id": "poll", "chat": DIRECT, "fromMe": false, "ts": 20,
+            "kind": "poll", "text": "Pick one", "status": 2,
+        });
+        let mut replay = message(&frame).unwrap();
+        let mut previous = replay.clone();
+        previous.content = Content::Poll {
+            question: "Pick one".into(),
+            options: vec!["First".into(), "Second".into()],
+            state: PollState {
+                selectable: 1,
+                counts: vec![1, 0],
+                selected: vec![0],
+                voters: 1,
+                can_vote: true,
+                ..PollState::default()
+            },
+        };
+        preserve_poll(&mut replay, &previous);
+        assert_eq!(replay.content, previous.content);
     }
 }

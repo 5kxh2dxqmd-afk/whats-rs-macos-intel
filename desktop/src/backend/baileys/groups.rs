@@ -1,0 +1,895 @@
+//! Group operations. The bridge checks fresh membership and permissions;
+//! the desktop files metadata and confirmed changes in its archive.
+
+use super::*;
+use crate::group_admin::{Added, Failure, InviteLink, MemberChange, Permission, Refusal};
+use crate::model::{
+    GROUP_DESCRIPTION_LIMIT, GROUP_NAME_LIMIT, GroupSettings, InviteInfo, InviteTarget,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+
+const GROUP_PHOTO_MAX: usize = 1024 * 1024;
+
+pub(super) enum Pending {
+    Metadata { chat: String, rejoined: bool },
+    Edit { chat: String, edit: Edit },
+    Link { chat: String, reset: bool },
+    Preview(InviteTarget),
+    Join(InviteTarget),
+}
+
+pub(super) enum Edit {
+    Name(String),
+    Description(String),
+    Picture,
+    Permission(Permission, bool),
+    Add(Vec<String>),
+    Member(String, MemberChange),
+}
+
+impl Edit {
+    fn allowed(&self, row: &Chat, me: Option<&str>) -> bool {
+        match self {
+            Self::Name(_) | Self::Description(_) | Self::Picture => row.can_edit_info(),
+            Self::Permission(..) => row.can_manage_group(),
+            Self::Add(_) => row.can_add_members(),
+            Self::Member(id, _) => {
+                row.can_manage_group()
+                    && row.participants.contains(id)
+                    && Some(id.as_str()) != me
+                    && !row.is_group_creator(id)
+            }
+        }
+    }
+
+    fn params(&self, jpeg: Option<Vec<u8>>) -> Option<Value> {
+        Some(match self {
+            Self::Name(text) if !text.is_empty() && text.chars().count() <= GROUP_NAME_LIMIT => {
+                json!({ "kind": "subject", "text": text })
+            }
+            Self::Description(text) if text.chars().count() <= GROUP_DESCRIPTION_LIMIT => {
+                json!({ "kind": "description", "text": text })
+            }
+            Self::Picture if jpeg.as_deref().is_none_or(is_group_jpeg) => {
+                json!({ "kind": "picture", "jpeg": jpeg.map(|bytes| STANDARD.encode(bytes)) })
+            }
+            Self::Permission(permission, members) => {
+                let permission = match permission {
+                    Permission::EditInfo => "info",
+                    Permission::SendMessages => "messages",
+                    Permission::AddMembers => "add",
+                    Permission::ApproveMembers => "approval",
+                };
+                json!({ "kind": "permission", "permission": permission, "members": members })
+            }
+            Self::Add(people) if people.len() <= 1024 => {
+                json!({ "kind": "participants", "action": "add", "people": people })
+            }
+            Self::Member(member, change) if person_id(member) => {
+                json!({ "kind": "participants", "action": change.kind(), "people": [member] })
+            }
+            _ => return None,
+        })
+    }
+}
+
+pub(super) fn command(
+    w: &mut Worker<'_>,
+    bridge: &mut Bridge,
+    cmd: Command,
+) -> crate::archive::Result<Option<Command>> {
+    match cmd {
+        Command::SetGroupName { chat, name } => {
+            send_edit(w, bridge, chat, Edit::Name(name.trim().to_owned()), None)?
+        }
+        Command::SetGroupDescription { chat, description } => {
+            send_edit(w, bridge, chat, Edit::Description(description), None)?
+        }
+        Command::SetGroupPicture { chat, jpeg } => send_edit(w, bridge, chat, Edit::Picture, jpeg)?,
+        Command::SetGroupPermission {
+            chat,
+            permission,
+            members,
+        } => send_edit(w, bridge, chat, Edit::Permission(permission, members), None)?,
+        Command::AddGroupMembers { chat, members } => {
+            if members.iter().any(|id| !person_id(id)) {
+                complete_edit(w, chat, Edit::Add(members), Err(Failure::Failed), true)?;
+                return Ok(None);
+            }
+            let aliases: HashMap<_, _> = w.archive.lids()?.into_iter().collect();
+            let row = w.archive.chat(&chat)?;
+            let mut seen = HashSet::new();
+            let me = w.me.as_deref().map(|id| canonical(id, &aliases));
+            let people = members
+                .iter()
+                .map(|id| canonical(id, &aliases))
+                .filter(|id| {
+                    Some(id) != me.as_ref()
+                        && row
+                            .as_ref()
+                            .is_none_or(|row| !row.participants.contains(id))
+                        && seen.insert(id.clone())
+                })
+                .collect();
+            send_edit(w, bridge, chat, Edit::Add(people), None)?;
+        }
+        Command::ChangeGroupMember {
+            chat,
+            member,
+            change,
+        } => {
+            let aliases = w.archive.lids()?.into_iter().collect();
+            let member = canonical(&member, &aliases);
+            send_edit(w, bridge, chat, Edit::Member(member, change), None)?;
+        }
+        Command::GroupInviteLink { chat, reset } => {
+            let allowed = group_id(&chat)
+                && w.archive.chat(&chat)?.is_some_and(|row| {
+                    if reset {
+                        row.can_manage_group()
+                    } else {
+                        row.can_share_invite_link()
+                    }
+                });
+            if allowed {
+                bridge.ask(
+                    "groupInviteLink",
+                    json!({ "chat": chat, "reset": reset }),
+                    Request::Groups(Box::new(Pending::Link { chat, reset })),
+                );
+            } else {
+                w.ui.emit(Event::GroupInviteLink {
+                    chat,
+                    reset,
+                    result: Err(Failure::Refused),
+                });
+            }
+        }
+        Command::PreviewInvite(target) => send_invite(w, bridge, target, false),
+        Command::JoinInvite(target) => send_invite(w, bridge, target, true),
+        unhandled => return Ok(Some(unhandled)),
+    }
+    Ok(None)
+}
+
+/// Called before showing the local chooser. The send path checks again, and
+/// the bridge verifies current membership and lock state before uploading.
+pub(super) fn may_pick_picture(w: &Worker<'_>, chat: &str) -> crate::archive::Result<bool> {
+    Ok(w.link.is_connected()
+        && w.me.is_some()
+        && group_id(chat)
+        && w.archive.chat(chat)?.is_some_and(|row| row.can_edit_info()))
+}
+
+/// Run on the blocking picker task and forward the JPEG to `SetGroupPicture`.
+pub(super) fn pick_picture(locale: Locale) -> Option<Result<Vec<u8>, String>> {
+    let path = rfd::FileDialog::new()
+        .set_title(gettext(locale, "Choose a group photo"))
+        .add_filter(
+            gettext(locale, "Images"),
+            &["jpg", "jpeg", "png", "webp", "gif"],
+        )
+        .pick_file()?;
+    Some((|| {
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let picture = crate::bounded_image::decode_photo(&bytes)?;
+        let side = picture.width().min(picture.height());
+        let square = picture.crop_imm(
+            (picture.width() - side) / 2,
+            (picture.height() - side) / 2,
+            side,
+            side,
+        );
+        let size = side.min(640);
+        let resized = square.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode_image(&resized.to_rgb8())
+            .map_err(|error| error.to_string())?;
+        Ok(jpeg)
+    })())
+}
+
+/// The new-group dialog keeps a file path for its local preview until Create.
+pub(super) fn pick_new_picture(locale: Locale, cache: &Path) -> Option<Result<PathBuf, String>> {
+    pick_picture(locale).map(|result| {
+        result.and_then(|jpeg| stage_new_picture(cache, &jpeg).map_err(|error| error.to_string()))
+    })
+}
+
+fn stage_new_picture(cache: &Path, jpeg: &[u8]) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(cache)?;
+    let hash = crate::backend::sticker_store::content_hash(jpeg);
+    let path = cache.join(format!("new-group-{hash}.jpg"));
+    let mut file = tempfile::NamedTempFile::new_in(cache)?;
+    file.write_all(jpeg)?;
+    file.persist(&path).map_err(|error| error.error)?;
+    Ok(path)
+}
+
+fn is_group_jpeg(bytes: &[u8]) -> bool {
+    (4..=GROUP_PHOTO_MAX).contains(&bytes.len())
+        && bytes.starts_with(&[0xff, 0xd8])
+        && bytes.ends_with(&[0xff, 0xd9])
+}
+
+/// Only read a staged new-group JPEG in this account's media cache.
+pub(super) fn read_new_picture(cache: &Path, path: &Path) -> io::Result<Vec<u8>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid staged group photo");
+    let root = cache.canonicalize()?;
+    let name = path.file_name().and_then(|name| name.to_str());
+    if !name.is_some_and(|name| name.starts_with("new-group-") && name.ends_with(".jpg"))
+        || !std::fs::symlink_metadata(path)?.is_file()
+    {
+        return Err(invalid());
+    }
+    let path = path.canonicalize()?;
+    if path.parent() != Some(root.as_path()) {
+        return Err(invalid());
+    }
+    let mut jpeg = Vec::new();
+    std::fs::File::open(path)?
+        .take(GROUP_PHOTO_MAX as u64 + 1)
+        .read_to_end(&mut jpeg)?;
+    if !is_group_jpeg(&jpeg) {
+        return Err(invalid());
+    }
+    Ok(jpeg)
+}
+
+fn send_edit(
+    w: &mut Worker<'_>,
+    bridge: &mut Bridge,
+    chat: String,
+    edit: Edit,
+    jpeg: Option<Vec<u8>>,
+) -> crate::archive::Result<()> {
+    if !w.link.is_connected() || w.me.is_none() {
+        return complete_edit(w, chat, edit, Err(Failure::Offline), true);
+    }
+    let allowed = group_id(&chat)
+        && w.archive
+            .chat(&chat)?
+            .is_some_and(|row| edit.allowed(&row, w.me.as_deref()));
+    if !allowed {
+        return complete_edit(w, chat, edit, Err(Failure::Refused), true);
+    }
+    // Serialize mutations from this worker so late replies can't restore old local state.
+    if edit_pending(bridge, &chat) {
+        return complete_edit(w, chat, edit, Err(Failure::Failed), false);
+    }
+    if matches!(&edit, Edit::Add(people) if people.is_empty()) {
+        return complete_edit(w, chat, edit, Ok(&Value::Null), true);
+    }
+    let Some(params) = edit.params(jpeg) else {
+        return complete_edit(w, chat, edit, Err(Failure::Failed), true);
+    };
+    cancel_metadata(bridge, &chat);
+    w.ui.emit(Event::GroupSaving {
+        chat: chat.clone(),
+        saving: true,
+    });
+    bridge.ask(
+        "groupEdit",
+        json!({ "chat": chat, "edit": params }),
+        Request::Groups(Box::new(Pending::Edit { chat, edit })),
+    );
+    Ok(())
+}
+
+fn send_invite(w: &Worker<'_>, bridge: &mut Bridge, target: InviteTarget, joining: bool) {
+    if let InviteTarget::Link(code) = &target
+        && !code.is_empty()
+        && code.len() <= 128
+        && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        let (method, result) = if joining {
+            ("groupInviteJoin", Pending::Join(target.clone()))
+        } else {
+            ("groupInvitePreview", Pending::Preview(target.clone()))
+        };
+        bridge.ask(
+            method,
+            json!({ "code": code }),
+            Request::Groups(Box::new(result)),
+        );
+    } else {
+        let error = gettext(w.locale, "This group invite is unavailable.").into_owned();
+        w.ui.emit(if joining {
+            Event::InviteJoined {
+                target,
+                result: Err(error),
+            }
+        } else {
+            Event::InvitePreview {
+                target,
+                result: Err(error),
+            }
+        });
+    }
+}
+
+fn pending_metadata(request: &Request, chat: &str) -> bool {
+    matches!(request, Request::Groups(pending)
+        if matches!(pending.as_ref(), Pending::Metadata { chat: id, .. } if id == chat))
+}
+
+fn cancel_metadata(bridge: &mut Bridge, chat: &str) {
+    bridge
+        .pending
+        .retain(|_, (request, _)| !pending_metadata(request, chat));
+}
+
+fn edit_pending(bridge: &Bridge, chat: &str) -> bool {
+    bridge.pending.values().any(|(request, _)| {
+        matches!(request, Request::Groups(pending)
+        if matches!(pending.as_ref(), Pending::Edit { chat: id, .. } if id == chat))
+    })
+}
+
+/// Call on opening or reconnecting a watched chat. The request is quiet.
+pub(super) fn refresh(
+    w: &Worker<'_>,
+    bridge: &mut Bridge,
+    chat: &str,
+) -> crate::archive::Result<()> {
+    request_metadata(w, bridge, chat, false)
+}
+
+fn request_metadata(
+    w: &Worker<'_>,
+    bridge: &mut Bridge,
+    chat: &str,
+    rejoined: bool,
+) -> crate::archive::Result<()> {
+    if !group_id(chat)
+        || !w.link.is_connected()
+        || edit_pending(bridge, chat)
+        || (!rejoined && w.archive.chat(chat)?.is_some_and(|row| row.left))
+        || bridge
+            .pending
+            .values()
+            .any(|(request, _)| pending_metadata(request, chat))
+    {
+        return Ok(());
+    }
+    bridge.ask(
+        "groupMetadata",
+        json!({ "chat": chat }),
+        Request::Groups(Box::new(Pending::Metadata {
+            chat: chat.to_owned(),
+            rejoined,
+        })),
+    );
+    Ok(())
+}
+
+/// An explicit own removal closes the local membership; ordinary changes
+/// prompt a fresh metadata read for the group the UI is showing.
+pub(super) fn event(
+    w: &Worker<'_>,
+    bridge: &mut Bridge,
+    value: &Value,
+) -> crate::archive::Result<()> {
+    let Some(chat) = value["chat"].as_str().filter(|id| group_id(id)) else {
+        return Ok(());
+    };
+    if value["left"].as_bool() == Some(true) {
+        cancel_metadata(bridge, chat);
+        w.archive.set_left(chat, true)?;
+        w.emit_chat(chat)?;
+    } else {
+        let rejoined = value["rejoined"].as_bool() == Some(true);
+        if rejoined || w.watched_chat.as_deref() == Some(chat) {
+            // Keep an explicit rejoin proof until its metadata settles.
+            let rejoined = rejoined || bridge.pending.values().any(|(request, _)| {
+                matches!(request, Request::Groups(pending) if matches!(
+                    pending.as_ref(), Pending::Metadata { chat: id, rejoined: true } if id == chat
+                ))
+            });
+            cancel_metadata(bridge, chat);
+            request_metadata(w, bridge, chat, rejoined)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn response(
+    w: &mut Worker<'_>,
+    pending: Pending,
+    value: &Value,
+) -> crate::archive::Result<()> {
+    let result = value
+        .get("ok")
+        .filter(|body| body.as_bool() != Some(false))
+        .ok_or_else(|| failure(value));
+    match pending {
+        Pending::Metadata { chat, rejoined } => {
+            if let Some(snapshot) = result
+                .ok()
+                .and_then(snapshot)
+                .filter(|info| info.chat == chat)
+            {
+                save_snapshot(w, snapshot, rejoined)?;
+            }
+        }
+        Pending::Edit { chat, edit } => complete_edit(w, chat, edit, result, true)?,
+        Pending::Link { chat, reset } => {
+            let member = w
+                .archive
+                .chat(&chat)?
+                .is_some_and(|row| row.is_group() && !row.left);
+            let result = result.and_then(|value| {
+                if !member {
+                    return Err(Failure::Refused);
+                }
+                let code = value["code"].as_str().ok_or(Failure::Failed)?;
+                InviteLink::new(format!("https://chat.whatsapp.com/{code}")).ok_or(Failure::Failed)
+            });
+            w.ui.emit(Event::GroupInviteLink {
+                chat,
+                reset,
+                result,
+            });
+        }
+        Pending::Preview(target) => {
+            let result = result
+                .ok()
+                .and_then(invite_preview)
+                .ok_or_else(|| invite_error(w.locale, value));
+            w.ui.emit(Event::InvitePreview { target, result });
+        }
+        Pending::Join(target) => {
+            let result = if let Some(info) = result.ok().and_then(snapshot) {
+                let chat = info.chat.clone();
+                save_snapshot(w, info, true)?;
+                Ok((chat, false))
+            } else {
+                Err(invite_error(w.locale, value))
+            };
+            w.ui.emit(Event::InviteJoined { target, result });
+        }
+    }
+    Ok(())
+}
+
+fn complete_edit(
+    w: &Worker<'_>,
+    chat: String,
+    edit: Edit,
+    result: Result<&Value, Failure>,
+    clear_saving: bool,
+) -> crate::archive::Result<()> {
+    let row = w
+        .archive
+        .chat(&chat)?
+        .filter(|row| row.is_group() && !row.left);
+    let result = result.and_then(|value| {
+        if row.is_none() {
+            Err(Failure::Refused)
+        } else {
+            Ok(value)
+        }
+    });
+    if clear_saving {
+        w.ui.emit(Event::GroupSaving {
+            chat: chat.clone(),
+            saving: false,
+        });
+    }
+    match edit {
+        Edit::Add(people) => {
+            let result = match (result, row) {
+                (Ok(value), Some(row)) => Ok(add_results(w, row, people, value)?),
+                (Err(failure), _) => Err(failure),
+                _ => Err(Failure::Failed),
+            };
+            w.ui.emit(Event::GroupMembersAdded { chat, result });
+        }
+        Edit::Member(member, change) => {
+            let member = canonical(&member, &w.archive.lids()?.into_iter().collect());
+            let result = result.and_then(|value| match participant_status(value, &member) {
+                200 => Ok(()),
+                status => Err(Failure::from_code(status)),
+            });
+            if result.is_ok()
+                && let Some(row) = row
+            {
+                apply_member(w, row, &member, change)?;
+            }
+            w.ui.emit(Event::GroupMemberChanged {
+                chat,
+                member,
+                change,
+                result,
+            });
+        }
+        edit => {
+            let result =
+                result.and_then(|value| value.is_null().then_some(()).ok_or(Failure::Failed));
+            if result.is_ok()
+                && let Some(row) = row
+            {
+                match &edit {
+                    Edit::Name(name) => w.archive.set_group_info(
+                        &chat,
+                        Some(name),
+                        &row.participants,
+                        row.read_only,
+                    )?,
+                    Edit::Description(description) => {
+                        w.archive.set_group_description(&chat, description)?
+                    }
+                    Edit::Permission(permission, members) => {
+                        save_permission(w, row, *permission, *members)?
+                    }
+                    Edit::Picture => {}
+                    _ => unreachable!(),
+                }
+                if !matches!(edit, Edit::Picture) {
+                    w.emit_chat(&chat)?;
+                }
+            }
+            if let Edit::Permission(permission, _) = edit {
+                w.ui.emit(Event::GroupPermissionSaved {
+                    chat,
+                    permission,
+                    result,
+                });
+            } else if let Err(failure) = result {
+                let error = failure.message(w.locale);
+                w.ui.emit(Event::Error(error));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn participant_status(value: &Value, id: &str) -> u16 {
+    value["people"]
+        .as_array()
+        .and_then(|people| {
+            let mut matches = people
+                .iter()
+                .filter(|person| person["id"].as_str() == Some(id));
+            let status = matches.next()?["status"].as_u64()?;
+            matches.next().is_none().then_some(status)
+        })
+        .and_then(|code| u16::try_from(code).ok())
+        .unwrap_or_default()
+}
+
+fn add_results(
+    w: &Worker<'_>,
+    mut row: Chat,
+    requested: Vec<String>,
+    value: &Value,
+) -> crate::archive::Result<Added> {
+    let mut added = Vec::new();
+    let mut refused = Vec::new();
+    let aliases = w.archive.lids()?.into_iter().collect();
+    let mut seen = HashSet::new();
+    for id in requested {
+        let id = canonical(&id, &aliases);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let status = participant_status(value, &id);
+        match status {
+            200 | 409 => {
+                if !row.participants.contains(&id) {
+                    row.participants.push(id.clone());
+                }
+                added.push(id);
+            }
+            _ => refused.push((id, Refusal::from_code(&status.to_string()))),
+        }
+    }
+    if !added.is_empty() {
+        w.archive.set_participants(&row.id, &row.participants)?;
+        w.emit_chat(&row.id)?;
+    }
+    Ok(Added {
+        chat: row.id,
+        added,
+        refused,
+    })
+}
+
+fn apply_member(
+    w: &Worker<'_>,
+    mut row: Chat,
+    member: &str,
+    change: MemberChange,
+) -> crate::archive::Result<()> {
+    let mut settings = row.group_settings.take().unwrap_or_default();
+    match change {
+        MemberChange::Promote => {
+            if !settings.admins.iter().any(|id| id == member) {
+                settings.admins.push(member.to_owned());
+            }
+        }
+        MemberChange::Demote => settings.admins.retain(|id| id != member),
+        MemberChange::Remove => {
+            settings.admins.retain(|id| id != member);
+            row.participants.retain(|id| id != member);
+            w.archive.set_participants(&row.id, &row.participants)?;
+        }
+    }
+    w.archive.set_group_settings(&row.id, &settings)?;
+    w.emit_chat(&row.id)
+}
+
+fn save_permission(
+    w: &Worker<'_>,
+    mut row: Chat,
+    permission: Permission,
+    members: bool,
+) -> crate::archive::Result<()> {
+    let mut settings = row.group_settings.take().unwrap_or_default();
+    match permission {
+        Permission::EditInfo => return w.archive.set_info_locked(&row.id, !members),
+        Permission::SendMessages => {
+            settings.announce = !members;
+            w.archive
+                .set_group_info(&row.id, None, &row.participants, !members && !row.admin)?;
+        }
+        Permission::AddMembers => settings.members_add = members,
+        Permission::ApproveMembers => settings.approval = members,
+    }
+    w.archive.set_group_settings(&row.id, &settings)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    chat: String,
+    subject: String,
+    description: String,
+    people: Vec<String>,
+    admins: Vec<String>,
+    creators: Vec<String>,
+    admin: bool,
+    locked: bool,
+    announce: bool,
+    members_add: bool,
+    approval: bool,
+    timer: u32,
+    parent: Option<String>,
+    community: bool,
+    community_announcement: bool,
+}
+
+fn snapshot(value: &Value) -> Option<Snapshot> {
+    let info = Snapshot::deserialize(value).ok()?;
+    (group_id(&info.chat) && !info.people.is_empty() && info.people.iter().all(|id| person_id(id)))
+        .then_some(info)
+}
+
+fn save_snapshot(w: &Worker<'_>, info: Snapshot, rejoined: bool) -> crate::archive::Result<()> {
+    let chat = &info.chat;
+    if !rejoined && w.archive.chat(chat)?.is_some_and(|row| row.left) {
+        return Ok(());
+    }
+    let people: HashSet<_> = info.people.iter().map(String::as_str).collect();
+    let admins = info
+        .admins
+        .into_iter()
+        .filter(|id| people.contains(id.as_str()))
+        .collect();
+    let creators = info
+        .creators
+        .into_iter()
+        .filter(|id| people.contains(id.as_str()))
+        .collect();
+    w.archive.begin_batch()?;
+    w.archive.ensure_chat(chat, &info.subject)?;
+    w.archive.set_group_info(
+        chat,
+        Some(&info.subject),
+        &info.people,
+        info.announce && !info.admin,
+    )?;
+    w.archive.set_group_description(chat, &info.description)?;
+    w.archive.set_group_rights(chat, info.locked, info.admin)?;
+    w.archive.set_group_settings(
+        chat,
+        &GroupSettings {
+            announce: info.announce,
+            members_add: info.members_add,
+            approval: info.approval,
+            admins,
+            super_admins: creators,
+            ..GroupSettings::default()
+        },
+    )?;
+    w.archive.set_group_community_meta(
+        chat,
+        info.parent.as_deref().filter(|parent| group_id(parent)),
+        info.community,
+        info.community_announcement,
+    )?;
+    // A snapshot has no setting timestamp; don't supersede a timed notification.
+    if w.archive
+        .chat(chat)?
+        .is_some_and(|row| row.ephemeral_expiration.is_none())
+    {
+        w.archive.set_ephemeral(chat, info.timer, 0)?;
+    }
+    if rejoined {
+        w.archive.set_left(chat, false)?;
+    }
+    w.archive.end_batch()?;
+    w.emit_chat(chat)
+}
+
+fn invite_preview(value: &Value) -> Option<InviteInfo> {
+    let id = string(&value["chat"]).filter(|id| group_id(id))?;
+    Some(InviteInfo {
+        id,
+        subject: value["subject"].as_str()?.to_owned(),
+        description: string(&value["description"]),
+        members: value["members"]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok()),
+        approval: value["approval"].as_bool()?,
+    })
+}
+
+fn invite_error(locale: Locale, value: &Value) -> String {
+    match value["error"].as_str() {
+        Some("group approval required") => {
+            gettext(locale, "Open this invite on your phone to request to join.")
+        }
+        Some("group offline") => gettext(locale, "ZapFast is not connected to WhatsApp"),
+        _ => gettext(locale, "This group invite is unavailable."),
+    }
+    .into_owned()
+}
+
+fn failure(value: &Value) -> Failure {
+    match value["error"].as_str() {
+        Some("group offline" | "offline") => Failure::Offline,
+        Some("group timeout") => Failure::Timeout,
+        Some("group refused") => Failure::Refused,
+        Some("group rate limited") => Failure::RateLimited,
+        _ => Failure::Failed,
+    }
+}
+
+fn canonical(id: &str, aliases: &HashMap<String, String>) -> String {
+    id.strip_suffix("@lid")
+        .and_then(|lid| aliases.get(lid))
+        .map_or_else(|| id.to_owned(), |phone| format!("{phone}@s.whatsapp.net"))
+}
+
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(super) fn group_id(id: &str) -> bool {
+    id.strip_suffix("@g.us").is_some_and(|user| {
+        user.split_once('-')
+            .map_or_else(|| digits(user), |(a, b)| digits(a) && digits(b))
+    })
+}
+
+fn person_id(id: &str) -> bool {
+    id.split_once('@')
+        .is_some_and(|(user, host)| digits(user) && matches!(host, "s.whatsapp.net" | "lid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GROUP: &str = "123-456@g.us";
+    const ME: &str = "10000001@s.whatsapp.net";
+    const OTHER: &str = "10000002@s.whatsapp.net";
+    const EXTRA: &str = "10000003@s.whatsapp.net";
+
+    fn group() -> Value {
+        json!({
+            "chat": GROUP, "subject": "Group fixture", "description": "Description",
+            "people": [ME, OTHER], "admins": [ME], "creators": [ME],
+            "admin": true, "locked": true, "announce": true, "membersAdd": false,
+            "approval": true, "timer": 0, "community": false, "communityAnnouncement": false,
+        })
+    }
+
+    #[test]
+    fn stale_metadata_cannot_restore_a_departed_group() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        save_snapshot(&w, snapshot(&group()).unwrap(), false).unwrap();
+        w.archive.set_left(GROUP, true).unwrap();
+        save_snapshot(&w, snapshot(&group()).unwrap(), false).unwrap();
+        assert!(w.archive.chat(GROUP).unwrap().unwrap().left);
+        save_snapshot(&w, snapshot(&group()).unwrap(), true).unwrap();
+        let row = w.archive.chat(GROUP).unwrap().unwrap();
+        assert!(!row.left);
+        assert!(row.is_group_creator(ME));
+        assert_eq!(row.group_description.as_deref(), Some("Description"));
+    }
+
+    #[test]
+    fn adds_file_only_matching_positive_participant_replies() {
+        let (events, _) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        save_snapshot(&w, snapshot(&group()).unwrap(), false).unwrap();
+        let row = w.archive.chat(GROUP).unwrap().unwrap();
+        let confirmed = add_results(&w, row, vec![EXTRA.into(), "9001@lid".into()],
+            &json!({ "people": [{ "id": EXTRA, "status": 200 }, { "id": "9004@lid", "status": 200 }] }))
+            .unwrap();
+        assert_eq!(confirmed.added, [EXTRA]);
+        assert_eq!(confirmed.refused, [("9001@lid".into(), Refusal::Other)]);
+        assert_eq!(
+            w.archive.chat(GROUP).unwrap().unwrap().participants,
+            [ME, OTHER, EXTRA]
+        );
+    }
+
+    #[test]
+    fn new_group_photo_is_limited_to_this_cache_and_a_bounded_jpeg() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("media");
+        std::fs::create_dir(&cache).unwrap();
+        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        let inside = stage_new_picture(&cache, &jpeg).unwrap();
+        let outside = root.path().join(inside.file_name().unwrap());
+        std::fs::write(&outside, jpeg).unwrap();
+        assert_eq!(read_new_picture(&cache, &inside).unwrap(), jpeg);
+        assert!(read_new_picture(&cache, &outside).is_err());
+        std::fs::write(&inside, b"not JPEG").unwrap();
+        assert!(read_new_picture(&cache, &inside).is_err());
+        let oversized = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&inside)
+            .unwrap();
+        oversized.set_len(GROUP_PHOTO_MAX as u64 + 1).unwrap();
+        assert!(read_new_picture(&cache, &inside).is_err());
+    }
+
+    #[test]
+    fn interrupted_permission_write_does_not_change_archived_rights() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut w = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        save_snapshot(&w, snapshot(&group()).unwrap(), false).unwrap();
+        response(
+            &mut w,
+            Pending::Edit {
+                chat: GROUP.into(),
+                edit: Edit::Permission(Permission::EditInfo, true),
+            },
+            &json!({ "ok": false }),
+        )
+        .unwrap();
+        assert_eq!(
+            w.archive.chat(GROUP).unwrap().unwrap().info_locked,
+            Some(true)
+        );
+        assert!(received.try_iter().any(|event| matches!(
+            event,
+            Event::GroupPermissionSaved {
+                permission: Permission::EditInfo,
+                result: Err(_),
+                ..
+            }
+        )));
+    }
+}
