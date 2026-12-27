@@ -249,7 +249,7 @@ fn sticker_failure(locale: crate::i18n::Locale, failure: &str) -> String {
 
 /// The link state for an archive that could not be opened: whether its key is
 /// lost is read from the reason as written, before it is translated.
-fn archive_status(locale: crate::i18n::Locale, error: &anyhow::Error) -> LinkStatus {
+pub(super) fn archive_status(locale: crate::i18n::Locale, error: &anyhow::Error) -> LinkStatus {
     let said = archive_failure(locale, error);
     let key_lost = error.chain().any(|cause| {
         matches!(
@@ -10285,68 +10285,16 @@ impl Worker {
                 self.emit(Event::InviteJoined { target, result });
             }
             Command::InspectUpdate => {
-                let events = self.events.clone();
-                let waker = self.waker.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = crate::updates::updater()
-                        .map_err(|error| format!("{error:#}"))
-                        .and_then(|updater| {
-                            updater.installation().map_err(|reason| reason.to_string())
-                        });
-                    let _ = events.send(Event::UpdateSupport(result));
-                    waker.wake();
-                });
+                self.emit(Event::UpdateSupport(Err(crate::updates::DISABLED.into())));
             }
-            Command::DownloadUpdate { release, source } => {
-                let events = self.events.clone();
-                let waker = self.waker.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = crate::updates::updater()
-                        .and_then(|updater| {
-                            updater
-                                .with_source(source)
-                                .download(&release, |received, total| {
-                                    let _ = events.send(Event::UpdateProgress { received, total });
-                                    waker.wake();
-                                })
-                        })
-                        .map(Box::new)
-                        .map_err(|error| format!("{error:#}"));
-                    let _ = events.send(Event::UpdateDownloaded(result));
-                    waker.wake();
-                });
+            Command::DownloadUpdate { .. } => {
+                self.emit(Event::UpdateDownloaded(Err(crate::updates::DISABLED.into())));
             }
-            Command::InstallUpdate {
-                prepared,
-                arguments,
-            } => {
-                let events = self.events.clone();
-                let waker = self.waker.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = crate::updates::updater()
-                        .and_then(|updater| updater.handoff(*prepared, arguments))
-                        .map_err(|error| format!("{error:#}"));
-                    let _ = events.send(Event::UpdateInstalling(result));
-                    waker.wake();
-                });
+            Command::InstallUpdate { .. } => {
+                self.emit(Event::UpdateInstalling(Err(crate::updates::DISABLED.into())));
             }
             Command::CheckForUpdates => {
-                let events = self.events.clone();
-                let waker = self.waker.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = crate::updates::updater()
-                        .and_then(|updater| updater.check())
-                        .map_err(|error| format!("{error:#}"));
-                    match &result {
-                        Ok(Some(_)) => {}
-                        Ok(None) => log::debug!("this is the newest release"),
-                        Err(error) => {
-                            log::debug!("could not check for a newer release: {error}")
-                        }
-                    }
-                    let _ = events.send(Event::UpdateChecked(result));
-                    waker.wake();
-                });
+                self.emit(Event::UpdateChecked(Err(crate::updates::DISABLED.into())));
             }
             Command::GifResults {
                 query,

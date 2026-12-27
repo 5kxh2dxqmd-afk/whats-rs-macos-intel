@@ -6,7 +6,7 @@ use crate::theme::{self, Icon};
 use crate::updates::DownloadState;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    if !app.show_update {
+    if !crate::updates::ENABLED || !app.show_update {
         return;
     }
     let Some(release) = app.update.clone() else {

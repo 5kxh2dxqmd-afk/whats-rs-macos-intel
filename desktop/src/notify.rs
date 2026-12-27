@@ -5,10 +5,12 @@
 //! back the chat and the message it announced, with the activation token the
 //! notification server sent for the window raised in answer.
 
-use crate::settings::NotificationSound;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::paths::{PREVIEW_APP_ID, PREVIEW_DISPLAY_NAME, PREVIEW_NAME, owns_desktop_identity};
+use crate::settings::NotificationSound;
 
 pub use fastframe_dock::Badge;
 #[cfg(target_os = "windows")]
@@ -542,19 +544,12 @@ pub fn lines(
     (title, body)
 }
 
-/// The bundle identifier packaging/macos gives the app.
-const MACOS_BUNDLE_ID: &str = "me.paolino.fastsapp";
-
-/// The identity notifications are sent under. macOS refuses a client whose
-/// identity is not the running bundle's before it asks for permission, so a
-/// mismatch leaves the app out of Notification Center: no banners, no sound,
-/// and no Dock badge. Elsewhere it is the app id the desktop entry and the
-/// Windows shortcuts use.
-fn notification_app_id() -> &'static str {
-    if cfg!(target_os = "macos") {
-        MACOS_BUNDLE_ID
+/// Desktop entry shared by the preview's window, badge, and notifications.
+pub fn desktop_entry() -> String {
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) && owns_desktop_identity() {
+        fastframe_desktop::desktop_entry(PREVIEW_NAME)
     } else {
-        "me.paolino.zapfast"
+        PREVIEW_NAME.to_owned()
     }
 }
 
@@ -579,11 +574,15 @@ fn deliver(
     let Some(may_wait) = before_showing(&mut cancelled) else {
         return;
     };
+    if !owns_desktop_identity() {
+        failed();
+        return;
+    }
     let client = match CLIENT.get_or_init(|| {
         Client::new(
-            App::new(notification_app_id(), "ZapFast")
-                .desktop_entry("zapfast")
-                .icon("zapfast")
+            App::new(PREVIEW_APP_ID, PREVIEW_DISPLAY_NAME)
+                .desktop_entry(PREVIEW_NAME)
+                .icon(PREVIEW_NAME)
                 // ZapFast's green, the theme's accent, behind the logo on
                 // Windows toasts, so Windows 11's dark theme leaves it as drawn.
                 .logo(
@@ -665,9 +664,7 @@ mod tests {
             .strip_prefix("<string>")
             .and_then(|rest| rest.split_once("</string>"))
             .map(|(value, _)| value);
-        assert_eq!(value, Some(super::MACOS_BUNDLE_ID));
-        #[cfg(target_os = "macos")]
-        assert_eq!(super::notification_app_id(), super::MACOS_BUNDLE_ID);
+        assert_eq!(value, Some(super::PREVIEW_APP_ID));
     }
 
     #[test]
@@ -725,7 +722,7 @@ mod tests {
             .collect();
         assert_eq!(shortcuts.len(), 2);
         for shortcut in shortcuts {
-            assert!(shortcut.contains("AppUserModelID: \"me.paolino.zapfast\""));
+            assert!(shortcut.contains(&format!("AppUserModelID: \"{PREVIEW_APP_ID}\"")));
         }
     }
 

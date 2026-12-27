@@ -17,6 +17,8 @@ use crate::paths::AccountDirs;
 
 pub(crate) mod picture_edit;
 
+mod baileys;
+mod baileys_mapping;
 // Re-exported so the picker can detect pasted Signal pack links.
 mod read_sync;
 pub(crate) mod sticker_import;
@@ -112,11 +114,13 @@ mod tests {
         );
         assert!(!dirs.session_db().exists());
         assert!(!dirs.archive_db().exists());
+        assert!(!dirs.state.join("baileys").exists());
         // Closing before a first frame must cancel startup without connecting
         // or hanging while joining the waiting worker.
         backend.shutdown();
         assert!(!dirs.session_db().exists());
         assert!(!dirs.archive_db().exists());
+        assert!(!dirs.state.join("baileys").exists());
     }
 
     #[test]
@@ -2162,15 +2166,13 @@ impl Backend {
             .enable_all()
             .build()
             .expect("unable to start the async runtime");
-        let worker_commands = command_tx.clone();
         let (startup, started) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("zapfast-backend".to_string())
             .spawn(move || {
                 runtime.block_on(async move {
                     if started.await.is_ok() {
-                        worker::run(dirs, locale, event_tx, worker_commands, command_rx, waker)
-                            .await;
+                        baileys::run(dirs, locale, event_tx, command_rx, waker).await;
                     }
                 });
                 runtime.shutdown_timeout(Duration::from_secs(3));

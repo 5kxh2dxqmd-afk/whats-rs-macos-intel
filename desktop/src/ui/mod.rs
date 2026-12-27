@@ -626,7 +626,7 @@ fn banner(app: &mut App, ui: &mut egui::Ui) {
             false,
             None,
         ),
-        LinkStatus::Connected if update.is_some() => {
+        LinkStatus::Connected if crate::updates::ENABLED && update.is_some() => {
             let update = update.as_ref().expect("checked above");
             (
                 Icon::Info,

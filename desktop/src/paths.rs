@@ -11,6 +11,20 @@ use directories::ProjectDirs;
 use crate::model::AccountId;
 
 pub(crate) const PREVIEW_NAME: &str = "whats-rs-preview";
+pub(crate) const PREVIEW_DISPLAY_NAME: &str = "whats-rs Preview";
+pub(crate) const PREVIEW_APP_ID: &str = "dev.whats-rs.preview";
+
+/// Flatpak's desktop portal goes by the sandbox identity, regardless of the app's slug.
+pub(crate) fn owns_desktop_identity() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        std::env::var_os("FLATPAK_ID").is_none_or(|id| id == PREVIEW_APP_ID)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        true
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AppDirs {

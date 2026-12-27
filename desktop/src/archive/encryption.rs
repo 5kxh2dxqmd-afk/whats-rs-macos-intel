@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const HEADER: &[u8; 16] = b"SQLite format 3\0";
-const KEYRING_SERVICE: &str = "dev.whats-rs.preview";
+const KEYRING_SERVICE: &str = crate::paths::PREVIEW_APP_ID;
 
 fn plaintext(path: &Path) -> Result<bool> {
     let mut file = match fs::File::open(path) {

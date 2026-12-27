@@ -1,4 +1,4 @@
-//! The macOS bundle carries the launch agent that starts ZapFast in the tray
+//! The macOS bundle carries the launch agent that starts the preview in the tray
 //! at login, exactly as fastframe-autostart registers it.
 use std::fs;
 use std::path::PathBuf;
@@ -16,9 +16,7 @@ fn packaging(file: &str) -> String {
 
 #[test]
 fn the_bundle_carries_the_agent_that_starts_in_the_tray() {
-    // The identifier from before the rename, which the linked device and the
-    // keychain entries still go by.
-    let id = "me.paolino.fastsapp";
+    let id = "dev.whats-rs.preview";
     assert!(packaging("Info.plist").contains(&format!("<string>{id}</string>")));
     assert_eq!(
         packaging("autostart.plist"),

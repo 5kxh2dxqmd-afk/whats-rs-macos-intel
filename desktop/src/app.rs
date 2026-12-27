@@ -1067,7 +1067,6 @@ pub struct App {
     pub update_download: crate::updates::DownloadState,
     pub update_support: Option<Result<crate::updates::Installation, String>>,
     update_inspecting: bool,
-    pub update_arguments: Vec<String>,
     /// Whether to scroll the conversation to its newest message.
     pub scroll_to_bottom: bool,
     /// One-shot: an explicit jump (Ctrl+End, or the return-to-bottom button)
@@ -1783,9 +1782,7 @@ impl App {
         app.pauses_media = true;
         app.call_tones = crate::call_tones::Tones::new(true);
         app.keep_awake = crate::keep_awake::KeepAwake::new(true);
-        app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
-            "zapfast",
-        )));
+        app.badge = Some(crate::notify::Badge::new(crate::notify::desktop_entry()));
         app.custom_themes
             .enable_desktop_themes(crate::theme::DESKTOP_THEMES);
         app.load_custom_themes();
@@ -2179,7 +2176,6 @@ impl App {
             update_download: Default::default(),
             update_support: None,
             update_inspecting: false,
-            update_arguments: Vec::new(),
             scroll_to_bottom: true,
             scroll_to_bottom_forced: false,
             scroll_page: None,
@@ -9036,7 +9032,8 @@ impl App {
         self.toasts.retain(|toast| {
             toast.kind == ToastKind::Error || toast.created.elapsed() < INFO_TOAST_LIFETIME
         });
-        if self.settings.check_for_updates
+        if crate::updates::ENABLED
+            && self.settings.check_for_updates
             && !self.backend.is_offline()
             && self
                 .last_update_check
@@ -9088,7 +9085,7 @@ impl App {
     /// automatic check over. Finding one downloads nothing by itself: a copy
     /// a package manager owns is still told to update through it.
     fn check_for_updates(&mut self, now: Instant) {
-        if self.backend.is_offline() {
+        if !crate::updates::ENABLED || self.backend.is_offline() {
             return;
         }
         self.last_update_check = Some(now);
@@ -9106,14 +9103,15 @@ impl App {
     }
 
     fn inspect_update(&mut self) {
-        if self.update_support.is_none() && !self.update_inspecting {
+        if crate::updates::ENABLED && self.update_support.is_none() && !self.update_inspecting {
             self.update_inspecting = true;
             self.backend.send(Command::InspectUpdate);
         }
     }
 
     fn maybe_download_update(&mut self) {
-        if !self.settings.check_for_updates
+        if !crate::updates::ENABLED
+            || !self.settings.check_for_updates
             || !self.settings.download_updates_automatically
             || self.update.is_none()
             || !matches!(self.update_download, crate::updates::DownloadState::Idle)
@@ -9127,10 +9125,12 @@ impl App {
     }
 
     fn download_update(&mut self) {
-        if !matches!(
-            self.update_download,
-            crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
-        ) || !matches!(self.update_support, Some(Ok(_)))
+        if !crate::updates::ENABLED
+            || !matches!(
+                self.update_download,
+                crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
+            )
+            || !matches!(self.update_support, Some(Ok(_)))
         {
             return;
         }
@@ -12179,16 +12179,18 @@ impl App {
                 }
             }
             Action::ShowUpdate => {
-                self.show_update = self.update.is_some();
+                self.show_update = crate::updates::ENABLED && self.update.is_some();
                 self.inspect_update();
             }
             Action::CloseUpdate => self.show_update = false,
             Action::DownloadUpdate => self.download_update(),
             Action::InstallUpdate => {
-                if matches!(
-                    self.update_download,
-                    crate::updates::DownloadState::Ready(_)
-                ) {
+                if crate::updates::ENABLED
+                    && matches!(
+                        self.update_download,
+                        crate::updates::DownloadState::Ready(_)
+                    )
+                {
                     let crate::updates::DownloadState::Ready(prepared) = std::mem::replace(
                         &mut self.update_download,
                         crate::updates::DownloadState::Installing,
@@ -12197,7 +12199,7 @@ impl App {
                     };
                     self.backend.send(Command::InstallUpdate {
                         prepared,
-                        arguments: self.update_arguments.clone(),
+                        arguments: Vec::new(),
                     });
                 }
             }
@@ -25090,89 +25092,50 @@ mod tests {
         );
     }
 
-    fn update_checks(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> usize {
-        std::iter::from_fn(|| commands.try_recv().ok())
-            .filter(|command| matches!(command, Command::CheckForUpdates))
-            .count()
-    }
-
-    /// Check now asks once per answer, even with automatic checks off, and
-    /// each answer says how it went.
     #[test]
-    fn check_now_asks_once_and_keeps_the_answer() {
-        use crate::updates::{CheckState, Release};
+    fn the_preview_ignores_automatic_settings_and_manual_update_actions() {
+        use crate::updates::{CheckState, DownloadState, Installation, Kind, Prepared, Release};
+
         let mut app = app();
-        let (backend, mut commands, events) = Backend::recording_with_events();
+        let (backend, mut commands, _events) = Backend::recording_with_events();
         app.backend = backend;
-        app.settings.check_for_updates = false;
         let ctx = egui::Context::default();
-        app.apply(Action::CheckForUpdates, &ctx);
-        app.apply(Action::CheckForUpdates, &ctx);
-        assert_eq!(update_checks(&mut commands), 1, "one check at a time");
-        assert_eq!(app.update_check, CheckState::Checking);
-        assert!(app.last_update_check.is_some(), "the timer starts over");
-
-        events
-            .send(Event::UpdateChecked(Err("no network".into())))
-            .unwrap();
-        app.handle_events();
-        assert_eq!(app.update_check, CheckState::Failed("no network".into()));
-        assert!(app.toasts.is_empty(), "a failed check does not interrupt");
-
-        let newer = Release {
+        app.settings.check_for_updates = true;
+        app.settings.download_updates_automatically = true;
+        app.update = Some(Release {
             version: "99.0.0".into(),
-            url: "https://example.org/99".into(),
-            published_at: None,
-        };
-        for _ in 0..2 {
-            app.apply(Action::CheckForUpdates, &ctx);
-            assert_eq!(update_checks(&mut commands), 1, "asked again");
-            events
-                .send(Event::UpdateChecked(Ok(Some(newer.clone()))))
-                .unwrap();
-            app.handle_events();
-            assert_eq!(app.update_check, CheckState::Checked);
-            assert_eq!(app.update.as_ref(), Some(&newer));
-            assert_eq!(app.toasts.len(), 1, "a release is announced once");
-        }
-    }
-
-    #[test]
-    fn automatic_updates_require_opt_in_and_explicit_restart() {
-        use crate::updates::{DownloadState, Installation, Kind, Prepared};
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.update = Some(crate::updates::Release {
-            version: "99.0.0".into(),
-            url: "https://github.com/crmne/zapfast/releases/latest".into(),
+            url: "https://example.invalid/releases/latest".into(),
             published_at: None,
         });
-        app.update_support = Some(Err("Use your package manager".into()));
-        app.settings.download_updates_automatically = true;
-        app.maybe_download_update();
-        assert!(matches!(app.update_download, DownloadState::Idle));
         let installation = Installation {
-            executable: PathBuf::from("/fixture/zapfast"),
+            executable: PathBuf::from("/fixture/whats-rs-preview"),
             kind: Kind::Portable,
         };
+        app.apply(Action::ShowUpdate, &ctx);
+        assert!(!app.update_inspecting);
         app.update_support = Some(Ok(installation.clone()));
-        app.settings.download_updates_automatically = false;
-        app.maybe_download_update();
+        app.tick(&ctx);
+        app.apply(Action::CheckForUpdates, &ctx);
+        app.apply(Action::DownloadUpdate, &ctx);
+        assert_eq!(app.update_check, CheckState::Unchecked);
+        assert!(app.last_update_check.is_none());
+        assert!(!app.show_update);
         assert!(matches!(app.update_download, DownloadState::Idle));
-        app.settings.download_updates_automatically = true;
-        app.maybe_download_update();
-        assert!(matches!(
-            app.update_download,
-            DownloadState::Downloading { .. }
-        ));
+
         app.update_download =
             DownloadState::Ready(Box::new(Prepared::sample(installation, "99.0.0")));
-        app.maybe_download_update();
+        app.apply(Action::InstallUpdate, &ctx);
         assert!(matches!(app.update_download, DownloadState::Ready(_)));
         assert!(!app.quit_requested);
-        app.apply(Action::InstallUpdate, &ctx);
-        assert!(matches!(app.update_download, DownloadState::Installing));
-        assert!(!app.quit_requested, "wait for the helper before closing");
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+                command,
+                Command::CheckForUpdates
+                    | Command::InspectUpdate
+                    | Command::DownloadUpdate { .. }
+                    | Command::InstallUpdate { .. }
+            ))
+        );
     }
 
     #[test]

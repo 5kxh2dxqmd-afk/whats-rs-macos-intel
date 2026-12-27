@@ -854,38 +854,40 @@ fn sections(app: &App) -> Vec<Section> {
             },
         );
     }
-    system.toggle(
-        translated(locale, "Check for updates"),
-        translated(
-            locale,
-            "Asks GitHub once a day, sending only the ZapFast version.",
-        ),
-        |settings| &mut settings.check_for_updates,
-    );
-    system.row(
-        translated(locale, "Check for updates now"),
-        update_status(app),
-        move |ui, app| {
-            let checking = app.update_check == crate::updates::CheckState::Checking;
-            let label = crate::i18n::gettext(locale, "Check now");
-            let clicked = ui
-                .add_enabled_ui(!checking, |ui| {
-                    theme::pill_button(ui, &app.palette, &label, false).clicked()
-                })
-                .inner;
-            if clicked {
-                app.actions.push(Action::CheckForUpdates);
-            }
-        },
-    );
-    system.toggle(
-        translated(locale, "Download updates automatically"),
-        translated(
-            locale,
-            "You still choose when to restart. Package managers and Flatpak update ZapFast themselves.",
-        ),
-        |settings| &mut settings.download_updates_automatically,
-    );
+    if crate::updates::ENABLED {
+        system.toggle(
+            translated(locale, "Check for updates"),
+            translated(
+                locale,
+                "Asks GitHub once a day, sending only the ZapFast version.",
+            ),
+            |settings| &mut settings.check_for_updates,
+        );
+        system.row(
+            translated(locale, "Check for updates now"),
+            update_status(app),
+            move |ui, app| {
+                let checking = app.update_check == crate::updates::CheckState::Checking;
+                let label = crate::i18n::gettext(locale, "Check now");
+                let clicked = ui
+                    .add_enabled_ui(!checking, |ui| {
+                        theme::pill_button(ui, &app.palette, &label, false).clicked()
+                    })
+                    .inner;
+                if clicked {
+                    app.actions.push(Action::CheckForUpdates);
+                }
+            },
+        );
+        system.toggle(
+            translated(locale, "Download updates automatically"),
+            translated(
+                locale,
+                "You still choose when to restart. Package managers and Flatpak update ZapFast themselves.",
+            ),
+            |settings| &mut settings.download_updates_automatically,
+        );
+    }
     let environment = app
         .settings
         .proxy
@@ -907,7 +909,7 @@ fn sections(app: &App) -> Vec<Section> {
     } else {
         translated(
             locale,
-            "For WhatsApp, media, and updates. Empty uses ALL_PROXY or HTTPS_PROXY.",
+            "For WhatsApp and media. Empty uses ALL_PROXY or HTTPS_PROXY.",
         )
     };
     system.row(translated(locale, "Proxy"), description, move |ui, app| {
@@ -2080,7 +2082,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if let Some(update) = &app.update {
+        if crate::updates::ENABLED && let Some(update) = &app.update {
             let label = crate::i18n::gettext(app.locale, "Update to {version}")
                 .replace("{version}", &update.version);
             if theme::soft_button(ui, &palette, Some(Icon::Download), &label, false).clicked() {
@@ -2573,6 +2575,30 @@ mod tests {
         rows.into_iter()
             .map(|(row, _)| row.title.shown.into_owned())
             .collect()
+    }
+
+    #[test]
+    fn the_preview_does_not_list_update_controls() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::AppDirs::under(root.path());
+        let (mut app, _) = App::headless(dirs, crate::settings::Settings::default());
+        app.locale = Locale::English;
+        app.settings.check_for_updates = true;
+        app.settings.download_updates_automatically = true;
+        let filter = Filter::new("");
+        let rows: Vec<_> = sections(&app)
+            .into_iter()
+            .flat_map(|section| titles(section, &filter))
+            .collect();
+
+        assert!(rows.iter().any(|row| row == "Proxy"));
+        for label in [
+            "Check for updates",
+            "Check for updates now",
+            "Download updates automatically",
+        ] {
+            assert!(!rows.iter().any(|row| row == label), "{label} is visible");
+        }
     }
 
     fn window(locale: Locale) -> Section {
