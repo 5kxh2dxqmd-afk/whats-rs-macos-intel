@@ -553,6 +553,18 @@ foreach ($package in $activePackages) {
     $scope = if ($runtimeIds.Contains($package.id) -and $buildIds.Contains($package.id)) { 'runtime+build' } elseif ($runtimeIds.Contains($package.id)) { 'runtime' } else { 'build-only' }
     $source = if ($null -eq $package.source) { '' } else { [string]$package.source }
     $sourceKind = if ($source -like 'registry+*') { 'registry' } elseif ($source -like 'git+*') { 'git' } else { 'path' }
+    $resolution = $supportResolutions[$key]
+    if ($resolution.crateArchiveSha256) {
+        $expectedChecksum = [string]$resolution.crateArchiveSha256
+        $lockKey = "$key|$source"
+        if ($sourceKind -ne 'registry' -or $lockChecksums[$lockKey] -ne $expectedChecksum) {
+            throw "Upstream notice provenance for $key does not match the registry checksum in desktop/Cargo.lock."
+        }
+        $archivePath = Find-CrateArchive -Name $package.name -Version $package.version -ManifestPath $package.manifest_path
+        if (-not $archivePath -or (Get-FileSha256 -Path $archivePath) -ne $expectedChecksum) {
+            throw "Cached crate archive for $key is missing or does not match the verified upstream notice provenance."
+        }
+    }
     $licenseRaw = if ($null -eq $package.license) { '' } else { [string]$package.license }
     $licenseNormalized = Normalize-LicenseExpression $licenseRaw
     $licenseIds = @(Get-LicenseIds $licenseNormalized)
@@ -595,10 +607,9 @@ foreach ($package in $activePackages) {
         }
     }
 
-    # Verified pinned upstream texts resolving cached gaps.
+    # Verified upstream texts and evidence for cached gaps.
     $upstreamProvenance = $null
-    if ($supportResolutions.ContainsKey($key)) {
-        $resolution = $supportResolutions[$key]
+    if ($null -ne $resolution) {
         $sourceInfo = $supportSources[[string]$resolution.sourceId]
         foreach ($file in $sourceInfo.Files) {
             Add-ManifestNotice -Notices $notices -OutputRoot $OutputDirectory -SourcePath $file.StoredPath -BundleRelativePath "$packageBundleRelative/upstream/$($file.NoticePath)" -Kind 'upstream' -OriginalPath $file.NoticePath -Role $file.Role -SourceUrl $file.Url -Provenance $file.Derivation
@@ -613,6 +624,9 @@ foreach ($package in $activePackages) {
             pinnedCargoTomlSha256 = $resolution.pinnedCargoTomlSha256
             versionCheck = $resolution.versionCheck
             status = $resolution.status
+        }
+        if ($resolution.crateArchiveSha256) {
+            $upstreamProvenance.crateArchiveSha256 = $resolution.crateArchiveSha256
         }
         if ($resolution.notes) { $reviewNotes.Add([string]$resolution.notes) }
         if ([string]$resolution.status -eq 'gap') {
@@ -898,7 +912,7 @@ if ($allGaps.Count -eq 0) {
 $noticeLines.Add('')
 $noticeLines.Add('## License texts by package')
 $noticeLines.Add('')
-$noticeLines.Add('Notice paths are relative to this output directory. `cached-*` entries come from the locked crate payload/checkout; `upstream` entries were fetched from pinned upstream commits recorded in `manifest.json`; `supplemental` entries fill specific cached-payload gaps.')
+$noticeLines.Add('Notice paths are relative to this output directory. `cached-*` entries come from the locked crate payload/checkout; `upstream` entries record their individual pinned sources in `manifest.json`; `supplemental` entries fill specific cached-payload gaps. Files with the `evidence` role do not satisfy a license-text gap.')
 $noticeLines.Add('')
 $noticeLines.Add('| Package | Version | Scope | Declared license (normalized) | Notice files | Status |')
 $noticeLines.Add('| --- | --- | --- | --- | --- | --- |')

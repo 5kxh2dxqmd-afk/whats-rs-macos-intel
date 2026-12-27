@@ -243,6 +243,15 @@
           "sha256": "0d0543f21eccd301aaac17dd47e31e15e8bdbeb2be4bbd5645eb2355b33433ea",
           "bytes": 9293,
           "role": "evidence"
+        },
+        {
+          "noticePath": "REFERENCE-BSD-2-Clause.txt",
+          "storedPath": "upstream/spdx__license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/BSD-2-Clause.txt",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/c4a7237ec8f4654e867546f9f409749300f1bf4c/text/BSD-2-Clause.txt",
+          "sha256": "f32fb3b417a194167cfad068223fc975ba96c5960513a10f66a3c28720aec1df",
+          "bytes": 1267,
+          "role": "evidence",
+          "derivation": "SPDX v3.28.0 reference template for the BSD-2-Clause identifier linked from the pinned README. The template has copyright placeholders; it is not a wrapper notice and is not Cisco's OpenH264 license."
         }
       ]
     },
@@ -252,7 +261,7 @@
       "repo": "rust-once-mutex",
       "repository": "https://github.com/reem/rust-once-mutex",
       "pinnedCommit": "5d3d564184e752eced5f3a753906d21b80424716",
-      "pinnedCommitEvidence": "derived: no .cargo_vcs_info.json in crate; matched Cargo.toml name/version 0.1.1 at upstream release commit 5d3d564... (GitHub API commits list)",
+      "pinnedCommitEvidence": "derived: no .cargo_vcs_info.json; all five members of the locked archive byte-match the upstream release commit 5d3d564...",
       "files": [
         {
           "noticePath": "README.md",
@@ -463,6 +472,42 @@
           "sha256": "cdacc34974a954ea9ddb5da1a2ad19bcefaead7dfa9df6fd9421671ea5d19300",
           "bytes": 1394,
           "role": "evidence"
+        },
+        {
+          "noticePath": "LICENSE-APACHE",
+          "storedPath": "upstream/zowens__crc32c/66c7c4905a6cf624cb1e1cbc21e7dd3cbce6faa1/LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/zowens/crc32c/66c7c4905a6cf624cb1e1cbc21e7dd3cbce6faa1/LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358,
+          "role": "license",
+          "derivation": "Exact Apache-2.0 text from the maintainer's later crc32c 0.6.8 license-addition commit; absent from the locked archive and its VCS commit."
+        },
+        {
+          "noticePath": "LICENSE-MIT",
+          "storedPath": "upstream/zowens__crc32c/66c7c4905a6cf624cb1e1cbc21e7dd3cbce6faa1/LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/zowens/crc32c/66c7c4905a6cf624cb1e1cbc21e7dd3cbce6faa1/LICENSE-MIT",
+          "sha256": "10ee639af58890becf8c0751984e576cf6ef7d3f619cbfc47603d7be5eb77e01",
+          "bytes": 1082,
+          "role": "license",
+          "derivation": "Exact MIT text with Zack Owens attribution from the maintainer's later crc32c 0.6.8 license-addition commit; absent from the locked archive and its VCS commit."
+        },
+        {
+          "noticePath": "LICENSE-zlib.txt",
+          "storedPath": "upstream/madler__zlib/cacf7f1d4e3d44d871b605da3b647f07d718623f/LICENSE-zlib.txt",
+          "url": "https://raw.githubusercontent.com/madler/zlib/cacf7f1d4e3d44d871b605da3b647f07d718623f/zlib.h",
+          "sha256": "5b305a8fcbfac28f3238dfe6db82016dbc72b986be3034e843648f89ffc2bfb5",
+          "bytes": 1329,
+          "role": "license",
+          "derivation": "Exact leading /* ... */ comment plus LF from zlib v1.2.11 zlib.h; source SHA-256 4ddc82b4af931ab55f44d977bde81bfbc4151b5dcdccc03142831a301b5ec3c8. crc32c src/combine.rs points to the notice in zlib.h, without pinning a zlib revision."
+        },
+        {
+          "noticePath": "NOTICE-crc32.c.txt",
+          "storedPath": "upstream/madler__zlib/cacf7f1d4e3d44d871b605da3b647f07d718623f/NOTICE-crc32.c.txt",
+          "url": "https://raw.githubusercontent.com/madler/zlib/cacf7f1d4e3d44d871b605da3b647f07d718623f/crc32.c",
+          "sha256": "be87d18e1f13c8a02b5a14e7d6c08aaa3c1e3ace7b65968baf010d1107555682",
+          "bytes": 580,
+          "role": "attribution",
+          "derivation": "Exact leading /* ... */ comment plus LF from zlib v1.2.11 crc32.c; source SHA-256 a04af273e83ecc351bf3794974ab2098d8d960df4044b7b44734c41443ee26d0. The attribution matches the source attribution in the locked crc32c archive's src/combine.rs."
         }
       ]
     }
@@ -583,6 +628,7 @@
     {
       "name": "crc32c",
       "version": "0.6.8",
+      "crateArchiveSha256": "3a47af21622d091a8f0fb295b88bc886ac74efcc613efc19f5d0b21de5c89e47",
       "sourceId": "zowens/crc32c@254a861f7cc71bfe455e86f0e1d86e3c83c33390",
       "repository": "https://github.com/zowens/crc32c",
       "pinnedCommit": "254a861f7cc71bfe455e86f0e1d86e3c83c33390",
@@ -591,19 +637,19 @@
       "vcsDirty": false,
       "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/zowens/crc32c/254a861f7cc71bfe455e86f0e1d86e3c83c33390/Cargo.toml",
       "pinnedCargoTomlSha256": "99342c77e539bf3d549262dadd7d7ed646ce309b6dabde67a5a35b7c0faaca31",
-      "versionCheck": "matched Cargo.toml name/version",
+      "versionCheck": "matched pinned Cargo.toml name/version and all 16 non-generated crate files against the VCS tree",
       "status": "gap",
       "gaps": [
         {
-          "code": "no-license-file-in-pinned-upstream",
-          "message": "Pinned upstream commit 254a861... has no LICENSE/COPYING file; README states Apache-2.0 OR MIT but does not publish either full license text or a copyright notice."
+          "code": "supplemental-crate-license-review",
+          "message": "The locked archive and pinned release commit lack standalone license files. Apache-2.0 and Zack Owens's MIT notice are included from the later maintainer commit 66c7c49...; review their use for the locked release."
         },
         {
-          "code": "embedded-zlib-notice-unresolved",
-          "message": "Cached src/combine.rs states it is based on zlib crc32.c with Mark Adler copyright and refers to the zlib license; zlib license text and attribution are not included in the crate or pinned repo."
+          "code": "embedded-zlib-provenance-review",
+          "message": "The matching Mark Adler crc32.c attribution and corresponding zlib.h license are included from zlib v1.2.11. The crate points to the zlib branch, not a commit; review applicability and attribution for the translated code."
         }
       ],
-      "notes": "README.md from the pinned commit is retained as license-declaration evidence only; explicit gaps remain."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The supplemental license texts and zlib notices are individually pinned and hashed; they were not part of the original crate archive."
     },
     {
       "name": "dasp_sample",
@@ -736,15 +782,16 @@
     {
       "name": "oncemutex",
       "version": "0.1.1",
+      "crateArchiveSha256": "44d11de466f4a3006fe8a5e7ec84e93b79c70cb992ae0aa0eb631ad2df8abfe2",
       "sourceId": "reem/rust-once-mutex@5d3d564184e752eced5f3a753906d21b80424716",
       "repository": "https://github.com/reem/rust-once-mutex",
       "pinnedCommit": "5d3d564184e752eced5f3a753906d21b80424716",
       "vcsPath": "",
-      "vcsEvidence": "derived: no .cargo_vcs_info.json in crate; matched Cargo.toml name/version 0.1.1 at upstream release commit 5d3d564... (GitHub API commits list)",
+      "vcsEvidence": "derived: no .cargo_vcs_info.json; all five members of the locked archive byte-match the upstream release commit 5d3d564...",
       "vcsDirty": false,
       "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/reem/rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/Cargo.toml",
       "pinnedCargoTomlSha256": "0e2b98e3bed86c97c0e463d75dd95deeb58df5b00ae8b5f5599001e9326ced9e",
-      "versionCheck": "matched Cargo.toml name/version",
+      "versionCheck": "matched pinned Cargo.toml name/version and all five crate files against the VCS tree",
       "status": "gap",
       "gaps": [
         {
@@ -752,11 +799,12 @@
           "message": "Pinned release commit 5d3d564... has no LICENSE/COPYING file; README only states MIT/Apache-2.0 without full license texts or a copyright notice."
         }
       ],
-      "notes": "README.md from the pinned commit is retained as license-declaration evidence only; explicit gap remains. Upstream commit was derived (crate payload lacks .cargo_vcs_info.json)."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. Relicensing commit 5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821 changed only the manifest and README declarations; upstream issue #5 contains a suggested boilerplate, not an adopted crate copyright notice."
     },
     {
       "name": "openh264",
       "version": "0.9.10",
+      "crateArchiveSha256": "5a30840cd2b2cd6ae39af2544f66adf55357f68e0e4938a096fe0e9f8f412b59",
       "sourceId": "ralfbiedert/openh264-rs@8c6f1ccd38525d00afe9321c0c5cd90576f14cba",
       "repository": "https://github.com/ralfbiedert/openh264-rs",
       "pinnedCommit": "8c6f1ccd38525d00afe9321c0c5cd90576f14cba",
@@ -765,7 +813,7 @@
       "vcsDirty": false,
       "pinnedCargoTomlUrl": "https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/openh264/Cargo.toml",
       "pinnedCargoTomlSha256": "fed4892d8dc7ad14826eed1882598b116182e0574e5ef2799c31becafbac89a0",
-      "versionCheck": "workspace Cargo.toml version matches",
+      "versionCheck": "matched workspace Cargo.toml version, v0.9.10 tag, and all 29 non-generated crate files against the VCS tree",
       "status": "gap",
       "gaps": [
         {
@@ -773,7 +821,7 @@
           "message": "Pinned commit 8c6f1cc... has no LICENSE file for the openh264 wrapper crate; README states wrapper code is BSD-2-Clause (Ralf Biedert) and core OpenH264 is BSD-2 (Cisco, cached in openh264-sys2/upstream/LICENSE), but no standalone wrapper copyright/license text file is published."
         }
       ],
-      "notes": "README.md from the pinned commit is retained as evidence only; core OpenH264 BSD-2 text is separately cached in openh264-sys2/upstream/LICENSE; wrapper notice gap remains."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The pinned README and separately sourced SPDX BSD-2-Clause template are evidence only; Cisco's cached core notice is separate. The wrapper notice and H.264 patent review remain open."
     },
     {
       "name": "profiling",

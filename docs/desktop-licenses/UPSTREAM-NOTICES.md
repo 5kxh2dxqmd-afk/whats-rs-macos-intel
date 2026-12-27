@@ -22,8 +22,9 @@ resolution status is:
 
 - **34 of 37** previously missing packages resolved from verified pinned
   upstream sources or pinned source-file headers.
-- **3 explicit gaps remain**: `crc32c 0.6.8`, `oncemutex 0.1.1`, and
-  `openh264 0.9.10` (see below).
+- **3 packages remain blocked**: `crc32c 0.6.8` now has supplemental
+  upstream notices to review, and `oncemutex 0.1.1` and `openh264 0.9.10`
+  still lack crate-specific notice texts (see below).
 - **2 supplemental notices added** from already-verified cached payloads for
   known metadata/notice gaps: full Apache-2.0 text for `fastframe-ui 0.20.0`
   (its NOTICE names gpui-kit Apache-2.0 but ships no full text) and the SQLite
@@ -32,17 +33,24 @@ resolution status is:
 ## Provenance and verification method
 
 The upstream files were retrieved with public HTTPS GET requests to
-`raw.githubusercontent.com` at the exact commit recorded in each package's
-crate payload `.cargo_vcs_info.json` (`git.sha1`). No credentials, tokens,
-secrets, cloning, or downloaded-code execution were used.
+`raw.githubusercontent.com`, normally at the commit recorded in the package's
+`.cargo_vcs_info.json` (`git.sha1`). The `oncemutex` release commit was matched
+from its archive contents; separately pinned supplemental sources are
+identified below. No credentials, tokens, secrets, cloning, or
+downloaded-code execution were used.
 
 - For each package, the pinned commit's `Cargo.toml` was checked against the
   package name/version (37/37 matched; older workspace crates use their
   package subdirectory or workspace version).
-- `oncemutex 0.1.1` has no `.cargo_vcs_info.json` in the crate payload; its
-  release commit `5d3d564184e752eced5f3a753906d21b80424716` was matched by its
-  pinned `Cargo.toml` name/version `0.1.1` (`README.md` states
-  `MIT/Apache-2.0`, but the repository publishes no LICENSE file).
+- For the three remaining packages, the exact crates.io download and cached
+  `.crate` matched the sparse registry index checksum and `desktop/Cargo.lock`.
+  GitHub commit snapshots were compared byte-for-byte with the archive
+  members. For modern crates, compare `Cargo.toml.orig` to upstream
+  `Cargo.toml` and exclude the normalized `Cargo.toml`, `.cargo_vcs_info.json`
+  and packaged `Cargo.lock`. For `oncemutex`, all archive members, including
+  `Cargo.toml`, were compared directly. Reproduction inputs and counts are
+  below; the offline assembler checks the recorded SHA-256 against both the
+  lockfile and cached archive before using the package's notice evidence.
 - License/notice files fetched were limited to text files (no HTML/binary,
   <=1 MiB), and each is stored with the exact SHA-256 recorded in
   `upstream-sources.json`. `packaging/desktop-crate-notices.ps1` re-verifies
@@ -89,29 +97,42 @@ secrets, cloning, or downloaded-code execution were used.
 
 ## Explicit unresolved gaps
 
-These three active packages remain gaps in both `upstream-sources.json` and the
-assembled manifest. Their pinned README files are retained only as license
-declaration evidence, not as substitute license texts.
+The three package entries remain `gap` in `upstream-sources.json` and the
+assembled manifest. The notice data records what was found and where.
 
-1. **`crc32c 0.6.8`** — pinned commit `254a861f7cc71bfe455e86f0e1d86e3c83c33390` has no
-   LICENSE/COPYING file. `README.md` declares Apache-2.0 OR MIT with links,
-   but neither full license text nor a copyright notice is published there.
-   Cached `src/combine.rs` also states it is based on zlib's `crc32.c`
-   (Copyright Mark Adler) and refers to the zlib license; the zlib license
-   text/attribution is not included in the crate or pinned repo. Needs
-   upstream/authoritative text resolution and counsel review.
-2. **`oncemutex 0.1.1`** — pinned release commit
-   `5d3d564184e752eced5f3a753906d21b80424716` has no LICENSE/COPYING file;
-   `README.md` states only `MIT/Apache-2.0`. Full texts and a copyright notice
-   are not published at that commit. Needs upstream clarification or a
-   counsel-approved source for the texts/attribution.
-3. **`openh264 0.9.10`** — pinned commit
-   `8c6f1ccd38525d00afe9321c0c5cd90576f14cba` has no wrapper LICENSE file.
-   `README.md` states wrapper code is BSD-2-Clause (Ralf Biedert) and the core
-   OpenH264 library is BSD-2 (Cisco; cached separately as
-   `openh264-sys2/upstream/LICENSE`), but no standalone wrapper
-   copyright/license text is published. Needs wrapper license/attribution
-   resolution; H.264 patent review remains separately unresolved.
+| Package | Locked archive SHA-256 | Matching upstream commit | Files matched |
+| --- | --- | --- | ---: |
+| [`crc32c 0.6.8`](https://static.crates.io/crates/crc32c/crc32c-0.6.8.crate) | `3a47af21622d091a8f0fb295b88bc886ac74efcc613efc19f5d0b21de5c89e47` | [`254a861f7cc71bfe455e86f0e1d86e3c83c33390`](https://github.com/zowens/crc32c/tree/254a861f7cc71bfe455e86f0e1d86e3c83c33390) | 16 |
+| [`oncemutex 0.1.1`](https://static.crates.io/crates/oncemutex/oncemutex-0.1.1.crate) | `44d11de466f4a3006fe8a5e7ec84e93b79c70cb992ae0aa0eb631ad2df8abfe2` | [`5d3d564184e752eced5f3a753906d21b80424716`](https://github.com/reem/rust-once-mutex/tree/5d3d564184e752eced5f3a753906d21b80424716) | 5 |
+| [`openh264 0.9.10`](https://static.crates.io/crates/openh264/openh264-0.9.10.crate) | `5a30840cd2b2cd6ae39af2544f66adf55357f68e0e4938a096fe0e9f8f412b59` | [`8c6f1ccd38525d00afe9321c0c5cd90576f14cba`](https://github.com/ralfbiedert/openh264-rs/tree/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/openh264) | 29 |
+
+1. **`crc32c 0.6.8`** — the exact archive and its VCS commit have no
+   standalone license files. The maintainer's later
+   [license-addition commit](https://github.com/zowens/crc32c/commit/66c7c4905a6cf624cb1e1cbc21e7dd3cbce6faa1)
+   still declares version `0.6.8` and supplies full `LICENSE-APACHE` and
+   `LICENSE-MIT` (copyright Zack Owens); both are bundled byte-for-byte.
+   The locked `src/combine.rs` identifies itself as a Rust translation of
+   zlib's `crc32.c` and reproduces its Mark Adler attribution. Bundle the
+   matching `crc32.c` attribution and referenced `zlib.h` license from pinned
+   zlib `v1.2.11` (`cacf7f1d4e3d44d871b605da3b647f07d718623f`). Both are
+   the exact leading C comment plus its following LF, with full-source hashes
+   in `upstream-sources.json`. The crate does not identify a zlib revision.
+   Review application of the later crate notices and zlib provenance before
+   clearing the block.
+2. **`oncemutex 0.1.1`** — all five archive members match the release commit
+   despite the absence of `.cargo_vcs_info.json`. Its
+   [relicensing commit](https://github.com/reem/rust-once-mutex/commit/5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821)
+   changed only the manifest and README declarations to `MIT/Apache-2.0`.
+   The boilerplate proposed in [upstream issue #5](https://github.com/reem/rust-once-mutex/issues/5)
+   was not added to the release. Crate-specific texts/attribution still need
+   upstream clarification or review.
+3. **`openh264 0.9.10`** — the release tag and the archive's VCS metadata
+   identify the same commit. Its README names Ralf Biedert and links the
+   BSD-2-Clause license. A pinned SPDX BSD-2-Clause template is bundled as
+   evidence; it has copyright placeholders, and there is no wrapper notice
+   at the release commit. Cisco's core notice is separately cached as
+   `openh264-sys2/upstream/LICENSE`. Wrapper attribution and the separate
+   H.264 patent review remain open.
 
 ## Assembler usage
 
@@ -160,7 +181,7 @@ the scoped [`docs/desktop-licenses/.gitattributes`](.gitattributes)
 (`upstream/** -text` and `upstream-sources.json -text`), so the recorded SHA-256
 values continue to match after checkouts.
 
-## Outstanding issues beyond the 3 text gaps
+## Outstanding issues beyond the three packages
 
 - Default desktop packaging now correctly blocks on the 3 explicit crate
   notice/source gaps; only the non-distributable `-LocalSmokeOnly` path can
