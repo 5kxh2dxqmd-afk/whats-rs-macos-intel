@@ -135,7 +135,7 @@ The [Windows workflow](.github/workflows/windows.yml) builds and tests version t
 
 Synthetic checks for this tree: the bridge suite passed **268** tests on both the pinned npm Baileys 7.3.1 build and the isolated upstream candidate `cf8c754` built by `packaging/build-preview-bridge.ps1`; desktop `cargo test --locked --lib` passed **3,696** tests (0 failed, 27 ignored); legacy `cargo test --locked -p dak` passed **262** tests (0 failed, 6 ignored); and desktop `cargo check` passed. No live WhatsApp or paired-device verification is recorded.
 
-Default desktop distribution packaging remains blocked by the legal-review gate: the explicit notice/source gap list is empty, but 15 legal-review items remain open. Only `-LocalSmokeOnly` packaging creates a ZIP, as a distinctly named non-distributable local smoke artifact. See [desktop preview notes](docs/releases/desktop-preview.md) for earlier-tree PowerShell steps and smoke evidence (it predates the current tree), the [port matrix](docs/desktop-port-matrix.md) for current coverage, and [UPSTREAM.md](UPSTREAM.md) for provenance, attribution, notices, and the refresh procedure.
+Default desktop distribution packaging remains blocked by the legal-review gate: the explicit notice/source gap list is empty, but 15 legal-review items remain open. Only `-LocalSmokeOnly` packaging creates a ZIP, as a distinctly named non-distributable local smoke artifact. See [desktop preview notes](docs/releases/desktop-preview.md) for reproducible PowerShell steps, verification and smoke/soak evidence, the legal-review gate and full limitations, the [port matrix](docs/desktop-port-matrix.md) for current coverage, and [UPSTREAM.md](UPSTREAM.md) for provenance, attribution, notices, and the refresh procedure.
 
 ## Contribute
 

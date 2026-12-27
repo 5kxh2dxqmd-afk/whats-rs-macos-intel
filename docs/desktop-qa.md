@@ -1,6 +1,6 @@
-# Windows preview QA checklist (working tree)
+# Windows preview QA checklist (base checkpoint `4236d05`)
 
-**Status: draft checklist, not executed.** This was prepared by static inspection of the current working tree (base `1e68714` plus uncommitted changes) on 2026-12-28. No build, package, automated test, offline smoke, proxy run, MCP session, migration run, or live WhatsApp check was performed while preparing it. Every expected result below is something to verify, not a claim that the behavior works.
+**Status: draft checklist, not executed.** This was prepared by static inspection of the current working tree (base checkpoint `4236d05` plus uncommitted changes) on 2026-12-28. No build, package, automated test, offline smoke, proxy run, MCP session, migration run, or live WhatsApp check was performed while preparing it. Every expected result below is something to verify, not a claim that the behavior works. Current synthetic checks, packaged smoke/soak evidence and build/package instructions are recorded in [desktop preview notes](releases/desktop-preview.md) and the [port matrix](desktop-port-matrix.md); that evidence does not execute this checklist or make its live/device checks pass.
 
 Use only a spare WhatsApp account and synthetic data. Do not put pairing codes, QR images, session/auth files, profile databases, encrypted backups, recovery keys, real contact details, or real chat text in the QA record, screenshots, or logs.
 
@@ -8,7 +8,7 @@ Use only a spare WhatsApp account and synthetic data. Do not put pairing codes, 
 
 - Mark a check **Pass** only after running it against a recorded local-smoke-only ZIP built from this working tree, with the bridge build (candidate or baseline) clearly identified.
 - Record the ZIP SHA-256, whether `bridge\BAILEYS-PREVIEW.txt` is present and its bundle/lock hashes, Windows version, tester/date, and the result per check ID. Do not record account identifiers.
-- Previous `docs/releases/desktop-preview.md` and `docs/desktop-port-matrix.md` results predate parts of this working tree and are not evidence for these checks.
+- Synthetic/offline verification recorded in `docs/releases/desktop-preview.md` and `docs/desktop-port-matrix.md` is not evidence that the live/device checks below passed; execute each check against the recorded artifact and bridge build.
 - Stop and report without collecting personal data if: data appears outside the isolated profile or Locked tab; a locked chat is disclosed; a failed/cleared/imported action changes the wrong messages; a plaintext backup or session file is copied; an MCP tool discloses messages; a proxy-configured run connects directly or echoes credentials; or an action reaches WhatsApp unexpectedly.
 - Synthetic tests exist in the working tree for these areas, but they are not a substitute for the checks below. Test presence is not a passing result. In particular, unit/helper tests do not prove the desktop backend dispatches an event to the UI.
 
