@@ -3744,6 +3744,30 @@ msgstr "Dit nummer zit niet op WhatsApp"
 msgid "Not connected to WhatsApp"
 msgstr "Niet verbonden met WhatsApp"
 
+#: src/backend/baileys.rs:384 src/backend/baileys.rs:744
+msgid "The bridge is unavailable. Reconnect before unlinking."
+msgstr "De verbindingsservice is niet beschikbaar. Maak opnieuw verbinding voordat je dit apparaat ontkoppelt."
+
+#: src/backend/baileys.rs:442
+msgid "Wait for WhatsApp to connect before unlinking."
+msgstr "Wacht tot WhatsApp verbinding heeft gemaakt voordat je dit apparaat ontkoppelt."
+
+#: src/backend/baileys.rs:616
+msgid "Could not request a pairing code from WhatsApp."
+msgstr "Er kon geen koppelcode worden aangevraagd bij WhatsApp."
+
+#: src/backend/baileys.rs:639
+msgid "Could not unlink this device from WhatsApp."
+msgstr "Dit apparaat kon niet worden ontkoppeld van WhatsApp."
+
+#: src/backend/baileys.rs:697
+msgid "WhatsApp did not confirm the message."
+msgstr "WhatsApp heeft het bericht niet bevestigd."
+
+#: src/backend/baileys.rs:728
+msgid "Wait for the WhatsApp linking screen before requesting a pairing code."
+msgstr "Wacht tot het koppelscherm van WhatsApp verschijnt voordat je een koppelcode aanvraagt."
+
 #: src/app.rs:1305 src/app.rs:11315
 msgid "Enter a valid international phone number"
 msgstr "Voer een geldig internationaal telefoonnummer in"

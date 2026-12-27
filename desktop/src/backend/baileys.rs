@@ -15,7 +15,7 @@ use tokio::time::{Instant, interval, timeout};
 
 use super::{Command, Event, LinkStatus, Refusal, Unsent, Waker, baileys_mapping};
 use crate::archive::Archive;
-use crate::i18n::Locale;
+use crate::i18n::{Locale, gettext};
 use crate::model::{Chat, ChatKind, Delivery, ReplyTarget};
 use crate::paths::AccountDirs;
 
@@ -202,8 +202,10 @@ pub(super) async fn run(
             .and_then(|()| Archive::open(&bridge_dirs.archive_db()));
         match opened {
             Ok(archive) => {
-                let mut worker = Worker::new(&ui, archive);
-                match worker.run(&config, &mut commands).await {
+                let mut worker = Worker::new(&ui, archive, locale);
+                let result = worker.run(&config, &mut commands).await;
+                locale = worker.locale;
+                match result {
                     Ok(Action::Remove) => {
                         drop(worker);
                         // The UI removes the rest of the account's folders.
@@ -260,6 +262,7 @@ pub(super) async fn run(
 struct Worker<'a> {
     ui: &'a Ui,
     archive: Archive,
+    locale: Locale,
     mapping: baileys_mapping::Mapping,
     link: LinkStatus,
     me: Option<String>,
@@ -269,10 +272,11 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(ui: &'a Ui, archive: Archive) -> Self {
+    fn new(ui: &'a Ui, archive: Archive, locale: Locale) -> Self {
         Self {
             ui,
             archive,
+            locale,
             mapping: baileys_mapping::Mapping::default(),
             link: LinkStatus::Starting,
             me: None,
@@ -284,7 +288,10 @@ impl<'a> Worker<'a> {
 
     fn link(&mut self, link: LinkStatus) {
         if self.link != link {
-            if matches!(link, LinkStatus::Disconnected { .. } | LinkStatus::LoggedOut) {
+            if matches!(
+                link,
+                LinkStatus::Disconnected { .. } | LinkStatus::LoggedOut
+            ) {
                 self.ui.emit(Event::Syncing(false));
             }
             self.ui.link(link.clone());
@@ -374,7 +381,10 @@ impl<'a> Worker<'a> {
                         Some(Command::RemoveAccount) => return Ok(Action::Remove),
                         Some(Command::Reconnect | Command::Relink | Command::Resumed) => break,
                         Some(Command::Unlink) => {
-                            self.ui.emit(Event::Error("The bridge is unavailable. Reconnect before unlinking.".into()));
+                            self.ui.emit(Event::Error(gettext(
+                                self.locale,
+                                "The bridge is unavailable. Reconnect before unlinking.",
+                            ).into_owned()));
                         }
                         Some(command) => { self.command(command, None)?; }
                     }
@@ -429,7 +439,10 @@ impl<'a> Worker<'a> {
                 command = commands.recv() => match command {
                     None | Some(Command::Shutdown) => Action::Stop,
                     Some(Command::Unlink) if before_hello.is_some() => {
-                        self.ui.emit(Event::Error("Wait for WhatsApp to connect before unlinking.".into()));
+                        self.ui.emit(Event::Error(gettext(
+                            self.locale,
+                            "Wait for WhatsApp to connect before unlinking.",
+                        ).into_owned()));
                         Action::Continue
                     }
                     Some(command) => self.command(command, before_hello.is_none().then_some(&mut *bridge))?,
@@ -600,7 +613,11 @@ impl<'a> Worker<'a> {
                     });
                 } else {
                     self.ui.emit(Event::Error(
-                        "Could not request a pairing code from WhatsApp.".into(),
+                        gettext(
+                            self.locale,
+                            "Could not request a pairing code from WhatsApp.",
+                        )
+                        .into_owned(),
                     ));
                 }
             }
@@ -619,7 +636,8 @@ impl<'a> Worker<'a> {
                     self.logged_out()?;
                 } else if ok.is_none() {
                     self.ui.emit(Event::Error(
-                        "Could not unlink this device from WhatsApp.".into(),
+                        gettext(self.locale, "Could not unlink this device from WhatsApp.")
+                            .into_owned(),
                     ));
                 }
             }
@@ -675,8 +693,9 @@ impl<'a> Worker<'a> {
             }
         }
         if !confirmed {
-            self.ui
-                .emit(Event::Error("WhatsApp did not confirm the message.".into()));
+            self.ui.emit(Event::Error(
+                gettext(self.locale, "WhatsApp did not confirm the message.").into_owned(),
+            ));
         }
         Ok(())
     }
@@ -688,6 +707,7 @@ impl<'a> Worker<'a> {
     ) -> crate::archive::Result<Action> {
         match command {
             Command::Shutdown => return Ok(Action::Stop),
+            Command::SetLocale(locale) => self.locale = locale,
             Command::Reconnect | Command::Relink | Command::Resumed => {
                 if matches!(self.link, LinkStatus::LoggedOut)
                     && let Some(bridge) = bridge
@@ -705,8 +725,11 @@ impl<'a> Worker<'a> {
                     bridge.ask("pair", json!({ "phone": phone }), Request::Pair(phone));
                 } else {
                     self.ui.emit(Event::Error(
-                        "Wait for the WhatsApp linking screen before requesting a pairing code."
-                            .into(),
+                        gettext(
+                            self.locale,
+                            "Wait for the WhatsApp linking screen before requesting a pairing code.",
+                        )
+                        .into_owned(),
                     ));
                 }
             }
@@ -718,7 +741,11 @@ impl<'a> Worker<'a> {
                     return Ok(Action::Remove);
                 } else {
                     self.ui.emit(Event::Error(
-                        "The bridge is unavailable. Reconnect before unlinking.".into(),
+                        gettext(
+                            self.locale,
+                            "The bridge is unavailable. Reconnect before unlinking.",
+                        )
+                        .into_owned(),
                     ));
                 }
             }
@@ -1214,11 +1241,29 @@ mod tests {
             events,
             waker: Waker::default(),
         };
-        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap());
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
         assert_eq!(worker.resume_sequence("first").unwrap(), 0);
         worker.archive.set_meta(SEQUENCE_KEY, "42").unwrap();
         assert_eq!(worker.resume_sequence("first").unwrap(), 42);
         assert_eq!(worker.resume_sequence("replacement").unwrap(), 0);
+    }
+
+    #[test]
+    fn bridge_toasts_follow_a_locale_change() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui {
+            events,
+            waker: Waker::default(),
+        };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
+        worker
+            .command(Command::SetLocale(Locale::Dutch), None)
+            .unwrap();
+        worker.command(Command::Unlink, None).unwrap();
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            Event::Error(message) if message == "De verbindingsservice is niet beschikbaar. Maak opnieuw verbinding voordat je dit apparaat ontkoppelt."
+        ));
     }
 
     #[test]
@@ -1229,7 +1274,7 @@ mod tests {
             events,
             waker: Waker::default(),
         };
-        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap());
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
         worker.set_account("10000002@s.whatsapp.net").unwrap();
         let start = json!({
             "event": "presence", "chat": GROUP, "participant": CHAT, "online": true, "typing": true,
@@ -1350,7 +1395,7 @@ createInterface({ input: process.stdin }).on('line', line => {
             events,
             waker: Waker::default(),
         };
-        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap());
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::default());
         let (send, mut commands) = mpsc::unbounded_channel();
         let drive = async {
             let mut saw_qr = false;

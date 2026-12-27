@@ -3476,6 +3476,30 @@ msgstr ""
 msgid "Not connected to WhatsApp"
 msgstr ""
 
+#: src/backend/baileys.rs:384 src/backend/baileys.rs:744
+msgid "The bridge is unavailable. Reconnect before unlinking."
+msgstr ""
+
+#: src/backend/baileys.rs:442
+msgid "Wait for WhatsApp to connect before unlinking."
+msgstr ""
+
+#: src/backend/baileys.rs:616
+msgid "Could not request a pairing code from WhatsApp."
+msgstr ""
+
+#: src/backend/baileys.rs:639
+msgid "Could not unlink this device from WhatsApp."
+msgstr ""
+
+#: src/backend/baileys.rs:697
+msgid "WhatsApp did not confirm the message."
+msgstr ""
+
+#: src/backend/baileys.rs:728
+msgid "Wait for the WhatsApp linking screen before requesting a pairing code."
+msgstr ""
+
 #: src/app.rs:1305 src/app.rs:11315
 msgid "Enter a valid international phone number"
 msgstr ""
