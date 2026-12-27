@@ -11,7 +11,7 @@ All checks below are local synthetic checks; none contacted WhatsApp.
 - **Bridge:** `npm test` in `bridge/` passed **133 tests** before the desktop integration was committed.
 - **Desktop library:** `cargo test --locked --lib` in `desktop/` passed **3,473 tests, 27 ignored**, at commit `6e5ed59`. The ignored tests were not run.
 - **Earlier debug ZIP smoke:** before the whats-rs Preview branding changes (and before the current crate-notice gate), a **debug** desktop build was packaged as a preview ZIP and passed `packaging/smoke-desktop.ps1` against an offline simulated bridge. It showed a responsive window, completed the `hello` and `connect` handshake, and shut down cleanly with the bridge acknowledging `shutdown`. The historical ZIP had SHA-256 `e0411f76dcb2666510fa468f33f3b3a7788e92afa5edd34911c4c7fa45f44ca0`. It is not a release artifact and predates the current branding and license gate.
-- **No optimized build verification:** no `--release` desktop executable or ZIP has been built and smoke-verified in this work. Do not describe the optimized build as verified.
+- **Optimized Windows x64 build:** verified the `whats-rs Preview` product metadata and the local-only ZIP (SHA-256 `e097c5a36a141bdc588db197898e7ffe1558aaa3967e406c0703550bc20dbe30`). The extracted app opened a responsive window, completed `hello` and `connect` with the simulated bridge, and shut down cleanly. The linker warned about missing OpenSSL debug symbols.
 
 Not verified at all: a live WhatsApp connection (QR or phone pairing), receiving or sending real messages, migration, MCP, media, or calls. See [Limitations](#limitations).
 

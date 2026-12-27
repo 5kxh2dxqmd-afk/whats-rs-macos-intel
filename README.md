@@ -130,7 +130,9 @@ The [Windows workflow](.github/workflows/windows.yml) builds and tests version t
 
 ### Isolated desktop preview (`desktop/`)
 
-`desktop/` is a partial import of [ZapFast](https://github.com/crmne/zapfast) at commit `3e8b862`, now developed and packaged as an isolated, experimental Windows x64 desktop preview. It is excluded from the root Cargo workspace, CI, root `packaging/package.ps1`, and published releases; **there is no public preview release**. The default and supported client is unchanged: the iced UI and Rust engine in `crates/dak` with the Baileys bridge in `bridge/`. The preview is built separately from `desktop/` with the built `bridge/dist` and Node.js 26.3.1, packaged by `packaging/package-desktop.ps1`, and keeps its own `whats-rs-preview` profile namespace with no migration from the default client. Local checks at `6e5ed59` passed 133 bridge tests and 3,473 desktop library tests (27 ignored); an earlier debug ZIP passed simulated-bridge window, `hello`/`connect`, and shutdown smoke before branding changes. No live WhatsApp connection or optimized build has been verified.
+`desktop/` combines a partial import of [ZapFast](https://github.com/crmne/zapfast) at `3e8b862` with our Baileys bridge. This Windows x64 preview uses a separate `whats-rs-preview` profile and has no migration from the supported client in `crates/dak`. It is excluded from the root workspace, CI and public releases.
+
+Local checks passed: 133 bridge tests and 3,473 desktop library tests (27 ignored). The optimized Windows ZIP passed an offline launch, simulated bridge handshake and shutdown. Live WhatsApp operation remains unverified.
 
 Default desktop packaging is blocked by a license gate until three crate notice/source gaps (`crc32c`, `oncemutex`, `openh264`) are resolved; `-LocalSmokeOnly` only creates a distinctly named, non-distributable local smoke ZIP. The preview has no MCP, media, or calls parity. See [desktop preview notes](docs/releases/desktop-preview.md) for reproducible PowerShell steps, the license gate and full limitations, and [UPSTREAM.md](UPSTREAM.md) for provenance, attribution, notices, and the refresh procedure.
 
