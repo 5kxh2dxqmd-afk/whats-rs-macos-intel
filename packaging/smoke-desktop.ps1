@@ -62,7 +62,7 @@ requests.on('line', (line) => {
 
 # The desktop creates a Windows archive credential even for an empty profile.
 # Match desktop/src/archive/encryption.rs and remove only this run's exact target.
-$credentialCleanup = @'
+$nativeHelpers = @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -118,6 +118,64 @@ public static class DesktopSmokeCredential
         }
     }
 }
+
+public static class DesktopSmokeWindow
+{
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(WindowCallback callback, IntPtr parameter);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetWindow(IntPtr window, uint command);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wParam,
+        IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    private static bool BelongsTo(IntPtr window, int processId)
+    {
+        return GetWindowThreadProcessId(window, out uint owner) != 0 && owner == processId;
+    }
+
+    public static IntPtr FindResponsive(int processId)
+    {
+        const uint GetOwner = 4, NullMessage = 0, AbortIfHung = 2, ErrorOnExit = 32;
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((window, parameter) =>
+        {
+            if (!BelongsTo(window, processId) || !IsWindowVisible(window) ||
+                GetWindow(window, GetOwner) != IntPtr.Zero)
+                return true;
+            if (SendMessageTimeoutW(window, NullMessage, IntPtr.Zero, IntPtr.Zero,
+                    AbortIfHung | ErrorOnExit, 200, out _) == IntPtr.Zero)
+                return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    public static bool Close(IntPtr window, int processId)
+    {
+        const uint CloseMessage = 0x0010;
+        return BelongsTo(window, processId) &&
+            PostMessageW(window, CloseMessage, IntPtr.Zero, IntPtr.Zero);
+    }
+}
 '@
 
 function Get-FixtureProcess {
@@ -165,10 +223,12 @@ try {
 {"keep_running_in_background":false,"notifications":false,"check_for_updates":false,"download_updates_automatically":false}
 '@
     Set-Content -LiteralPath $fixture -Value $fixtureSource -Encoding utf8NoBOM
-    if (!('DesktopSmokeCredential' -as [type])) { Add-Type -TypeDefinition $credentialCleanup }
+    if (!('DesktopSmokeWindow' -as [type])) { Add-Type -TypeDefinition $nativeHelpers }
 
     $info = [Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute = $false
+    # The debug executable has a console subsystem, but creates its own GUI later.
+    $info.CreateNoWindow = $true
     $info.WorkingDirectory = $unpacked
     $info.Environment['DAK_DATA'] = $profile
     $info.Environment['DAK_BRIDGE'] = $fixture
@@ -178,7 +238,6 @@ try {
         [void]$info.Environment.Remove($variable)
     }
     $app = [Diagnostics.Process]::Start($info)
-    if (!$app.WaitForInputIdle(30000)) { throw 'The preview did not start a window event loop.' }
 
     $startup = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -186,20 +245,19 @@ try {
         if (Test-Path -LiteralPath (Join-Path $markers 'protocol-error')) {
             throw 'The desktop sent an unexpected request to the offline fixture.'
         }
-        $app.Refresh()
-        $windowReady = $app.MainWindowHandle -ne [IntPtr]::Zero -and $app.Responding
+        $window = [DesktopSmokeWindow]::FindResponsive($app.Id)
         $handshakeReady = (Test-Path -LiteralPath (Join-Path $markers 'hello')) -and
             (Test-Path -LiteralPath (Join-Path $markers 'ready'))
-        if ($windowReady -and $handshakeReady) { break }
+        if ($window -ne [IntPtr]::Zero -and $handshakeReady) { break }
         Start-Sleep -Milliseconds 100
     } while ($startup.Elapsed.TotalSeconds -lt 30)
-    if (!$windowReady) { throw 'The preview did not show a responsive window.' }
+    if ($window -eq [IntPtr]::Zero) { throw 'The preview did not show a responsive window.' }
     if (!$handshakeReady) { throw 'The offline bridge did not complete hello and connect.' }
     $bridge = Get-FixtureProcess
     if (!$bridge -or $bridge.HasExited) { throw 'The bundled Node fixture is not running.' }
 
     # Target only the window owned by the exact process created above.
-    if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
+    if (![DesktopSmokeWindow]::Close($window, $app.Id) -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
         throw 'The preview did not shut down cleanly after its window was closed.'
     }
     if (!$bridge.WaitForExit(5000) -or $bridge.ExitCode -ne 0 -or
