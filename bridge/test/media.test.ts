@@ -141,7 +141,11 @@ function breakStop(player: any) {
 
 test('MediaSession.destroy still tears down media and listeners when videoPlayer.stop throws', () => {
   const call = new FakeCall();
-  const session = new MediaSession({ call: call as never, plan: PLAN });
+  const session = new MediaSession({
+    call: call as never,
+    plan: PLAN,
+    spawn: (_cmd, args) => new FakeProcess(args) as unknown as ChildProcess,
+  });
   let restore: (() => void) | undefined;
   try {
     session.enableVideo();
@@ -166,7 +170,11 @@ test('MediaSession.destroy still tears down media and listeners when videoPlayer
 
 test('MediaSession.disableVideo keeps cleaning up when videoPlayer.stop throws', () => {
   const call = new FakeCall();
-  const session = new MediaSession({ call: call as never, plan: PLAN });
+  const session = new MediaSession({
+    call: call as never,
+    plan: PLAN,
+    spawn: (_cmd, args) => new FakeProcess(args) as unknown as ChildProcess,
+  });
   let restore: (() => void) | undefined;
   try {
     session.enableVideo();
