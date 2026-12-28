@@ -1432,11 +1432,6 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
                 .push(Action::OpenUrl(crate::SOURCE_URL.to_owned()));
         }
         theme::text(ui, "·", theme::regular(13.0), palette.dim);
-        if theme::link(ui, "whats-rs", theme::medium(13.0), palette.link).clicked() {
-            app.actions
-                .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
-        }
-        theme::text(ui, "·", theme::regular(13.0), palette.dim);
         if theme::link(ui, "fastframe", theme::medium(13.0), palette.link).clicked() {
             app.actions
                 .push(Action::OpenUrl("https://fastframe.dev".to_owned()));
