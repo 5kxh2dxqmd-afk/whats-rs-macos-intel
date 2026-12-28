@@ -99,9 +99,9 @@ basics. The advisory findings were:
   files. RepoRelief v1.1.0 uses filename and directory heuristics only; it cannot see
   Rust inline `#[cfg(test)]` tests or bridge feature-level tests, so treat this as a
   heuristic review prompt rather than missing coverage.
-- Low findings: `docs/desktop-qa.md` has no inbound link; this page is also unlinked
-  until a documentation pass adds a link; `bridge/package.json` has no `lint` script;
-  there is no root or `.github/CODE_OF_CONDUCT.md`.
+- Low findings: `docs/desktop-qa.md` has no inbound link; `docs/REPOSITORY-RELIEF.md`
+  is now linked from `README.md` and `docs/release-process.md`; `bridge/package.json`
+  has no `lint` script; there is no root or `.github/CODE_OF_CONDUCT.md`.
 
 v1.1.0 supports 18 rule families and does not include the newer `docs.local-paths`,
 `files.*`, or JSON/fence rules shown on RepoRelief's main branch. Review a newer

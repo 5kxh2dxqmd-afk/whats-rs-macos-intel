@@ -1,8 +1,8 @@
 # whats-rs desktop preview (experimental, isolated, not published)
 
-**Status:** Experimental Windows x64 preview. Desktop CI runs offline synthetic checks on PR/main. The [desktop release workflow](../../.github/workflows/desktop-release.yml) builds versioned portable ZIP and per-user installer assets on `v*` tags after the commit is merged to `main`; no tag has been pushed or published by this change, so there is no public desktop asset or installer yet. The legacy published executable still uses the iced client in `crates/dak`.
+**Status:** Experimental Windows x64 preview. Desktop CI runs offline synthetic checks on PR/main. The [desktop release workflow](../../.github/workflows/desktop-release.yml), per-user installer, versioned portable ZIP layout and enabled in-app updater exist in the repository (see [release process](../release-process.md)); no release tag has been pushed or published, so there is no public desktop asset or installer yet. The legacy published executable still uses the iced client in `crates/dak`.
 
-`desktop/` is the partial [ZapFast](../../UPSTREAM.md) import extended with a Baileys backend and separately built/packaged by `packaging/package-desktop.ps1`. It is excluded from the root Cargo workspace and `.github/workflows/windows.yml`, uses a separate `whats-rs-preview` profile, has no login/session transfer, and has in-app updates wired to signed release manifests (see [release process](../release-process.md)). A restricted Settings > Files **Import Dak history** workflow can copy verified permanent plain text from a Dak archive into already locked direct chats (no sign-in, account or session transfer); imported rows are also seeded into the preview bridge raw cache through bounded, idempotent `seedRaw` batches, with a warning if raw seeding partially fails. Packaging produces a local ZIP with `whats-rs.exe`, `runtime/node.exe` (Node.js 26.3.1 x64), `bridge/`, `media/` and notice files; extract it and keep the sibling directories together.
+`desktop/` is the partial [ZapFast](../../UPSTREAM.md) import extended with a Baileys backend and separately built/packaged by `packaging/package-desktop.ps1`. It is excluded from the root Cargo workspace and `.github/workflows/windows.yml`, uses a separate `whats-rs-preview` profile, has no login/session transfer, and has in-app updates enabled with fail-closed Ed25519 verification of signed release manifests (see [release process](../release-process.md)). A restricted Settings > Files **Import Dak history** workflow can copy verified permanent plain text from a Dak archive into already locked direct chats (no sign-in, account or session transfer); imported rows are also seeded into the preview bridge raw cache through bounded, idempotent `seedRaw` batches, with a warning if raw seeding partially fails. Packaging produces a local ZIP with `whats-rs.exe`, `runtime/node.exe` (Node.js 26.3.1 x64), `bridge/`, `media/` and notice files; extract it and keep the sibling directories together.
 
 Coverage and remaining gaps: [desktop Baileys port matrix](../desktop-port-matrix.md).
 
@@ -10,10 +10,12 @@ Coverage and remaining gaps: [desktop Baileys port matrix](../desktop-port-matri
 
 All checks are local and synthetic; none contacted WhatsApp.
 
-- **Source checkpoint:** `4236d05`.
-- **Bridge:** `npm test` in `bridge/` passed **268** synthetic tests on both the pinned npm Baileys `7.3.1` baseline and the isolated upstream candidate `cf8c754` built by `packaging/build-preview-bridge.ps1`. See [the candidate note](../BAILEYS.md#isolated-upstream-experiment).
-- **Desktop preview:** `cargo test --locked --lib` in `desktop/` with isolated `DAK_DATA` passed **3,696** tests with **0 failures and 27 ignored**.
-- **Legacy client:** `cargo test --locked -p dak` passed **262** tests with **0 failures and 6 ignored**.
+- **Source checkpoint:** `050cf06` for the synthetic test counts below; the QA package and soak evidence further down were built at earlier checkpoint `4236d05`.
+- **Bridge:** `npm test` in `bridge/` passed **275** synthetic tests on the pinned npm Baileys `7.3.1` baseline, after the null-quote, HTTP 403 media retry and profile-photo host fixes. The isolated upstream candidate `cf8c754` is built and tested by `packaging/build-preview-bridge.ps1`; see [the candidate note](../BAILEYS.md#isolated-upstream-experiment).
+- **Desktop preview:** `cargo test --locked --lib` in `desktop/` with isolated `DAK_DATA` passed **3,710** tests with **0 failures and 27 ignored**.
+- **Legacy client:** `cargo test --locked -p dak` passed **264** tests with **0 failures and 6 ignored**.
+- **Updater and signing tests:** `cargo test --locked --test update_flags` passed **3** tests; `node --test packaging/sign-update.test.mjs` passed **5** tests; and `./packaging/package-desktop-test.ps1` packaging tests passed.
+- **Bridge send and media fixes:** a JSON `null` quote is treated as no quote; media downloads retry HTTP 403 once via `updateMediaMessage` and persist the refreshed raw message; profile-photo hosts allow `*.whatsapp.net` media subdomains while rejecting `a.whatsapp.net`, non-HTTPS URLs, credentials, ports and redirects.
 - **Production check:** desktop `cargo check` passed.
 - **Two-hour offline soak (prior fallback ZIP):** the earlier fallback local-smoke ZIP (SHA-256 `8cfad730…`) passed a two-hour offline soak: 7,201.7 s, 24 reconnects, peak 199.2 MiB, graceful shutdown and clean cleanup.
 - **Latest QA package (candidate bridge):** built from the current tree at source checkpoint `4236d05` with candidate bridge directory `target/bridge-cf8c754135a4269d8e6b1438271685dc6ca113b4-db52c6ce-25db-42f5-a58e-708ad0d04eb6`:
@@ -37,7 +39,9 @@ $env:FASTFRAME_EGUI_BIDI = '1'
 
 # Pinned npm Baileys 7.3.1 baseline bridge and tests
 cd bridge; npm ci; npm run build; npm test; cd ..
-cd desktop; cargo test --locked --lib; cargo check; cargo build --locked --release; cd ..
+cd desktop; cargo test --locked --lib; cargo test --locked --test update_flags; cargo check; cargo build --locked --release; cd ..
+cargo test --locked -p dak
+node --test packaging\sign-update.test.mjs
 
 # Isolated upstream candidate bridge (cf8c754...; used by release packaging via -AllowCandidateBridge and local QA)
 # Writes target\bridge-<revision>\BAILEYS-PREVIEW.txt and runs bridge check/tests.
@@ -69,10 +73,10 @@ Default distribution packaging is gated on objective notice/source completeness,
 
 ## Limitations
 
-- **No public release yet:** no tag has been pushed or published by the release-pipeline change; desktop preview CI now runs on PR/main, and the tagged release workflow builds versioned portable ZIP + per-user installer assets with checksums; `desktop/` remains outside the root workspace.
+- **No public release yet:** no release tag has been pushed or published; desktop preview CI runs on PR/main, and the tagged release workflow, per-user installer, versioned portable ZIP with `whats-rs-portable.txt` marker, checksums and enabled updater exist in the repository, but no public desktop asset exists yet. `desktop/` remains outside the root workspace.
 - **No live verification:** only synthetic tests and the offline simulated-bridge smoke/quick-soak/two-hour-soak evidence above; no paired-device or live WhatsApp check is recorded. Feature coverage and gaps are tracked in the [port matrix](../desktop-port-matrix.md).
 - **Separate profile, no login transfer:** the preview uses its own `whats-rs-preview` profile namespace, single-instance channel, and archive credential scope; no default-client login, account or session is imported. The restricted Dak import copies only verified permanent text into already locked direct chats, retains an encrypted backup with an OS keyring key, and warns if raw-cache seeding partially fails.
-- **Preview scope:** `--mcp` is opt-in via `--mcp` only and production reads are intentionally denied. In-app updates require a published release signed by the release workflow (`checksums.txt.sig`); no desktop release has been published yet. Candidate-only features require the isolated `cf8c754` bridge; release packaging includes it via explicit `-AllowCandidateBridge` after synthetic checks, but it has not been live-tested on devices. Unavailable features and remaining gaps are listed in the port matrix.
+- **Preview scope:** `--mcp` is opt-in via `--mcp` only and production reads are intentionally denied. In-app updates are enabled and require a published release signed by the release workflow (`checksums.txt.sig`, verified against the committed Ed25519 public key); no desktop release has been published yet. Candidate-only features require the isolated `cf8c754` bridge; release packaging includes it via explicit `-AllowCandidateBridge` after synthetic checks, but it has not been live-tested on devices. Unavailable features and remaining gaps are listed in the port matrix.
 - **Packaging status:** explicit notice/source gaps are 0 and default packaging is gated on `-FailOnGaps`, shipping notices, MPL-2.0 sources and 15 disclosures (not legal clearance). Candidate bridges (`BAILEYS-PREVIEW.txt`) are refused unless `-AllowCandidateBridge` (strict release packaging) or `-LocalSmokeOnly` (non-distributable smoke ZIP) is passed; synthetic smoke-only artifacts still require `-LocalSmokeOnly`. This remains an experimental preview, not a public release or legal clearance.
 - **Proxy limits:** only an explicit `http://` HTTP CONNECT proxy without credentials is accepted; ambient proxy environment variables or unsupported saved values block startup, bridge-side proxy requires exact Node 26.3.1 and Baileys 7.3.1, and calls/profile photos/link previews plus desktop direct preview/GIF/Signal-import/avatar fetches are disabled in proxy mode.
 - **Upstream dependencies:** the crate still carries pinned upstream ZapFast UI/modules/assets and its `desktop/Cargo.lock` graph; refreshing from upstream requires preserving the local Baileys backend, preview paths/branding, sound replacements, and notice changes in [UPSTREAM.md](../../UPSTREAM.md).
