@@ -133,7 +133,7 @@ pub(super) fn store_played(
 
 fn unavailable(w: &Worker<'_>) {
     w.ui.emit(Event::Error(gettext(w.locale,
-        "This option is unavailable in ZapFast. Open the message in WhatsApp Web or on your phone.",
+        "This option is unavailable in whats-rs. Open the message in WhatsApp Web or on your phone.",
     ).into_owned()));
 }
 

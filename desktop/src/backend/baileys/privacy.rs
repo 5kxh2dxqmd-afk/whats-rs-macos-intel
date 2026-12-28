@@ -230,7 +230,7 @@ pub(super) fn command(
     let (chat, message) = match cmd {
         Command::SetLocked(chat, _) => (
             chat,
-            "Changing a WhatsApp chat lock is unavailable in this version of ZapFast.",
+            "Changing a WhatsApp chat lock is unavailable in this version of whats-rs.",
         ),
         Command::SetFavorite(chat, favorite) => {
             protect(&w.archive, &chat)?;

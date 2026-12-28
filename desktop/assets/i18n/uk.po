@@ -1,16 +1,16 @@
-# Ukrainian translation of the ZapFast interface.
-# Український переклад інтерфейсу ZapFast.
-# Copyright (C) 2026 ZapFast contributors
-# This file is distributed under the same license as the ZapFast package.
+# Ukrainian translation of the whats-rs interface.
+# Український переклад інтерфейсу whats-rs.
+# Copyright (C) 2026 whats-rs contributors
+# This file is distributed under the same license as the whats-rs package.
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: ZapFast\n"
-"Report-Msgid-Bugs-To: https://github.com/crmne/zapfast/issues/new?"
+"Project-Id-Version: whats-rs\n"
+"Report-Msgid-Bugs-To: https://github.com/parthkhxndelwal/whats-rs/issues/new?"
 "template=translation.yml\n"
 "POT-Creation-Date: 2026-12-24 18:54+0100\n"
 "PO-Revision-Date: 2026-11-05 00:00+0000\n"
-"Last-Translator: ZapFast contributors\n"
+"Last-Translator: whats-rs contributors\n"
 "Language-Team: Ukrainian\n"
 "Language: uk\n"
 "MIME-Version: 1.0\n"
@@ -27,8 +27,8 @@ msgstr "усі"
 
 #: src/macos.rs:54
 #, fuzzy
-msgid "About ZapFast"
-msgstr "Оновити ZapFast"
+msgid "About whats-rs"
+msgstr "Оновити whats-rs"
 
 #: src/macos.rs:58
 #, fuzzy
@@ -37,13 +37,13 @@ msgstr "Налаштування"
 
 #: src/macos.rs:64
 #, fuzzy
-msgid "Hide ZapFast"
-msgstr "Оновити ZapFast"
+msgid "Hide whats-rs"
+msgstr "Оновити whats-rs"
 
 #: src/macos.rs:70
 #, fuzzy
-msgid "Quit ZapFast"
-msgstr "Оновити ZapFast"
+msgid "Quit whats-rs"
+msgstr "Оновити whats-rs"
 
 #: src/macos.rs:74
 #, fuzzy
@@ -131,8 +131,8 @@ msgstr "Масштаб"
 
 #: src/macos.rs:154
 #, fuzzy
-msgid "Show ZapFast"
-msgstr "Оновити ZapFast"
+msgid "Show whats-rs"
+msgstr "Оновити whats-rs"
 
 #: src/macos.rs:158
 msgid "Help"
@@ -145,8 +145,8 @@ msgstr "Комбінації клавіш"
 
 #: src/macos.rs:165
 #, fuzzy
-msgid "ZapFast Help"
-msgstr "ZapFast заблоковано"
+msgid "whats-rs Help"
+msgstr "whats-rs заблоковано"
 
 #: src/new_group.rs:191 src/ui/new_group.rs:347
 msgid "Enter a name for the group."
@@ -1165,8 +1165,8 @@ msgid "You left this channel"
 msgstr "Ви покинули цей канал"
 
 #: src/ui/conversation.rs:1631
-msgid "Channels are read-only in ZapFast"
-msgstr "У ZapFast канали доступні лише для читання"
+msgid "Channels are read-only in whats-rs"
+msgstr "У whats-rs канали доступні лише для читання"
 
 #: src/ui/conversation.rs:1654
 msgid "You left this group"
@@ -1424,10 +1424,10 @@ msgstr "не надіслано"
 
 #: src/ui/conversation.rs:7653 src/ui/conversation.rs:7846
 msgid ""
-"This message could not be sent, and ZapFast will not retry it. Send it again "
+"This message could not be sent, and whats-rs will not retry it. Send it again "
 "yourself."
 msgstr ""
-"Не вдалося надіслати це повідомлення, і ZapFast не повторюватиме спробу. "
+"Не вдалося надіслати це повідомлення, і whats-rs не повторюватиме спробу. "
 "Надішліть його ще раз самостійно."
 
 #: src/ui/conversation.rs:7715 src/ui/conversation.rs:8268
@@ -1921,18 +1921,18 @@ msgstr "Налаштувати заблоковані чати"
 #: src/ui/dialogs.rs:380
 msgid ""
 "Choose a local code to open the Locked tab. It is separate from your phone's "
-"code. This hides chats in ZapFast, it does not add another encryption layer."
+"code. This hides chats in whats-rs, it does not add another encryption layer."
 msgstr ""
 "Створіть локальний код для відкриття вкладки «Заблоковані». Він "
-"відрізняється від коду телефону. Цей код приховує чати в ZapFast, але не "
+"відрізняється від коду телефону. Цей код приховує чати в whats-rs, але не "
 "додає шифрування."
 
 #: src/ui/dialogs.rs:385
 msgid ""
-"Enter your local ZapFast code. Leaving the Locked tab or closing the window "
+"Enter your local whats-rs code. Leaving the Locked tab or closing the window "
 "locks it again."
 msgstr ""
-"Введіть локальний код ZapFast. Якщо вийти з вкладки «Заблоковані» або "
+"Введіть локальний код whats-rs. Якщо вийти з вкладки «Заблоковані» або "
 "закрити вікно, чати знову буде заблоковано."
 
 #: src/ui/dialogs.rs:396
@@ -1972,12 +1972,12 @@ msgstr "Заблокувати цей чат?"
 msgid ""
 "This moves the chat to the Locked tab, hiding it from the normal chat list, "
 "search, unread badges, and notifications. The lock status also syncs to your "
-"phone. Open Locked with a separate local ZapFast code to read it."
+"phone. Open Locked with a separate local whats-rs code to read it."
 msgstr ""
 "Чат буде переміщено до вкладки «Заблоковані» та приховано зі звичайного "
 "списку чатів, пошуку, лічильників непрочитаних і сповіщень. Статус "
 "блокування синхронізується з телефоном. Щоб відкрити чат, введіть окремий "
-"локальний код ZapFast."
+"локальний код whats-rs."
 
 #: src/ui/dialogs.rs:516 src/ui/dialogs.rs:644 src/ui/new_group.rs:165
 msgid "Search contacts"
@@ -2209,14 +2209,14 @@ msgstr "Почати спочатку?"
 
 #: src/ui/dialogs.rs:1854
 msgid ""
-"ZapFast keeps your unreadable archive as a separate file, creates a new one, "
+"whats-rs keeps your unreadable archive as a separate file, creates a new one, "
 "and asks you to link again. Linking again brings back recent history from "
-"your phone. Afterwards, remove the old ZapFast entry under Linked devices on "
+"your phone. Afterwards, remove the old whats-rs entry under Linked devices on "
 "your phone."
 msgstr ""
-"ZapFast збереже недоступний архів в окремому файлі, створить новий і "
+"whats-rs збереже недоступний архів в окремому файлі, створить новий і "
 "запропонує повторно підключити пристрій. Після повторного підключення з "
-"телефону завантажиться недавня історія. Потім видаліть старий запис ZapFast "
+"телефону завантажиться недавня історія. Потім видаліть старий запис whats-rs "
 "у розділі «Пов'язані пристрої» на телефоні."
 
 #: src/ui/dialogs.rs:1858
@@ -2600,9 +2600,9 @@ msgstr ""
 
 #: src/ui/settings.rs:407
 msgid ""
-"Custom themes could not be loaded. Run zapfast reload-themes to try again."
+"Custom themes could not be loaded. Run whats-rs reload-themes to try again."
 msgstr ""
-"Не вдалося завантажити власні теми. Виконайте zapfast reload-themes, щоб "
+"Не вдалося завантажити власні теми. Виконайте whats-rs reload-themes, щоб "
 "спробувати знову."
 
 #: src/ui/settings.rs:417
@@ -2659,9 +2659,9 @@ msgstr "Власна смуга заголовка"
 
 #: src/ui/settings.rs:507
 msgid ""
-"Draw ZapFast's own title bar and window buttons instead of the desktop's."
+"Draw whats-rs's own title bar and window buttons instead of the desktop's."
 msgstr ""
-"Використовувати власну смугу заголовка ZapFast і кнопки вікна замість "
+"Використовувати власну смугу заголовка whats-rs і кнопки вікна замість "
 "системних."
 
 #: src/ui/settings.rs:515
@@ -2831,10 +2831,10 @@ msgstr "Керувати"
 
 #: src/ui/settings.rs:724
 msgid ""
-"Could not load your account privacy. Trying again when ZapFast reconnects."
+"Could not load your account privacy. Trying again when whats-rs reconnects."
 msgstr ""
 "Не вдалося завантажити налаштування приватності облікового запису. Повторна "
-"спроба після перепідключення ZapFast."
+"спроба після перепідключення whats-rs."
 
 #: src/ui/settings.rs:729
 msgid "Connect to WhatsApp to change your account privacy."
@@ -2860,9 +2860,9 @@ msgid "Show in the menu bar"
 msgstr "Показати в чаті"
 
 #: src/ui/settings.rs:785
-msgid "Closing the window keeps ZapFast in the Dock. Quit with Ctrl+Q."
+msgid "Closing the window keeps whats-rs in the Dock. Quit with Ctrl+Q."
 msgstr ""
-"Після закриття вікна ZapFast залишається в Dock. Щоб вийти, натисніть Ctrl+Q."
+"Після закриття вікна whats-rs залишається в Dock. Щоб вийти, натисніть Ctrl+Q."
 
 #: src/ui/settings.rs:791
 msgid "Keep running when the window closes"
@@ -2893,8 +2893,8 @@ msgid "Check for updates"
 msgstr "Перевіряти наявність оновлень"
 
 #: src/ui/settings.rs:831
-msgid "Asks GitHub once a day, sending only the ZapFast version."
-msgstr "Раз на день перевіряє GitHub, надсилаючи лише номер версії ZapFast."
+msgid "Asks GitHub once a day, sending only the whats-rs version."
+msgstr "Раз на день перевіряє GitHub, надсилаючи лише номер версії whats-rs."
 
 #: src/ui/settings.rs:836
 msgid "Download updates automatically"
@@ -2903,10 +2903,10 @@ msgstr "Автоматично завантажувати оновлення"
 #: src/ui/settings.rs:839
 msgid ""
 "You still choose when to restart. Package managers and Flatpak update "
-"ZapFast themselves."
+"whats-rs themselves."
 msgstr ""
 "Ви самі вирішуєте, коли перезапустити програму. Менеджери пакунків і Flatpak "
-"оновлюють ZapFast самостійно."
+"оновлюють whats-rs самостійно."
 
 #: src/ui/settings.rs:852
 msgid ""
@@ -3061,10 +3061,10 @@ msgstr "Блокувати через"
 
 #: src/ui/settings.rs:1085
 msgid ""
-"Time without using ZapFast, also counted while it is in the tray. "
+"Time without using whats-rs, also counted while it is in the tray. "
 "Ctrl+Shift+L locks it at once."
 msgstr ""
-"Час бездіяльності в ZapFast, зокрема коли програма згорнута в трей. "
+"Час бездіяльності в whats-rs, зокрема коли програма згорнута в трей. "
 "Ctrl+Shift+L блокує її негайно."
 
 #: src/ui/settings.rs:1128
@@ -3671,19 +3671,19 @@ msgstr "Вхідний дзвінок"
 #: src/app/calls.rs:687
 #, rust-format
 msgid ""
-"{caller} is calling {group}. ZapFast can't join group calls yet: answer on "
+"{caller} is calling {group}. whats-rs can't join group calls yet: answer on "
 "your phone."
 msgstr ""
-"{caller} телефонує до групи {group}. ZapFast поки не може приєднуватися до "
+"{caller} телефонує до групи {group}. whats-rs поки не може приєднуватися до "
 "групових дзвінків: відповідайте на телефоні."
 
 #: src/app/calls.rs:695
 #, rust-format
 msgid ""
-"{caller} is calling you and others. ZapFast can't join group calls yet: "
+"{caller} is calling you and others. whats-rs can't join group calls yet: "
 "answer on your phone."
 msgstr ""
-"{caller} телефонує вам та іншим учасникам. ZapFast поки не може "
+"{caller} телефонує вам та іншим учасникам. whats-rs поки не може "
 "приєднуватися до групових дзвінків: відповідайте на телефоні."
 
 #. Translators: {name} is replaced by the author's name, shown as a link.
@@ -3788,12 +3788,12 @@ msgstr "Введіть дійсний міжнародний номер теле
 
 #: src/app.rs:1637 src/app.rs:2894 src/app.rs:23496
 #, fuzzy
-msgid "Show or hide ZapFast"
+msgid "Show or hide whats-rs"
 msgstr "Показати в чаті"
 
 #: src/app.rs:1638 src/app.rs:2896 src/app.rs:23500
 #, fuzzy
-msgid "Lock ZapFast"
+msgid "Lock whats-rs"
 msgstr "Заблокувати чат"
 
 #: src/app.rs:1640 src/app.rs:2897 src/app.rs:23506 src/ui/keys.rs:1478
@@ -3910,8 +3910,8 @@ msgstr "Не вдалося використати це зображення."
 
 #: src/app.rs:6289
 #, fuzzy, rust-format
-msgid "ZapFast {} is available"
-msgstr "Доступна версія ZapFast {version}"
+msgid "whats-rs {} is available"
+msgstr "Доступна версія whats-rs {version}"
 
 #: src/app.rs:6348 src/app.rs:12604 src/backend/worker.rs:9471
 msgid "This file is no longer on this computer. Download it again."
@@ -3930,9 +3930,9 @@ msgstr ""
 "комп'ютера. Попросіть когось із групи зателефонувати й відповідайте тут."
 
 #: src/app.rs:6362 src/app.rs:9991
-msgid "ZapFast can't join group calls yet: open the link on your phone."
+msgid "whats-rs can't join group calls yet: open the link on your phone."
 msgstr ""
-"ZapFast поки не може приєднуватися до групових дзвінків: відкрийте посилання "
+"whats-rs поки не може приєднуватися до групових дзвінків: відкрийте посилання "
 "на телефоні."
 
 #: src/app.rs:6368
@@ -3980,8 +3980,8 @@ msgid "Could not confirm unarchiving on WhatsApp. Try again"
 msgstr "Не вдалося підтвердити розархівування у WhatsApp. Спробуйте ще раз"
 
 #: src/app.rs:6444
-msgid "WhatsApp updated this chat, but ZapFast could not save the change"
-msgstr "WhatsApp оновив цей чат, але ZapFast не вдалося зберегти зміни"
+msgid "WhatsApp updated this chat, but whats-rs could not save the change"
+msgstr "WhatsApp оновив цей чат, але whats-rs не вдалося зберегти зміни"
 
 #: src/app.rs:6532
 msgid "Connecting"
@@ -4002,8 +4002,8 @@ msgid "Unblock this contact to send messages."
 msgstr "Розблокуйте цей контакт, щоб надсилати повідомлення."
 
 #: src/app.rs:7343
-msgid "Not sent: ZapFast is not connected to WhatsApp."
-msgstr "Не надіслано: ZapFast не підключений до WhatsApp."
+msgid "Not sent: whats-rs is not connected to WhatsApp."
+msgstr "Не надіслано: whats-rs не підключений до WhatsApp."
 
 #: src/app.rs:7347
 msgid ""
@@ -4058,7 +4058,7 @@ msgstr "Це вкладення перевищує ліміт автоматич
 
 #: src/app.rs:9734
 #, fuzzy
-msgid "ZapFast could not display this file"
+msgid "whats-rs could not display this file"
 msgstr "Не вдалося використати це зображення"
 
 #: src/app.rs:9975
@@ -4068,8 +4068,8 @@ msgstr "Це опитування більше недоступне."
 
 #: src/app.rs:10001
 #, fuzzy
-msgid "This link type cannot be opened from ZapFast"
-msgstr "Не вдалося показати це зображення в ZapFast."
+msgid "This link type cannot be opened from whats-rs"
+msgstr "Не вдалося показати це зображення в whats-rs."
 
 #: src/app.rs:10032 src/app.rs:14683
 #, fuzzy
@@ -4095,8 +4095,8 @@ msgstr "Надсилання…"
 
 #: src/app.rs:11511 src/ui/labels.rs:248
 #, rust-format
-msgid "You have {limit} labels, the most ZapFast keeps."
-msgstr "У вас {limit} міток, це найбільша кількість, яку підтримує ZapFast."
+msgid "You have {limit} labels, the most whats-rs keeps."
+msgstr "У вас {limit} міток, це найбільша кількість, яку підтримує whats-rs."
 
 #: src/app.rs:11704
 msgid "No chat open"
@@ -4147,8 +4147,8 @@ msgid "For safety, open this file yourself from its folder"
 msgstr "З міркувань безпеки відкрийте цей файл самостійно з його теки"
 
 #: src/app.rs:13040
-msgid "Allow ZapFast in System Settings, under Login Items."
-msgstr "Дозвольте ZapFast у Системних параметрах, у розділі «Об'єкти входу»."
+msgid "Allow whats-rs in System Settings, under Login Items."
+msgstr "Дозвольте whats-rs у Системних параметрах, у розділі «Об'єкти входу»."
 
 #: src/app.rs:13049
 #, fuzzy, rust-format
@@ -4669,12 +4669,12 @@ msgstr "Комбінації клавіш"
 
 #: src/ui/keys.rs:1473
 #, fuzzy
-msgid "Lock ZapFast (with an app lock password)"
+msgid "Lock whats-rs (with an app lock password)"
 msgstr "Задати пароль блокування програми"
 
 #: src/ui/keys.rs:1476
-msgid "Close the window (ZapFast remains in the tray)"
-msgstr "Закрити вікно (ZapFast залишиться в системному треї)"
+msgid "Close the window (whats-rs remains in the tray)"
+msgstr "Закрити вікно (whats-rs залишиться в системному треї)"
 
 #: src/privacy.rs:42
 msgctxt "privacy"
@@ -4863,16 +4863,16 @@ msgid "Play motion photo"
 msgstr "Відтворити рухоме фото"
 
 #: src/ui/image_preview.rs:1278
-msgid "This image could not be displayed in ZapFast."
-msgstr "Не вдалося показати це зображення в ZapFast."
+msgid "This image could not be displayed in whats-rs."
+msgstr "Не вдалося показати це зображення в whats-rs."
 
 #: src/ui/image_preview.rs:1281
 msgid "Open externally"
 msgstr "Відкрити в іншій програмі"
 
 #: src/ui/lock.rs:18
-msgid "ZapFast is locked"
-msgstr "ZapFast заблоковано"
+msgid "whats-rs is locked"
+msgstr "whats-rs заблоковано"
 
 #: src/ui/lock.rs:24
 msgid "Unlinking this computer…"
@@ -4960,23 +4960,23 @@ msgstr "Особисті повідомлення та групи"
 
 #: src/main.rs:588
 msgid ""
-"ZapFast could not start because the graphics driver does not offer OpenGL "
-"2.1 or newer, which ZapFast needs to draw its window.\n"
+"whats-rs could not start because the graphics driver does not offer OpenGL "
+"2.1 or newer, which whats-rs needs to draw its window.\n"
 "\n"
 "Install the current driver from the maker of the graphics chip (Intel, AMD "
 "or NVIDIA). The Microsoft Basic Display Adapter, some virtual machines and "
 "some remote desktop sessions offer no usable OpenGL."
 msgstr ""
-"Не вдалося запустити ZapFast, бо графічний драйвер не підтримує OpenGL 2.1 "
-"або новішої версії, потрібної ZapFast для малювання вікна.\n"
+"Не вдалося запустити whats-rs, бо графічний драйвер не підтримує OpenGL 2.1 "
+"або новішої версії, потрібної whats-rs для малювання вікна.\n"
 "\n"
 "Встановіть актуальний драйвер від виробника графічного чипа (Intel, AMD або "
 "NVIDIA). Microsoft Basic Display Adapter, деякі віртуальні машини та деякі "
 "сеанси віддаленого робочого стола не надають придатного OpenGL."
 
 #: src/main.rs:592
-msgid "ZapFast could not start."
-msgstr "Не вдалося запустити ZapFast."
+msgid "whats-rs could not start."
+msgstr "Не вдалося запустити whats-rs."
 
 #: src/main.rs:599
 #, rust-format
@@ -5006,12 +5006,12 @@ msgstr "Не вдалося отримати посилання-запрошен
 #: src/backend/worker.rs:152
 #, fuzzy
 msgid "This picture could not be read"
-msgstr "Не вдалося показати це зображення в ZapFast."
+msgstr "Не вдалося показати це зображення в whats-rs."
 
 #: src/backend/worker.rs:155
 #, fuzzy
 msgid "This picture is too large to draw on"
-msgstr "Не вдалося показати це зображення в ZapFast."
+msgstr "Не вдалося показати це зображення в whats-rs."
 
 #: src/backend/worker.rs:157 src/backend/worker.rs:21345
 msgid "A pack needs a name"
@@ -5123,12 +5123,12 @@ msgid "Archive has no parent directory"
 msgstr "Архів не має батьківської теки"
 
 #: src/backend/worker.rs:264 src/backend/worker.rs:21361
-msgid "The OS keyring could not open ZapFast's archive key"
-msgstr "Брелок ключів ОС не зміг відкрити ключ архіву ZapFast"
+msgid "The OS keyring could not open whats-rs's archive key"
+msgstr "Брелок ключів ОС не зміг відкрити ключ архіву whats-rs"
 
 #: src/backend/worker.rs:268 src/backend/worker.rs:21364
-msgid "Unlock your OS keyring and restart ZapFast"
-msgstr "Розблокуйте брелок ключів ОС і перезапустіть ZapFast"
+msgid "Unlock your OS keyring and restart whats-rs"
+msgstr "Розблокуйте брелок ключів ОС і перезапустіть whats-rs"
 
 #: src/backend/worker.rs:272
 msgid "The archive key in the OS keyring is invalid"
@@ -5341,8 +5341,8 @@ msgstr "WhatsApp тимчасово заблокував цей облікови
 
 #: src/backend/worker.rs:5223
 #, fuzzy
-msgid "WhatsApp rejected this version of ZapFast. Update the app"
-msgstr "WhatsApp оновив цей чат, але ZapFast не вдалося зберегти зміни"
+msgid "WhatsApp rejected this version of whats-rs. Update the app"
+msgstr "WhatsApp оновив цей чат, але whats-rs не вдалося зберегти зміни"
 
 #: src/backend/worker.rs:5602
 #, fuzzy
@@ -5382,7 +5382,7 @@ msgstr "Не вдалося запитати старіші повідомлен
 
 #: src/backend/worker.rs:8498 src/backend/worker.rs:11803
 #, fuzzy
-msgid "This conversation is read-only in ZapFast"
+msgid "This conversation is read-only in whats-rs"
 msgstr "Ця розмова доступна лише для читання"
 
 #: src/backend/worker.rs:8928
@@ -5514,8 +5514,8 @@ msgstr "Не вдалося оновити налаштування приват
 #: src/backend/worker/calls.rs:267 src/backend/worker/calls.rs:342
 #: src/backend/worker/calls.rs:425
 #, fuzzy
-msgid "ZapFast is not connected to WhatsApp"
-msgstr "Не надіслано: ZapFast не підключений до WhatsApp."
+msgid "whats-rs is not connected to WhatsApp"
+msgstr "Не надіслано: whats-rs не підключений до WhatsApp."
 
 #: src/backend/worker.rs:10169
 #, fuzzy, rust-format
@@ -5544,8 +5544,8 @@ msgstr "Не вдалося позначити цей чат прочитани�
 
 #: src/backend/worker.rs:10356
 #, fuzzy
-msgid "The phone cleared this chat, but ZapFast could not clear it here"
-msgstr "WhatsApp оновив цей чат, але ZapFast не вдалося зберегти зміни"
+msgid "The phone cleared this chat, but whats-rs could not clear it here"
+msgstr "WhatsApp оновив цей чат, але whats-rs не вдалося зберегти зміни"
 
 #: src/backend/worker.rs:10366
 #, fuzzy
@@ -5751,10 +5751,10 @@ msgstr "Не вдалося зберегти підтверджене видал
 
 #: src/backend/worker.rs:13555
 msgid ""
-"WhatsApp accepted the deletion, but ZapFast could not remove its copy. Local "
+"WhatsApp accepted the deletion, but whats-rs could not remove its copy. Local "
 "cleanup is saved for restart or reconnect"
 msgstr ""
-"WhatsApp прийняв видалення, але ZapFast не зміг видалити свою копію. "
+"WhatsApp прийняв видалення, але whats-rs не зміг видалити свою копію. "
 "Локальне очищення збережено й буде виконано після перезапуску або повторного "
 "підключення"
 
@@ -5928,8 +5928,8 @@ msgid "Text file"
 msgstr "Відкрити файл"
 
 #: src/backend/worker/chat_export.rs:233
-msgid "Choose a folder outside ZapFast's application data"
-msgstr "Виберіть теку поза даними програми ZapFast"
+msgid "Choose a folder outside whats-rs's application data"
+msgstr "Виберіть теку поза даними програми whats-rs"
 
 #: src/backend/worker/device_store.rs:21
 msgid "Device store compatibility task failed"
@@ -5953,7 +5953,7 @@ msgstr "Посилання-запрошення скопійовано"
 #: src/backend/worker/interactive/replies.rs:254
 #, fuzzy
 msgid ""
-"This option is unavailable in ZapFast. Open the message in WhatsApp Web or "
+"This option is unavailable in whats-rs. Open the message in WhatsApp Web or "
 "on your phone."
 msgstr "Відкрийте цей варіант у WhatsApp Web або на телефоні"
 
@@ -6442,8 +6442,8 @@ msgstr "Завантаження історії чату…"
 
 #: src/ui/mod.rs:616
 #, rust-format
-msgid "ZapFast {version} is available"
-msgstr "Доступна версія ZapFast {version}"
+msgid "whats-rs {version} is available"
+msgstr "Доступна версія whats-rs {version}"
 
 #: src/ui/mod.rs:633
 #, rust-format
@@ -6730,8 +6730,8 @@ msgid "Participant details are not available yet"
 msgstr "Дані учасників поки недоступні"
 
 #: src/ui/update.rs:25 src/ui/update.rs:38
-msgid "Update ZapFast"
-msgstr "Оновити ZapFast"
+msgid "Update whats-rs"
+msgstr "Оновити whats-rs"
 
 #: src/ui/update.rs:49
 msgid "Close update"
@@ -6760,10 +6760,10 @@ msgstr "Готово до встановлення"
 
 #: src/ui/update.rs:112
 msgid ""
-"Finish any unsent messages or recordings before restarting. ZapFast will "
+"Finish any unsent messages or recordings before restarting. whats-rs will "
 "briefly disconnect, then reconnect automatically."
 msgstr ""
-"Перед перезапуском завершіть надсилання повідомлень і записів. ZapFast "
+"Перед перезапуском завершіть надсилання повідомлень і записів. whats-rs "
 "ненадовго від'єднається, а потім підключиться знову автоматично."
 
 #: src/ui/update.rs:118

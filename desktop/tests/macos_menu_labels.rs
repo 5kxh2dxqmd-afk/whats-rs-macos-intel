@@ -17,10 +17,10 @@ fn every_macos_menu_label_is_asked_for_in_the_readers_language() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("the function that makes the menu");
     for label in [
-        "About ZapFast",
+        "About whats-rs",
         "Settings…",
-        "Hide ZapFast",
-        "Quit ZapFast",
+        "Hide whats-rs",
+        "Quit whats-rs",
         "File",
         "New Chat…",
         "Close Window",
@@ -39,15 +39,15 @@ fn every_macos_menu_label_is_asked_for_in_the_readers_language() {
         "Actual Size",
         "Zoom",
         "Window",
-        "Show ZapFast",
+        "Show whats-rs",
         "Help",
         "Keyboard Shortcuts",
-        "ZapFast Help",
+        "whats-rs Help",
     ] {
         // The two words with two senses are asked for in their context, and
         // branded messages reuse their translations with the preview name.
         let two_senses = matches!(label, "Edit" | "Zoom");
-        let branded = label.contains("ZapFast");
+        let branded = label.contains("whats-rs");
         let asked = menu.match_indices(&format!("\"{label}\"")).any(|(at, _)| {
             let before = menu[..at].trim_end();
             if two_senses {

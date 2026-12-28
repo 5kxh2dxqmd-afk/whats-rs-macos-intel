@@ -303,10 +303,10 @@ mod tests {
     }
 
     #[test]
-    fn preview_uses_its_own_slot_when_zapfast_is_running() {
+    fn preview_uses_its_own_slot_when_another_client_is_running() {
         let root = tempfile::tempdir().unwrap();
         let paths = |key: &str| crate::paths::AppDirs::under(&root.path().join(key));
-        let upstream_dirs = paths("zapfast");
+        let upstream_dirs = paths("other-app");
         let upstream = fastframe_instance::Slot::at(&upstream_dirs.runtime, "fastsapp");
         let upstream_commands = Seen::default();
         let record = Arc::clone(&upstream_commands);
@@ -316,13 +316,13 @@ mod tests {
                 Some(OK.to_owned())
             })
         else {
-            panic!("ZapFast fixture should hold its own slot");
+            panic!("the other client should hold its own slot");
         };
         let runtime = paths("whats-rs-preview").runtime;
         let waker = crate::backend::Waker::default();
         assert!(matches!(send(&runtime, "quit"), Sent::NotRunning));
         let Outcome::Only(preview) = acquire(&runtime, &waker, "ping") else {
-            panic!("the preview should start alongside ZapFast");
+            panic!("the preview should start alongside another client");
         };
         assert!(matches!(
             acquire(&runtime, &waker, "show"),
@@ -407,7 +407,7 @@ mod tests {
         drop(first);
     }
 
-    /// `zapfast quit` against a copy from before the verb: one that declines
+    /// `whats-rs quit` against a copy from before the verb: one that declines
     /// it is left running and reported as older, and nothing new starts.
     #[test]
     fn a_copy_that_declines_quit_is_reported_as_older() {

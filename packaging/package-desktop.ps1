@@ -23,7 +23,7 @@
 # Local smoke output: whats-rs-desktop-preview-windows-x64-local-smoke-only.zip[.sha256]
 [CmdletBinding()]
 param(
-    [string]$DesktopExe = (Join-Path $PSScriptRoot '..\desktop\target\release\zapfast.exe'),
+    [string]$DesktopExe = (Join-Path $PSScriptRoot '..\desktop\target\release\whats-rs.exe'),
     [string]$BridgeDist = (Join-Path $PSScriptRoot '..\bridge\dist'),
     [string]$NodeExe,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\target\desktop-preview'),

@@ -141,7 +141,7 @@ function Get-TestDiagnostics {
         $trace = Get-TestTextTail (Join-Path $run.FullName 'trace.log') 30
         if ($trace) { $out.Add("$($run.Name) trace tail:`n$trace") }
     }
-    foreach ($name in 'panic.log', 'zapfast.log') {
+    foreach ($name in 'panic.log', 'whats-rs.log') {
         $path = Join-Path $profile "whats-rs-preview/state/$name"
         $tail = Get-TestTextTail $path 40
         if ($null -ne $tail -and $tail.Length -gt 0) {

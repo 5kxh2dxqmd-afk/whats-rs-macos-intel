@@ -39,7 +39,7 @@ impl Stdio {
         }
         let (send, receive) = sync_channel(1);
         let spawned = std::thread::Builder::new()
-            .name("zapfast-mcp".into())
+            .name("whats-rs-mcp".into())
             .spawn(move || {
                 let mut input = io::stdin().lock();
                 loop {
@@ -135,7 +135,7 @@ impl Protocol {
                 json!({
                     "protocolVersion": VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name":"zapfast-preview", "version":env!("CARGO_PKG_VERSION")}
+                    "serverInfo": {"name":"whats-rs-preview", "version":env!("CARGO_PKG_VERSION")}
                 })
             }
             Some("ping") => json!({}),

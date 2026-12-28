@@ -40,7 +40,7 @@ The release workflow does not run on untagged commits. Top-level permissions are
 3. Installs the Rust toolchain **read from `desktop/rust-toolchain.toml`** (currently `1.100.1`, with `rustfmt` and `clippy`) and verifies `rustup show active-toolchain` in `desktop/` matches.
 4. In `bridge/`: `npm ci`, `npm run check`, `npm run build`, `npm test` for the pinned npm baseline (Baileys `7.3.1`).
 5. Runs `packaging/build-preview-bridge.ps1` to build and test the isolated upstream candidate bridge (`WhiskeySockets/Baileys` commit `cf8c754135a4269d8e6b1438271685dc6ca113b4`, source tree hash `4ad6b22429dc2f3cd25be47a7ac9f9ae9b818f78`). The script writes `target/bridge-<revision>*/` with `BAILEYS-PREVIEW.txt`.
-6. In `desktop/`: creates an isolated synthetic `DAK_DATA` directory under the runner temp folder, then runs `cargo test --locked --lib` and `cargo build --locked --release` (the release binary is `desktop/target/release/zapfast.exe` and is renamed to `whats-rs.exe` when staged). No live WhatsApp test is run in CI.
+6. In `desktop/`: creates an isolated synthetic `DAK_DATA` directory under the runner temp folder, then runs `cargo test --locked --lib` and `cargo build --locked --release` (the release binary is `desktop/target/release/whats-rs.exe`). No live WhatsApp test is run in CI.
 7. Packages with strict default packaging:
 
    ```powershell
@@ -105,14 +105,14 @@ Get-FileHash dist/release/whats-rs-v0.23.0-beta.1-x86_64-pc-windows-msvc-setup.e
 
 ## Windows installer
 
-The maintained Inno Setup script is `desktop/packaging/windows/zapfast.iss`. It keeps the historical upstream filename because `desktop/src/notify.rs` includes that path in a unit test, but its identity, AppId, publisher and payload are ours (no ZapFast publisher, URLs, AppId or other branding):
+The maintained Inno Setup script is `desktop/packaging/windows/whats-rs.iss`. `desktop/src/notify.rs` checks its shortcut lines in a unit test. Its identity, AppId, publisher and payload are ours (no third-party publisher, URLs, AppId or other branding):
 
 - Requires **Inno Setup 6.3+** (CI installs 6.7.1). `packaging/assemble-desktop-release.ps1` locates `ISCC.exe` (or takes `-IsccPath`) and passes the version, numeric version, extracted package directory, output directory and icon path to the script; older Inno versions reject `ArchitecturesAllowed=x64compatible` during compilation.
 - Own AppId `{{1D77EE41-1268-4368-8ACF-58886D2C5E2E}`, AppName `whats-rs Preview`, publisher `Parth Khandelwal`, and repository URLs under `https://github.com/parthkhxndelwal/whats-rs`.
 - Per-user install: `PrivilegesRequired=lowest`, default directory `%LOCALAPPDATA%\Programs\whats-rs Preview`, no administrator rights, Start Menu shortcut and optional desktop shortcut with AppUserModelID `dev.whats-rs.preview` (matching the app's notification identity).
 - Installs the **entire extracted package layout** recursively, not just the executable, from the flat package stage without `whats-rs-portable.txt` (that marker belongs only to the portable ZIP). `LOCAL-SMOKE-ONLY.txt` packages are rejected before compilation by the assembly script; the candidate bridge marker (`bridge/BAILEYS-PREVIEW.txt`) is preserved because candidate packaging is intentional for this release.
 - `CloseApplications=yes` closes running installed files for upgrades; uninstall removes only installed application files and leaves the separate `whats-rs-preview` profile and credential data intact.
-- The installer is **unsigned** (no Authenticode certificate configured); Windows SmartScreen may warn until code signing is added under our own certificate/identity. Never reuse ZapFast's publisher, certificate or Azure signing identifiers.
+- The installer is **unsigned** (no Authenticode certificate configured); Windows SmartScreen may warn until code signing is added under our own certificate/identity. Never reuse another project's publisher, certificate or Azure signing identifiers.
 
 Local test:
 
@@ -146,7 +146,7 @@ For local layout/checksum checks without Inno Setup, `assemble-desktop-release.p
 
 ## Updater signing and asset naming
 
-The desktop updater is implemented and enabled (`ENABLED = true`) in `desktop/src/updates.rs` for `parthkhxndelwal/whats-rs`. It checks published releases (including prereleases while running a prerelease), recognizes legacy `zapfast` names and `Programs/whats-rs Preview/whats-rs.exe`, and embeds the committed Ed25519 public key `desktop/assets/update-public-key.hex` as `publisher_key`. It verifies update manifests fail-closed: it requires a raw 64-byte Ed25519 `checksums.txt.sig` over the exact bytes of `checksums.txt` against the committed public key before parsing checksums or downloading an installer. Missing, malformed, wrong-key or unverifiable signatures are rejected with no unsigned fallback and no runtime key fetch. The signing helper is `packaging/sign-update.mjs`; see [packaging/UPDATE_SIGNING.md](../packaging/UPDATE_SIGNING.md) for key custody, rotation and helper usage. Tests live in `packaging/sign-update.test.mjs` (5 passed), and the updater flag tests live in `desktop/tests/update_flags.rs` (3 passed). Do not reuse ZapFast keys, certificates, repository slugs or package identities.
+The desktop updater is implemented and enabled (`ENABLED = true`) in `desktop/src/updates.rs` for `parthkhxndelwal/whats-rs`. It checks published releases (including prereleases while running a prerelease), recognizes the legacy `zapfast` name and `Programs/whats-rs Preview/whats-rs.exe`, and embeds the committed Ed25519 public key `desktop/assets/update-public-key.hex` as `publisher_key`. It verifies update manifests fail-closed: it requires a raw 64-byte Ed25519 `checksums.txt.sig` over the exact bytes of `checksums.txt` against the committed public key before parsing checksums or downloading an installer. Missing, malformed, wrong-key or unverifiable signatures are rejected with no unsigned fallback and no runtime key fetch. The signing helper is `packaging/sign-update.mjs`; see [packaging/UPDATE_SIGNING.md](../packaging/UPDATE_SIGNING.md) for key custody, rotation and helper usage. Tests live in `packaging/sign-update.test.mjs` (5 passed), and the updater flag tests live in `desktop/tests/update_flags.rs` (3 passed). Do not reuse another project's keys, certificates, repository slugs or package identities.
 
 The release workflow is wired to that contract:
 
@@ -183,7 +183,7 @@ node --test packaging/sign-update.test.mjs
 
 # Validate workflow YAML and the Inno Setup script syntax (requires Inno Setup 6.3+)
 python -c "import yaml, pathlib; [yaml.safe_load(p.read_text(encoding='utf-8')) for p in pathlib.Path('.github/workflows').glob('*.yml')]; print('workflow YAML parsed')"
-iscc /Qp /DVersion=0.0.0-ci /DNumericVersion=0.0.0.0 /DStageDir=<extracted-package> /DOutputDir=<out> /DIconFile=<repo>\crates\dak\assets\icon.ico desktop\packaging\windows\zapfast.iss
+iscc /Qp /DVersion=0.0.0-ci /DNumericVersion=0.0.0.0 /DStageDir=<extracted-package> /DOutputDir=<out> /DIconFile=<repo>\crates\dak\assets\icon.ico desktop\packaging\windows\whats-rs.iss
 ```
 
 Latest local synthetic verification (2026-12-28, isolated synthetic data): bridge `npm test` **275 passed** (after the null-quote, HTTP 403 media retry and profile-photo host fixes); desktop `cargo test --locked --lib` **3,710 passed / 27 ignored**; legacy `cargo test --locked -p dak` **264 passed / 6 ignored**; `cargo test --locked --test update_flags` **3 passed**; `node --test packaging/sign-update.test.mjs` **5 passed**; and `./packaging/package-desktop-test.ps1` packaging tests passed. No live WhatsApp or paired-device verification is recorded.

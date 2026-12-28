@@ -1164,7 +1164,7 @@ fn invite_error(locale: Locale, value: &Value) -> String {
         Some("group approval required") => {
             gettext(locale, "Open this invite on your phone to request to join.")
         }
-        Some("group offline") => gettext(locale, "ZapFast is not connected to WhatsApp"),
+        Some("group offline") => gettext(locale, "whats-rs is not connected to WhatsApp"),
         _ => gettext(locale, "This group invite is unavailable."),
     }
     .into_owned()

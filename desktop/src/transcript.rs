@@ -12,7 +12,7 @@ pub struct CopyAnnotator {
 
 impl egui::plugin::Plugin for CopyAnnotator {
     fn debug_name(&self) -> &'static str {
-        "zapfast-transcript"
+        "whats-rs-transcript"
     }
 
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
@@ -77,17 +77,17 @@ pub(crate) struct SelectedText {
 
 /// Where a message says that the pointer was pressed on it in this frame.
 pub(crate) fn pressed_message_id() -> egui::Id {
-    egui::Id::unique("zapfast-pressed-message")
+    egui::Id::unique("whats-rs-pressed-message")
 }
 
 /// Where the message in which the selection started is kept.
 fn selection_start_id() -> egui::Id {
-    egui::Id::unique("zapfast-selection-start")
+    egui::Id::unique("whats-rs-selection-start")
 }
 
 /// Where the [`SelectedText`] waits for a right-click's menu.
 pub(crate) fn selected_text_id() -> egui::Id {
-    egui::Id::unique("zapfast-selected-text")
+    egui::Id::unique("whats-rs-selected-text")
 }
 
 /// One drawn message body with its copy header and emoji placeholders.
@@ -259,12 +259,12 @@ mod tests {
 
     fn rows() -> Vec<Row> {
         vec![
-            row("[22:41, 8/18/2026] Carmine: ", "the analyzer is crazy good"),
+            row("[22:41, 8/18/2026] Rowan: ", "the analyzer is crazy good"),
             row(
                 "[18:21, 8/30/2026] Ada: ",
                 "Hello from France!\nSee you soon",
             ),
-            row("[18:27, 8/30/2026] Carmine: ", "Sure I'll take a look"),
+            row("[18:27, 8/30/2026] Rowan: ", "Sure I'll take a look"),
         ]
     }
 
@@ -274,9 +274,9 @@ mod tests {
         assert_eq!(
             annotate(copied, &rows()).as_deref(),
             Some(
-                "[22:41, 8/18/2026] Carmine: crazy good\n\
+                "[22:41, 8/18/2026] Rowan: crazy good\n\
                  [18:21, 8/30/2026] Ada: Hello from France!\nSee you soon\n\
-                 [18:27, 8/30/2026] Carmine: Sure"
+                 [18:27, 8/30/2026] Rowan: Sure"
             )
         );
         // egui may insert a blank line between bubbles.
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(
             annotate(gapped, &rows()).as_deref(),
             Some(
-                "[22:41, 8/18/2026] Carmine: good\n\
+                "[22:41, 8/18/2026] Rowan: good\n\
                  [18:21, 8/30/2026] Ada: Hello from France!\nSee you soon"
             )
         );

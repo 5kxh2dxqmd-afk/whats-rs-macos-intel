@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 /// Runs the built executable with every per-user location inside `home`.
 fn whats_rs(home: &Path, arguments: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zapfast"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_whats-rs"));
     command
         .args(arguments)
         .current_dir(home)

@@ -404,7 +404,7 @@ fn check_export_destination(
         if let Ok(root) = root.canonicalize()
             && parent.starts_with(root)
         {
-            let inside = gettext(locale, "Choose a folder outside ZapFast's application data");
+            let inside = gettext(locale, "Choose a folder outside whats-rs's application data");
             anyhow::bail!("{}", inside);
         }
     }

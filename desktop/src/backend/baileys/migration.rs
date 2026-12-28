@@ -430,7 +430,7 @@ fn permanent_text(raw: &[u8], row: &LegacyText) -> bool {
     let Ok(envelope) = wa::WebMessageInfo::decode_from_slice(raw) else {
         return false;
     };
-    // ZapFast's codec discards unknown fields. In particular it may not know
+    // whats-rs's codec discards unknown fields. In particular it may not know
     // newer Baileys key flags. A lossy decode cannot establish privacy.
     if envelope.encode_to_vec() != raw {
         return false;

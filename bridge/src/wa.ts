@@ -2458,7 +2458,7 @@ export class WhatsApp {
         throw new Error('invalid sticker pack destination or options');
       }
       const sock = this.#live();
-      const content = await stickerPackContent(params.stickerPack, sock.user?.name?.slice(0, 128) || 'ZapFast');
+      const content = await stickerPackContent(params.stickerPack, sock.user?.name?.slice(0, 128) || 'whats-rs');
       if (sock !== this.#live()) throw new Error('media connection changed');
       return this.#deliver(chat, id, content, {}, fresh, client);
     }

@@ -164,7 +164,7 @@ impl AppDirs {
         if !pending.is_empty() && dest.session_db().exists() && !interrupted {
             log::warn!(
                 "single-account files beside a linked account folder are left alone: an older \
-                 ZapFast may still be installed"
+                 whats-rs may still be installed"
             );
             return Ok(());
         }
@@ -206,7 +206,7 @@ impl AppDirs {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
-                    "{} holds a single-account setup, but {} already exists. Nothing was moved; move one of them away and start ZapFast again",
+                    "{} holds a single-account setup, but {} already exists. Nothing was moved; move one of them away and start whats-rs again",
                     self.state.display(),
                     blocked[0].display()
                 ),
@@ -244,7 +244,7 @@ impl AppDirs {
 
     /// Current-run log, replaced at startup.
     pub fn log_file(&self) -> PathBuf {
-        self.state.join("zapfast.log")
+        self.state.join("whats-rs.log")
     }
 
     /// Panic log written before process exit.
@@ -272,7 +272,7 @@ impl AppDirs {
         self.state.join("stickers")
     }
 
-    /// ZapFast's copy of the chosen chat wallpaper image. User data, so it
+    /// whats-rs's copy of the chosen chat wallpaper image. User data, so it
     /// sits beside saved stickers rather than in the cache.
     pub fn wallpaper_file(&self, extension: &str) -> PathBuf {
         self.state.join(format!("wallpaper.{extension}"))
@@ -358,7 +358,7 @@ impl AccountDirs {
         self.state.join("stickers")
     }
 
-    /// ZapFast's copy of the chosen chat wallpaper image for this account.
+    /// whats-rs's copy of the chosen chat wallpaper image for this account.
     pub fn wallpaper_file(&self, extension: &str) -> PathBuf {
         self.state.join(format!("wallpaper.{extension}"))
     }
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn dak_data_keeps_all_preview_paths_away_from_legacy_profiles() {
         let root = tempfile::tempdir().unwrap();
-        let upstream = AppDirs::under(&root.path().join("zapfast"));
+        let upstream = AppDirs::under(&root.path().join("other-app"));
         let legacy = AppDirs::under(root.path());
         for dirs in [&upstream, &legacy] {
             dirs.ensure().unwrap();
@@ -531,15 +531,15 @@ mod tests {
     }
 
     #[test]
-    fn zapfast_folder_variables_are_ignored_with_no_dak_data() {
+    fn other_folder_variables_are_ignored_with_no_dak_data() {
         let root = tempfile::tempdir().unwrap();
         let platform_root = root.path().join("whats-rs-preview");
-        let upstream_root = root.path().join("zapfast");
+        let upstream_root = root.path().join("other-app");
         for dak_data in [None, Some(OsString::new())] {
             let dirs = AppDirs::discover_with(
                 |key| match key {
                     "DAK_DATA" => dak_data,
-                    "ZAPFAST_CONFIG_DIR" | "ZAPFAST_STATE_DIR" | "ZAPFAST_CACHE_DIR" => {
+                    "WHATS_RS_CONFIG_DIR" | "WHATS_RS_STATE_DIR" | "WHATS_RS_CACHE_DIR" => {
                         Some(upstream_root.as_path().into())
                     }
                     _ => None,
@@ -726,7 +726,7 @@ mod tests {
         }
     }
 
-    /// An older ZapFast's files beside a linked account folder stay, whichever
+    /// An older whats-rs's files beside a linked account folder stay, whichever
     /// of its two databases it left there.
     #[test]
     fn a_linked_account_folder_takes_nothing_from_an_older_install() {

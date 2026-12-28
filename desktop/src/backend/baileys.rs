@@ -252,7 +252,7 @@ impl Bridge {
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                log::warn!(target: "zapfast::bridge", "bridge: {line}");
+                log::warn!(target: "whats_rs::bridge", "bridge: {line}");
             }
         });
         // Reading must continue while a write is waiting for pipe capacity.
@@ -343,7 +343,7 @@ impl Ui {
         self.emit(Event::Error(
             gettext(
                 locale,
-                "This action is not available in this version of ZapFast.",
+                "This action is not available in this version of whats-rs.",
             )
             .into_owned(),
         ));
@@ -1001,7 +1001,7 @@ impl<'a> Worker<'a> {
         } else {
             gettext(
                 self.locale,
-                "The bridge reported an unexpected preview proxy. Restart ZapFast.",
+                "The bridge reported an unexpected preview proxy. Restart whats-rs.",
             )
         }
         .into_owned();
@@ -1659,7 +1659,7 @@ fn reject_command(
     let unavailable = || {
         gettext(
             locale,
-            "This action is not available in this version of ZapFast.",
+            "This action is not available in this version of whats-rs.",
         )
         .into_owned()
     };
@@ -3259,7 +3259,7 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [Event::StorageClearFailed { token: 7, error }]
-                if error == "Deze actie is niet beschikbaar in deze versie van ZapFast."
+                if error == "Deze actie is niet beschikbaar in deze versie van whats-rs."
         ));
     }
 

@@ -514,7 +514,7 @@ mod tests {
             json!({"id": "CALL1", "chat": "abc@g.us", "source": "message", "ts": 100, "fromMe": false, "outcome": "missed"}),
             json!({"id": "CALL1", "chat": null, "source": "missed", "ts": 100, "fromMe": false, "outcome": "missed"}),
             json!({"id": "CALL1", "chat": "not-a-chat", "source": "record", "ts": 100, "fromMe": false, "outcome": "missed"}),
-            json!({"id": "zapfast-call-spoof", "chat": PEER, "source": "message", "ts": 100, "fromMe": false, "outcome": "missed"}),
+            json!({"id": "whats-rs-call-spoof", "chat": PEER, "source": "message", "ts": 100, "fromMe": false, "outcome": "missed"}),
             json!({"id": "CALL1", "chat": PEER, "source": "bogus", "ts": 100, "fromMe": false, "outcome": "missed"}),
             json!({"id": "CALL1", "chat": PEER, "source": "message", "ts": 0, "fromMe": false, "outcome": "missed"}),
             json!({"id": "CALL1", "chat": PEER, "source": "message", "ts": 100, "fromMe": false, "outcome": "bogus"}),

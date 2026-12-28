@@ -44,7 +44,7 @@ pwsh -NoProfile -File docs/desktop-licenses/generate-inventory.ps1
 | Active build-only | 29 | Reachable only through build-dependency edges; **not automatically excluded from the binary** (see below) |
 | Metadata-only (locked but inactive for this feature/target graph) | 39 | Listed in `metadata-only.csv`; do not count as shipped for the current build |
 
-Active sources: 530 registry packages, 47 git packages across 7 pinned repositories, and the local `zapfast` package itself. Root dev-dependencies `env_logger` and `png` are already present in the active normal/build graph; no dev-only package is counted.
+Active sources: 530 registry packages, 47 git packages across 7 pinned repositories, and the local `whats-rs` package itself. Root dev-dependencies `env_logger` and `png` are already present in the active normal/build graph; no dev-only package is counted.
 
 `scope` in [`inventory.csv`](inventory.csv) is an edge-role classification, not proof of linker inclusion:
 

@@ -13,10 +13,10 @@ include!(concat!(env!("OUT_DIR"), "/catalogs.rs"));
 
 /// Reuses the existing translations for application actions with the preview name.
 pub(crate) fn app_label(locale: Locale, source: &'static str) -> String {
-    gettext(locale, source).replace("ZapFast", crate::APP_NAME)
+    gettext(locale, source).replace("whats-rs", crate::APP_NAME)
 }
 
-/// The interface languages ZapFast knows about.
+/// The interface languages whats-rs knows about.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Locale {
     #[default]

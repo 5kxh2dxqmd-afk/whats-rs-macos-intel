@@ -390,12 +390,12 @@ fn unlock_locked_chats(app: &mut App, ui: &mut egui::Ui) {
     let desc_text = if setup {
         crate::i18n::gettext(
             app.locale,
-            "Choose a local code to open the Locked tab. It is separate from your phone's code. This hides chats in ZapFast, it does not add another encryption layer.",
+            "Choose a local code to open the Locked tab. It is separate from your phone's code. This hides chats in whats-rs, it does not add another encryption layer.",
         )
     } else {
         crate::i18n::gettext(
             app.locale,
-            "Enter your local ZapFast code. Leaving the Locked tab or closing the window locks it again.",
+            "Enter your local whats-rs code. Leaving the Locked tab or closing the window locks it again.",
         )
     };
     theme::paragraph(ui, desc_text, theme::regular(13.0), palette.secondary);
@@ -1432,7 +1432,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
                 .push(Action::OpenUrl(crate::SOURCE_URL.to_owned()));
         }
         theme::text(ui, "·", theme::regular(13.0), palette.dim);
-        if theme::link(ui, "ZapFast", theme::medium(13.0), palette.link).clicked() {
+        if theme::link(ui, "whats-rs", theme::medium(13.0), palette.link).clicked() {
             app.actions
                 .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
         }
@@ -1864,7 +1864,7 @@ fn confirm_start_over(app: &mut App, ui: &mut egui::Ui) {
         &[
             &crate::i18n::gettext(
                 locale,
-                "ZapFast keeps your unreadable archive as a separate file, creates a new one, and asks you to link again. Linking again brings back recent history from your phone. Afterwards, remove the old ZapFast entry under Linked devices on your phone.",
+                "whats-rs keeps your unreadable archive as a separate file, creates a new one, and asks you to link again. Linking again brings back recent history from your phone. Afterwards, remove the old whats-rs entry under Linked devices on your phone.",
             ),
             &crate::i18n::gettext(
                 locale,

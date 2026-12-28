@@ -11,10 +11,9 @@
 ;        /DStageDir=C:\path\to\extracted-package ^
 ;        /DOutputDir=C:\path\to\output ^
 ;        /DIconFile=C:\path\to\repo\crates\dak\assets\icon.ico ^
-;        desktop\packaging\windows\zapfast.iss
+;        desktop\packaging\windows\whats-rs.iss
 ;
-; The file keeps its historical upstream filename because desktop/src/notify.rs
-; checks the shortcut lines here. Its identity, AppId, publisher, URLs and
+; desktop/src/notify.rs checks the shortcut lines here. The identity, AppId, publisher, URLs and
 ; payload are maintained for parthkhxndelwal/whats-rs. Installation is per-user
 ; under %LOCALAPPDATA%\Programs, needs no administrator rights, and preserves
 ; the separate whats-rs-preview profile and credential data on update/uninstall.

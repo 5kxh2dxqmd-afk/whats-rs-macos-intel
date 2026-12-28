@@ -50,13 +50,13 @@ pub(super) fn archive_failure(locale: crate::i18n::Locale, error: &anyhow::Error
                     locale,
                     "Archive has no parent directory",
                 ),
-                "The OS keyring could not open ZapFast's archive key" => crate::i18n::gettext(
+                "The OS keyring could not open whats-rs's archive key" => crate::i18n::gettext(
                     locale,
-                    "The OS keyring could not open ZapFast's archive key",
+                    "The OS keyring could not open whats-rs's archive key",
                 ),
-                "Unlock your OS keyring and restart ZapFast" => crate::i18n::gettext(
+                "Unlock your OS keyring and restart whats-rs" => crate::i18n::gettext(
                     locale,
-                    "Unlock your OS keyring and restart ZapFast",
+                    "Unlock your OS keyring and restart whats-rs",
                 ),
                 "Invalid Dak backup folder name" => crate::i18n::gettext(
                     locale,

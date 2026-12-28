@@ -499,7 +499,7 @@ pub fn populate(app: &mut App) {
     app.link = LinkStatus::Connected;
     app.blocklist.ids = Some(Default::default());
     app.me = Some(ME.to_owned());
-    app.me_name = Some("Carmine".to_owned());
+    app.me_name = Some("Rowan".to_owned());
     app.chats.clear();
     app.conversations.clear();
     let now = crate::util::now();
@@ -3224,7 +3224,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 if let Some(conversation) = app.conversations.get_mut(&chat) {
                     conversation.messages.push(message(
                         &chat,
-                        "zapfast-timer-demo",
+                        "whats-rs-timer-demo",
                         false,
                         now - 30,
                         Content::DisappearingTimer { seconds: 604_800 },
@@ -3249,7 +3249,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                             Content::text("Let's keep new messages for a day."),
                         ),
                         (
-                            "zapfast-timer-demo-group",
+                            "whats-rs-timer-demo-group",
                             now - 30,
                             Content::DisappearingTimer { seconds: 86_400 },
                         ),
@@ -3792,7 +3792,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 });
                 app.show_update = crate::updates::ENABLED;
                 let installation = Installation {
-                    executable: "/demo/zapfast".into(),
+                    executable: "/demo/whats-rs".into(),
                     kind: Kind::Portable,
                 };
                 app.update_support = Some(Ok(installation.clone()));
@@ -4276,7 +4276,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         crate::settings::AccountSettings::default(),
                     ) {
                         work.me = Some("15550002222@s.whatsapp.net".into());
-                        work.me_name = Some("Carmine (Studio)".into());
+                        work.me_name = Some("Rowan (Studio)".into());
                         work.link = crate::backend::LinkStatus::Connected;
                         for (id, name, unread) in [
                             ("15550003333@s.whatsapp.net", "Grace", 2),
@@ -5131,7 +5131,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     {
                         conversation.messages.push(message(
                             &chat,
-                            &format!("zapfast-accents-demo-{index}"),
+                            &format!("whats-rs-accents-demo-{index}"),
                             from_me,
                             now - 40 + index as i64,
                             Content::text(text),
@@ -5837,7 +5837,7 @@ mod tests {
 
     pub(super) fn app() -> App {
         let root = tempfile::Builder::new()
-            .prefix("zapfast-demo-")
+            .prefix("whats-rs-demo-")
             .tempdir()
             .unwrap();
         let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -7719,7 +7719,7 @@ mod tests {
             .filter_map(|(_, node)| node.label().or_else(|| node.value()))
             .collect();
         assert!(
-            !labels.contains(&"Locked chats are read-only in ZapFast"),
+            !labels.contains(&"Locked chats are read-only in whats-rs"),
             "{labels:?}"
         );
         assert!(!labels.contains(&"admins"));
@@ -7877,7 +7877,7 @@ mod tests {
     }
 
     /// Menu rows draw their icons dimmer than their labels, in the
-    /// palette's secondary ink, as ZapFast's menus always have.
+    /// palette's secondary ink, as whats-rs's menus always have.
     #[test]
     fn menu_icons_are_dimmer_than_their_labels() {
         fn icons_in(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> usize {
@@ -9420,8 +9420,8 @@ mod tests {
                     Vec::<String>::new(),
                     "{locale:?} at {width} points: the words around the name are not a link"
                 );
-                // The link check hands the page on with its path spelled out.
-                let page = format!("{AUTHOR_URL}/");
+                // The link check hands the page on unchanged.
+                let page = AUTHOR_URL.to_owned();
                 assert_eq!(
                     opened(glyph_at(true)),
                     vec![page.clone()],
@@ -9892,7 +9892,7 @@ mod tests {
 
     fn app_on_attachment(content: Content) -> OnAttachment {
         let root = tempfile::Builder::new()
-            .prefix("zapfast-demo-")
+            .prefix("whats-rs-demo-")
             .tempdir()
             .unwrap();
         let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -11628,7 +11628,7 @@ mod tests {
     }
 
     /// The editor's controls stay inside the window and clear of each other,
-    /// from the smallest window ZapFast allows to a wide one, with the inks
+    /// from the smallest window whats-rs allows to a wide one, with the inks
     /// shown and without them.
     #[test]
     fn the_picture_editors_controls_fit_every_window() {
@@ -11789,7 +11789,7 @@ mod tests {
     #[test]
     fn enter_in_the_croppers_first_frame_keeps_the_crop() {
         let root = tempfile::Builder::new()
-            .prefix("zapfast-demo-")
+            .prefix("whats-rs-demo-")
             .tempdir()
             .unwrap();
         let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -12550,7 +12550,7 @@ mod tests {
         }
     }
 
-    /// With the title bar ZapFast draws on Windows and Linux, no header
+    /// With the title bar whats-rs draws on Windows and Linux, no header
     /// control lies under the caption buttons, at either end of the top edge
     /// and in each layout: GNOME's buttons at the right or the left, and
     /// Windows' taller row. Headers that reach a corner leave the buttons
@@ -15425,7 +15425,7 @@ mod tests {
         apply_flags(&mut app, Some("disappearing-notice-group"));
         render(&mut app, &ctx);
         let chat = app.open_chat.clone().unwrap();
-        let notice = "zapfast-timer-demo-group";
+        let notice = "whats-rs-timer-demo-group";
         app.message_cursor.insert(chat.clone(), notice.into());
         app.reveal_cursor = true;
         press_key(&mut app, &ctx, egui::Key::Num2, messages_shortcut());
@@ -19025,7 +19025,7 @@ mod tests {
         std::path::PathBuf,
     ) {
         let root = tempfile::Builder::new()
-            .prefix("zapfast-demo-")
+            .prefix("whats-rs-demo-")
             .tempdir()
             .unwrap();
         let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -25849,7 +25849,7 @@ mod tests {
     #[test]
     fn the_unread_divider_near_the_top_does_not_ask_the_phone_for_the_reader() {
         let root = tempfile::Builder::new()
-            .prefix("zapfast-demo-")
+            .prefix("whats-rs-demo-")
             .tempdir()
             .unwrap();
         let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -25937,7 +25937,7 @@ mod tests {
     #[test]
     fn older_history_keeps_the_readers_place() {
         let root = tempfile::Builder::new()
-            .prefix("zapfast-demo-")
+            .prefix("whats-rs-demo-")
             .tempdir()
             .unwrap();
         let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -26020,7 +26020,7 @@ mod tests {
         std::sync::mpsc::Sender<crate::backend::Event>,
     ) {
         let root = tempfile::Builder::new()
-            .prefix("zapfast-demo-")
+            .prefix("whats-rs-demo-")
             .tempdir()
             .unwrap();
         let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
@@ -28230,7 +28230,7 @@ mod tests {
         }
         let name = "Maria Eduarda dos Santos Oliveira Pereira";
         for locale in crate::i18n::Locale::ALL {
-            // Down to the narrowest window ZapFast allows.
+            // Down to the narrowest window whats-rs allows.
             for width in [1180.0, 900.0, 720.0, 400.0] {
                 let mut app = app();
                 app.locale = locale;
@@ -30287,7 +30287,7 @@ mod tests {
                     }),
             );
         }
-        assert_eq!(opened, ["https://zapfast.rocks/themes/"]);
+        assert_eq!(opened, ["https://github.com/parthkhxndelwal/whats-rs/blob/main/docs/themes.md"]);
     }
 
     /// The chat list is one clickable surface: each row starts where the one
@@ -31434,7 +31434,7 @@ mod tests {
         render(&mut app, &ctx);
         let texture = ctx
             .data_mut(|data| {
-                data.get_temp::<egui::TextureHandle>(egui::Id::unique(("zapfast-mark", 44_usize)))
+                data.get_temp::<egui::TextureHandle>(egui::Id::unique(("whats-rs-mark", 44_usize)))
             })
             .expect("the mark was drawn at 44 pixels");
         assert_eq!(texture.resolution(), [44, 44]);
@@ -31632,7 +31632,7 @@ mod tests {
 
     impl egui::load::ImageLoader for CountingImages {
         fn id(&self) -> &str {
-            "zapfast::demo::tests::CountingImages"
+            "whats_rs::demo::tests::CountingImages"
         }
 
         fn load(
@@ -31760,7 +31760,7 @@ mod tests {
         );
     }
 
-    /// A video sent before ZapFast made thumbnails has none. With its file
+    /// A video sent before whats-rs made thumbnails has none. With its file
     /// here it still shows as a video; only without either is it a file card.
     #[test]
     fn a_video_without_a_thumbnail_shows_from_its_file() {
@@ -32845,7 +32845,7 @@ mod bubble_detail_tests {
 
     /// The `bubbles` page in both Messages palettes: every message of the
     /// sample is drawn, and only each run's last balloon curls a tail out of
-    /// its side, as far as Apple's reaches at ZapFast's text size; a lone
+    /// its side, as far as Apple's reaches at whats-rs's text size; a lone
     /// photo leaves the tail to the balloon after it. All of it fits a 1280
     /// by 800 window.
     #[test]
@@ -35295,7 +35295,7 @@ mod rail_tests {
 mod rtl_names {
     use std::sync::Arc;
 
-    /// Names in each right-to-left script ZapFast lays out, and controls.
+    /// Names in each right-to-left script whats-rs lays out, and controls.
     const NAMES: [&str; 10] = [
         "بابا",
         "إبراهيم حاتم سالم",

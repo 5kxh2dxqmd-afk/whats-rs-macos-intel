@@ -67,12 +67,12 @@ fn update_status(app: &App) -> Text {
     match (&app.update_check, &app.update) {
         (CheckState::Checking, _) => translated(locale, "Checking…"),
         (CheckState::Failed(error), _) => filled("Could not check: {}", error),
-        (_, Some(release)) => filled("ZapFast {} is available", &release.version),
+        (_, Some(release)) => filled("whats-rs {} is available", &release.version),
         (CheckState::Checked, None) => filled(
-            "ZapFast {} is the newest version",
+            "whats-rs {} is the newest version",
             env!("CARGO_PKG_VERSION"),
         ),
-        (CheckState::Unchecked, None) => filled("You have ZapFast {}", env!("CARGO_PKG_VERSION")),
+        (CheckState::Unchecked, None) => filled("You have whats-rs {}", env!("CARGO_PKG_VERSION")),
     }
 }
 
@@ -240,7 +240,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     super::banner(app, ui);
     let palette = app.palette;
     let locale = app.locale;
-    // The caption buttons ZapFast draws, beside the column's title row when
+    // The caption buttons whats-rs draws, beside the column's title row when
     // it reaches the top-right corner, or above it when the window is narrow.
     // Measured where the row stands unscrolled, so scrolling moves it away.
     let page = ui.max_rect();
@@ -332,7 +332,7 @@ const COLUMN_WIDTH: f32 = 640.0;
 const SIDE_MARGIN: f32 = 32.0;
 /// Space above and below the settings column.
 const TOP_MARGIN: f32 = 24.0;
-/// What the title row needs beside the caption buttons ZapFast draws: Back
+/// What the title row needs beside the caption buttons whats-rs draws: Back
 /// and the title.
 const TITLE_MIN_CONTENT: f32 = 220.0;
 
@@ -427,7 +427,7 @@ fn theme_status(locale: Locale, status: fastframe_theme::Status) -> Text {
         ),
         Status::Problem(Problem::LoaderFailed | _) => translated(
             locale,
-            "Custom themes could not be loaded. Run zapfast reload-themes to try again.",
+            "Custom themes could not be loaded. Run whats-rs reload-themes to try again.",
         ),
     }
 }
@@ -521,13 +521,13 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
     appearance.row(translated(locale, "Language"), "", language_picker);
-    // macOS keeps its own traffic lights over ZapFast's headers.
+    // macOS keeps its own traffic lights over whats-rs's headers.
     if cfg!(any(windows, target_os = "linux")) {
         appearance.row(
             translated(locale, "Custom title bar"),
             translated(
                 locale,
-                "Draw ZapFast's own title bar and window buttons instead of the desktop's.",
+                "Draw whats-rs's own title bar and window buttons instead of the desktop's.",
             ),
             custom_titlebar_switch,
         );
@@ -771,7 +771,7 @@ fn sections(app: &App) -> Vec<Section> {
     } else if app.account_privacy.fetch_failed {
         Some(crate::i18n::gettext(
             locale,
-            "Could not load your account privacy. Trying again when ZapFast reconnects.",
+            "Could not load your account privacy. Trying again when whats-rs reconnects.",
         ))
     } else if !app.is_connected() {
         Some(crate::i18n::gettext(
@@ -832,7 +832,7 @@ fn sections(app: &App) -> Vec<Section> {
             translated(locale, "Show in the menu bar"),
             keyed(translated(
                 locale,
-                "Closing the window keeps ZapFast in the Dock. Quit with Ctrl+Q.",
+                "Closing the window keeps whats-rs in the Dock. Quit with Ctrl+Q.",
             )),
             |settings| &mut settings.keep_running_in_background,
         );
@@ -879,7 +879,7 @@ fn sections(app: &App) -> Vec<Section> {
             translated(locale, "Check for updates"),
             translated(
                 locale,
-                "Asks GitHub once a day, sending only the ZapFast version.",
+                "Asks GitHub once a day, sending only the whats-rs version.",
             ),
             |settings| &mut settings.check_for_updates,
         );
@@ -903,7 +903,7 @@ fn sections(app: &App) -> Vec<Section> {
             translated(locale, "Download updates automatically"),
             translated(
                 locale,
-                "You still choose when to restart. Package managers and Flatpak update ZapFast themselves.",
+                "You still choose when to restart. Package managers and Flatpak update whats-rs themselves.",
             ),
             |settings| &mut settings.download_updates_automatically,
         );
@@ -1137,7 +1137,7 @@ fn sections(app: &App) -> Vec<Section> {
     ]
 }
 
-/// The app lock: a password, how long ZapFast may go unused, and the form
+/// The app lock: a password, how long whats-rs may go unused, and the form
 /// that sets, changes, or removes the password.
 fn app_lock_rows(app: &App, privacy: &mut Section) {
     use crate::app_lock::FormMode;
@@ -1183,7 +1183,7 @@ fn app_lock_rows(app: &App, privacy: &mut Section) {
             translated(locale, "Lock after"),
             keyed(translated(
                 locale,
-                "Time without using ZapFast, also counted while it is in the tray. Ctrl+Shift+L locks it at once.",
+                "Time without using whats-rs, also counted while it is in the tray. Ctrl+Shift+L locks it at once.",
             )),
             move |ui, app| {
                 let selected = app.settings.app_lock_after;
@@ -1404,7 +1404,7 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
 }
 
 /// The website's page on writing a theme.
-const THEMES_GUIDE: &str = "https://zapfast.rocks/themes/";
+const THEMES_GUIDE: &str = "https://github.com/parthkhxndelwal/whats-rs/blob/main/docs/themes.md";
 
 /// The interface language menu.
 fn font_picker(ui: &mut egui::Ui, app: &mut App) {

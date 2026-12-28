@@ -28,7 +28,7 @@ const MAX_TEXT: usize = 2_000;
 const MAX_SCAN: usize = 1_000;
 const PAGE: usize = 50;
 
-const DENIED_UNAVAILABLE: &str = "Access denied or unavailable. This preview can only read one eligible WhatsApp chat after it is explicitly approved in the desktop app while ZapFast is connected and unlocked.";
+const DENIED_UNAVAILABLE: &str = "Access denied or unavailable. This preview can only read one eligible WhatsApp chat after it is explicitly approved in the desktop app while whats-rs is connected and unlocked.";
 const DENIED_NOT_READY: &str =
     "Access denied. Complete preview initialization before calling tools.";
 const DENIED_INVALID_TOOL: &str =
@@ -36,7 +36,7 @@ const DENIED_INVALID_TOOL: &str =
 const DENIED_UNAPPROVED: &str =
     "Access denied. Approve one eligible chat for this preview in the desktop app first.";
 const DENIED_LOCKED_OR_DISCONNECTED: &str =
-    "Access denied. ZapFast is locked, disconnected, or has no verified account.";
+    "Access denied. whats-rs is locked, disconnected, or has no verified account.";
 const DENIED_LOCKED_CHAT: &str = "Access denied. The approved chat is locked.";
 const DENIED_UNVERIFIED: &str = "Access denied. This preview cannot verify that the approved chat is unlocked and that its messages are permanent, so no messages were disclosed.";
 const DENIED_INELIGIBLE: &str =

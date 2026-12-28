@@ -66,7 +66,7 @@ pub(super) fn command(
             if ChatKind::from_id(&chat) == ChatKind::Broadcast
                 || w.archive.chat(&chat)?.is_some_and(|row| !row.can_send())
             {
-                error(w, "This conversation is read-only in ZapFast");
+                error(w, "This conversation is read-only in whats-rs");
                 return Ok(None);
             }
             let (name, vcard) = card(&name, phone);

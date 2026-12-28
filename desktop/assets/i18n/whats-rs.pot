@@ -1,13 +1,13 @@
 # SOME DESCRIPTIVE TITLE.
-# Copyright (C) YEAR ZapFast contributors
-# This file is distributed under the same license as the ZapFast package.
+# Copyright (C) YEAR whats-rs contributors
+# This file is distributed under the same license as the whats-rs package.
 # FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
 #
 #, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: ZapFast\n"
-"Report-Msgid-Bugs-To: https://github.com/crmne/zapfast/issues/new?"
+"Project-Id-Version: whats-rs\n"
+"Report-Msgid-Bugs-To: https://github.com/parthkhxndelwal/whats-rs/issues/new?"
 "template=translation.yml\n"
 "POT-Creation-Date: 2026-12-24 18:54+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
@@ -26,7 +26,7 @@ msgid "all"
 msgstr ""
 
 #: src/macos.rs:54
-msgid "About ZapFast"
+msgid "About whats-rs"
 msgstr ""
 
 #: src/macos.rs:58
@@ -34,11 +34,11 @@ msgid "Settings…"
 msgstr ""
 
 #: src/macos.rs:64
-msgid "Hide ZapFast"
+msgid "Hide whats-rs"
 msgstr ""
 
 #: src/macos.rs:70
-msgid "Quit ZapFast"
+msgid "Quit whats-rs"
 msgstr ""
 
 #: src/macos.rs:74
@@ -116,7 +116,7 @@ msgid "Zoom"
 msgstr ""
 
 #: src/macos.rs:154
-msgid "Show ZapFast"
+msgid "Show whats-rs"
 msgstr ""
 
 #: src/macos.rs:158
@@ -128,7 +128,7 @@ msgid "Keyboard Shortcuts"
 msgstr ""
 
 #: src/macos.rs:165
-msgid "ZapFast Help"
+msgid "whats-rs Help"
 msgstr ""
 
 #: src/new_group.rs:191 src/ui/new_group.rs:347
@@ -1093,7 +1093,7 @@ msgid "You left this channel"
 msgstr ""
 
 #: src/ui/conversation.rs:1631
-msgid "Channels are read-only in ZapFast"
+msgid "Channels are read-only in whats-rs"
 msgstr ""
 
 #: src/ui/conversation.rs:1654
@@ -1333,7 +1333,7 @@ msgstr ""
 
 #: src/ui/conversation.rs:7653 src/ui/conversation.rs:7846
 msgid ""
-"This message could not be sent, and ZapFast will not retry it. Send it again "
+"This message could not be sent, and whats-rs will not retry it. Send it again "
 "yourself."
 msgstr ""
 
@@ -1793,12 +1793,12 @@ msgstr ""
 #: src/ui/dialogs.rs:380
 msgid ""
 "Choose a local code to open the Locked tab. It is separate from your phone's "
-"code. This hides chats in ZapFast, it does not add another encryption layer."
+"code. This hides chats in whats-rs, it does not add another encryption layer."
 msgstr ""
 
 #: src/ui/dialogs.rs:385
 msgid ""
-"Enter your local ZapFast code. Leaving the Locked tab or closing the window "
+"Enter your local whats-rs code. Leaving the Locked tab or closing the window "
 "locks it again."
 msgstr ""
 
@@ -1839,7 +1839,7 @@ msgstr ""
 msgid ""
 "This moves the chat to the Locked tab, hiding it from the normal chat list, "
 "search, unread badges, and notifications. The lock status also syncs to your "
-"phone. Open Locked with a separate local ZapFast code to read it."
+"phone. Open Locked with a separate local whats-rs code to read it."
 msgstr ""
 
 #: src/ui/dialogs.rs:516 src/ui/dialogs.rs:644 src/ui/new_group.rs:165
@@ -2052,9 +2052,9 @@ msgstr ""
 
 #: src/ui/dialogs.rs:1854
 msgid ""
-"ZapFast keeps your unreadable archive as a separate file, creates a new one, "
+"whats-rs keeps your unreadable archive as a separate file, creates a new one, "
 "and asks you to link again. Linking again brings back recent history from "
-"your phone. Afterwards, remove the old ZapFast entry under Linked devices on "
+"your phone. Afterwards, remove the old whats-rs entry under Linked devices on "
 "your phone."
 msgstr ""
 
@@ -2381,7 +2381,7 @@ msgstr ""
 
 #: src/ui/settings.rs:407
 msgid ""
-"Custom themes could not be loaded. Run zapfast reload-themes to try again."
+"Custom themes could not be loaded. Run whats-rs reload-themes to try again."
 msgstr ""
 
 #: src/ui/settings.rs:417
@@ -2436,7 +2436,7 @@ msgstr ""
 
 #: src/ui/settings.rs:507
 msgid ""
-"Draw ZapFast's own title bar and window buttons instead of the desktop's."
+"Draw whats-rs's own title bar and window buttons instead of the desktop's."
 msgstr ""
 
 #: src/ui/settings.rs:515
@@ -2593,7 +2593,7 @@ msgstr ""
 
 #: src/ui/settings.rs:724
 msgid ""
-"Could not load your account privacy. Trying again when ZapFast reconnects."
+"Could not load your account privacy. Trying again when whats-rs reconnects."
 msgstr ""
 
 #: src/ui/settings.rs:729
@@ -2617,7 +2617,7 @@ msgid "Show in the menu bar"
 msgstr ""
 
 #: src/ui/settings.rs:785
-msgid "Closing the window keeps ZapFast in the Dock. Quit with Ctrl+Q."
+msgid "Closing the window keeps whats-rs in the Dock. Quit with Ctrl+Q."
 msgstr ""
 
 #: src/ui/settings.rs:791
@@ -2649,7 +2649,7 @@ msgid "Check for updates"
 msgstr ""
 
 #: src/ui/settings.rs:831
-msgid "Asks GitHub once a day, sending only the ZapFast version."
+msgid "Asks GitHub once a day, sending only the whats-rs version."
 msgstr ""
 
 #: src/ui/settings.rs:836
@@ -2659,7 +2659,7 @@ msgstr ""
 #: src/ui/settings.rs:839
 msgid ""
 "You still choose when to restart. Package managers and Flatpak update "
-"ZapFast themselves."
+"whats-rs themselves."
 msgstr ""
 
 #: src/ui/settings.rs:852
@@ -2809,7 +2809,7 @@ msgstr ""
 
 #: src/ui/settings.rs:1085
 msgid ""
-"Time without using ZapFast, also counted while it is in the tray. "
+"Time without using whats-rs, also counted while it is in the tray. "
 "Ctrl+Shift+L locks it at once."
 msgstr ""
 
@@ -3375,14 +3375,14 @@ msgstr ""
 #: src/app/calls.rs:687
 #, rust-format
 msgid ""
-"{caller} is calling {group}. ZapFast can't join group calls yet: answer on "
+"{caller} is calling {group}. whats-rs can't join group calls yet: answer on "
 "your phone."
 msgstr ""
 
 #: src/app/calls.rs:695
 #, rust-format
 msgid ""
-"{caller} is calling you and others. ZapFast can't join group calls yet: "
+"{caller} is calling you and others. whats-rs can't join group calls yet: "
 "answer on your phone."
 msgstr ""
 
@@ -3477,7 +3477,7 @@ msgid "Not connected to WhatsApp"
 msgstr ""
 
 #: src/app.rs:7662 src/backend/baileys.rs:186 src/backend/baileys.rs:925
-msgid "This action is not available in this version of ZapFast."
+msgid "This action is not available in this version of whats-rs."
 msgstr ""
 
 #: src/backend/baileys.rs:396 src/backend/baileys.rs:756
@@ -3509,11 +3509,11 @@ msgid "Enter a valid international phone number"
 msgstr ""
 
 #: src/app.rs:1637 src/app.rs:2894 src/app.rs:23496
-msgid "Show or hide ZapFast"
+msgid "Show or hide whats-rs"
 msgstr ""
 
 #: src/app.rs:1638 src/app.rs:2896 src/app.rs:23500
-msgid "Lock ZapFast"
+msgid "Lock whats-rs"
 msgstr ""
 
 #: src/app.rs:1640 src/app.rs:2897 src/app.rs:23506 src/ui/keys.rs:1478
@@ -3622,7 +3622,7 @@ msgstr ""
 
 #: src/app.rs:6289
 #, rust-format
-msgid "ZapFast {} is available"
+msgid "whats-rs {} is available"
 msgstr ""
 
 #: src/app.rs:6348 src/app.rs:12604 src/backend/worker.rs:9471
@@ -3640,7 +3640,7 @@ msgid ""
 msgstr ""
 
 #: src/app.rs:6362 src/app.rs:9991
-msgid "ZapFast can't join group calls yet: open the link on your phone."
+msgid "whats-rs can't join group calls yet: open the link on your phone."
 msgstr ""
 
 #: src/app.rs:6368
@@ -3684,7 +3684,7 @@ msgid "Could not confirm unarchiving on WhatsApp. Try again"
 msgstr ""
 
 #: src/app.rs:6444
-msgid "WhatsApp updated this chat, but ZapFast could not save the change"
+msgid "WhatsApp updated this chat, but whats-rs could not save the change"
 msgstr ""
 
 #: src/app.rs:6532
@@ -3704,7 +3704,7 @@ msgid "Unblock this contact to send messages."
 msgstr ""
 
 #: src/app.rs:7343
-msgid "Not sent: ZapFast is not connected to WhatsApp."
+msgid "Not sent: whats-rs is not connected to WhatsApp."
 msgstr ""
 
 #: src/app.rs:7347
@@ -3752,7 +3752,7 @@ msgid "This attachment is larger than the 64 MiB automatic download limit"
 msgstr ""
 
 #: src/app.rs:9734
-msgid "ZapFast could not display this file"
+msgid "whats-rs could not display this file"
 msgstr ""
 
 #: src/app.rs:9975
@@ -3760,7 +3760,7 @@ msgid "The folder is unavailable"
 msgstr ""
 
 #: src/app.rs:10001
-msgid "This link type cannot be opened from ZapFast"
+msgid "This link type cannot be opened from whats-rs"
 msgstr ""
 
 #: src/app.rs:10032 src/app.rs:14683
@@ -3785,7 +3785,7 @@ msgstr ""
 
 #: src/app.rs:11511 src/ui/labels.rs:248
 #, rust-format
-msgid "You have {limit} labels, the most ZapFast keeps."
+msgid "You have {limit} labels, the most whats-rs keeps."
 msgstr ""
 
 #: src/app.rs:11704
@@ -3833,7 +3833,7 @@ msgid "For safety, open this file yourself from its folder"
 msgstr ""
 
 #: src/app.rs:13040
-msgid "Allow ZapFast in System Settings, under Login Items."
+msgid "Allow whats-rs in System Settings, under Login Items."
 msgstr ""
 
 #: src/app.rs:13049
@@ -4325,11 +4325,11 @@ msgid "Keyboard shortcuts (? when not typing)"
 msgstr ""
 
 #: src/ui/keys.rs:1473
-msgid "Lock ZapFast (with an app lock password)"
+msgid "Lock whats-rs (with an app lock password)"
 msgstr ""
 
 #: src/ui/keys.rs:1476
-msgid "Close the window (ZapFast remains in the tray)"
+msgid "Close the window (whats-rs remains in the tray)"
 msgstr ""
 
 #: src/privacy.rs:42
@@ -4514,7 +4514,7 @@ msgid "Play motion photo"
 msgstr ""
 
 #: src/ui/image_preview.rs:1278
-msgid "This image could not be displayed in ZapFast."
+msgid "This image could not be displayed in whats-rs."
 msgstr ""
 
 #: src/ui/image_preview.rs:1281
@@ -4522,7 +4522,7 @@ msgid "Open externally"
 msgstr ""
 
 #: src/ui/lock.rs:18
-msgid "ZapFast is locked"
+msgid "whats-rs is locked"
 msgstr ""
 
 #: src/ui/lock.rs:24
@@ -4608,8 +4608,8 @@ msgstr ""
 
 #: src/main.rs:588
 msgid ""
-"ZapFast could not start because the graphics driver does not offer OpenGL "
-"2.1 or newer, which ZapFast needs to draw its window.\n"
+"whats-rs could not start because the graphics driver does not offer OpenGL "
+"2.1 or newer, which whats-rs needs to draw its window.\n"
 "\n"
 "Install the current driver from the maker of the graphics chip (Intel, AMD "
 "or NVIDIA). The Microsoft Basic Display Adapter, some virtual machines and "
@@ -4617,7 +4617,7 @@ msgid ""
 msgstr ""
 
 #: src/main.rs:592
-msgid "ZapFast could not start."
+msgid "whats-rs could not start."
 msgstr ""
 
 #: src/main.rs:599
@@ -4754,11 +4754,11 @@ msgid "Archive has no parent directory"
 msgstr ""
 
 #: src/backend/worker.rs:264 src/backend/worker.rs:21361
-msgid "The OS keyring could not open ZapFast's archive key"
+msgid "The OS keyring could not open whats-rs's archive key"
 msgstr ""
 
 #: src/backend/worker.rs:268 src/backend/worker.rs:21364
-msgid "Unlock your OS keyring and restart ZapFast"
+msgid "Unlock your OS keyring and restart whats-rs"
 msgstr ""
 
 #: src/backend/worker.rs:272
@@ -4947,7 +4947,7 @@ msgid "WhatsApp has temporarily blocked this account ({:?})"
 msgstr ""
 
 #: src/backend/worker.rs:5223
-msgid "WhatsApp rejected this version of ZapFast. Update the app"
+msgid "WhatsApp rejected this version of whats-rs. Update the app"
 msgstr ""
 
 #: src/backend/worker.rs:5602
@@ -4983,7 +4983,7 @@ msgid "Could not request older messages from your phone: {error}"
 msgstr ""
 
 #: src/backend/worker.rs:8498 src/backend/worker.rs:11803
-msgid "This conversation is read-only in ZapFast"
+msgid "This conversation is read-only in whats-rs"
 msgstr ""
 
 #: src/backend/worker.rs:8928
@@ -5100,7 +5100,7 @@ msgstr ""
 #: src/backend/worker.rs:9963 src/backend/worker.rs:9999
 #: src/backend/worker/calls.rs:267 src/backend/worker/calls.rs:342
 #: src/backend/worker/calls.rs:425
-msgid "ZapFast is not connected to WhatsApp"
+msgid "whats-rs is not connected to WhatsApp"
 msgstr ""
 
 #: src/backend/worker.rs:10169
@@ -5125,7 +5125,7 @@ msgid "Could not read this chat's messages. Try again"
 msgstr ""
 
 #: src/backend/worker.rs:10356
-msgid "The phone cleared this chat, but ZapFast could not clear it here"
+msgid "The phone cleared this chat, but whats-rs could not clear it here"
 msgstr ""
 
 #: src/backend/worker.rs:10366
@@ -5304,7 +5304,7 @@ msgstr ""
 
 #: src/backend/worker.rs:13555
 msgid ""
-"WhatsApp accepted the deletion, but ZapFast could not remove its copy. Local "
+"WhatsApp accepted the deletion, but whats-rs could not remove its copy. Local "
 "cleanup is saved for restart or reconnect"
 msgstr ""
 
@@ -5464,7 +5464,7 @@ msgid "Text file"
 msgstr ""
 
 #: src/backend/worker/chat_export.rs:233
-msgid "Choose a folder outside ZapFast's application data"
+msgid "Choose a folder outside whats-rs's application data"
 msgstr ""
 
 #: src/backend/worker/device_store.rs:21
@@ -5485,7 +5485,7 @@ msgstr ""
 
 #: src/backend/worker/interactive/replies.rs:254
 msgid ""
-"This option is unavailable in ZapFast. Open the message in WhatsApp Web or "
+"This option is unavailable in whats-rs. Open the message in WhatsApp Web or "
 "on your phone."
 msgstr ""
 
@@ -5950,7 +5950,7 @@ msgstr ""
 
 #: src/ui/mod.rs:616
 #, rust-format
-msgid "ZapFast {version} is available"
+msgid "whats-rs {version} is available"
 msgstr ""
 
 #: src/ui/mod.rs:633
@@ -6228,7 +6228,7 @@ msgid "Participant details are not available yet"
 msgstr ""
 
 #: src/ui/update.rs:25 src/ui/update.rs:38
-msgid "Update ZapFast"
+msgid "Update whats-rs"
 msgstr ""
 
 #: src/ui/update.rs:49
@@ -6258,7 +6258,7 @@ msgstr ""
 
 #: src/ui/update.rs:112
 msgid ""
-"Finish any unsent messages or recordings before restarting. ZapFast will "
+"Finish any unsent messages or recordings before restarting. whats-rs will "
 "briefly disconnect, then reconnect automatically."
 msgstr ""
 

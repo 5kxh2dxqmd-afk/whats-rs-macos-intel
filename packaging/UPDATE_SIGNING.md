@@ -11,7 +11,7 @@ Missing, truncated, malformed, or wrong-key signatures fail closed. There is
 no unsigned fallback, no runtime key override, and no key fetched from the
 release being verified.
 
-The release manifests use the same format as ZapFast:
+The release manifests use this format:
 `<lowercase-sha256><two spaces><filename>\n` in sorted filename order, with LF
 line endings, UTF-8 without BOM, and a trailing newline. `checksums.txt.sig` is
 the raw 64-byte Ed25519 signature (not hex or base64, no newline).
@@ -92,7 +92,7 @@ still have no Authenticode signature.
 
 ## Key custody and rotation
 
-A fresh keypair was generated for whats-rs; never reuse ZapFast's public keys
+A fresh keypair was generated for whats-rs; never reuse another project's public keys
 or private key. Keep the private key outside the checkout in protected storage
 and a password manager or encrypted offline backup. On the development machine
 used to create it, it is stored at

@@ -29,7 +29,7 @@ Staged commit `2739897` contains 337 files under `desktop/`:
 
 The current tree tracks **352 files** under `desktop/` (15 added after staging; 68 files differ from `2739897` in total). Deliberate local changes include:
 
-- **Preview branding and upstream credit retention:** the binary/window/package identity is whats-rs Preview, while ZapFast attribution remains in the notices and source comments. `build.rs` now uses `crates/dak/assets/icon.ico`; `src/main.rs` / `src/util.rs` use `crates/dak/assets` icons.
+- **Preview branding and upstream credit retention:** the binary/window/package identity is whats-rs Preview, and the crate, strings, translations and file names use whats-rs. The original project is credited here, in the licence files and in the notices. `build.rs` now uses `crates/dak/assets/icon.ico`; `src/main.rs` / `src/util.rs` use `crates/dak/assets` icons.
 - **Isolated preview runtime:** `src/paths.rs`, `src/single_instance.rs`, `src/archive/encryption.rs`, `src/autostart.rs`, `src/updates.rs` and related code use the `whats-rs-preview` profile namespace, instance identity, archive credential scope, and disable in-app updates. `DAK_DATA` is scoped under `whats-rs-preview`; no default-client migration is performed.
 - **Baileys backend:** added `desktop/src/backend/baileys.rs` and `desktop/src/backend/baileys_mapping.rs`, wired through `src/backend.rs`, `src/app.rs`, `src/main.rs`, settings, localization, and integration tests. The active WhatsApp transport is the shared `bridge/` process over protocol 1.
 - **Local sound replacement:** `desktop/assets/sounds/receive.wav`, `alert.wav`, `generate.py`, `README.md` and localization updates (see the notice section below).
@@ -43,8 +43,8 @@ Upstream had 505 tracked files; 169 were not imported into the staged commit:
 
 Compile or test references that still shape the local subset:
 
-- `src/notify.rs` includes `packaging/macos/icon-1024.png`, `packaging/macos/Info.plist`, `packaging/macos/bundle.sh`, and `packaging/windows/zapfast.iss`; `tests/packaging_macos.rs` reads the macOS packaging files. Local copies now live under `desktop/packaging/`.
-- `src/theme.rs` includes `contrib/omarchy/zapfast.json.tpl`, `contrib/omarchy/previous/zapfast-1.json.tpl`, and `contrib/omarchy/zapfast-theme`; local copies now live under `desktop/contrib/`.
+- `src/notify.rs` includes `packaging/macos/icon-1024.png`, `packaging/macos/Info.plist`, `packaging/macos/bundle.sh`, and `packaging/windows/whats-rs.iss`; `tests/packaging_macos.rs` reads the macOS packaging files. Local copies now live under `desktop/packaging/`.
+- `src/theme.rs` includes `contrib/omarchy/whats-rs.json.tpl`, `contrib/omarchy/previous/whats-rs-1.json.tpl`, and `contrib/omarchy/whats-rs-theme`; local copies now live under `desktop/contrib/`.
 - `assets/emoji/README.md` and `src/ui/picker.rs` refer to `scripts/update-emoji-keywords.py`, which is still not imported.
 - Upstream docs, CI, nix/Flatpak/release packaging, and `scripts/update-emoji-keywords.py` remain absent. The desktop preview is packaged only by whats-rs's own scripts above.
 
@@ -85,7 +85,7 @@ The default client stays supported and unchanged:
 
 The isolated desktop preview is real but limited:
 
-- `desktop/` is a separate Cargo package (still named `zapfast`, executable renamed to `whats-rs.exe` when packaged), excluded from the root workspace and not built by `.github/workflows/windows.yml`. It is built with `cargo build --locked --release` from `desktop/` and packaged by `packaging/package-desktop.ps1` together with the built `bridge/dist` runtime and Node.js 26.3.1 x64.
+- `desktop/` is a separate Cargo package (named `whats-rs`), excluded from the root workspace and not built by `.github/workflows/windows.yml`. It is built with `cargo build --locked --release` from `desktop/` and packaged by `packaging/package-desktop.ps1` together with the built `bridge/dist` runtime and Node.js 26.3.1 x64.
 - The preview's active WhatsApp connection is the shared Baileys bridge (`bridge/bridge.mjs`) over protocol 1, supervised by `desktop/src/backend/baileys.rs`. It does not launch a second WhatsApp session stack.
 - The preview uses the isolated `whats-rs-preview` profile namespace under `DAK_DATA` or platform data directories, its own single-instance identity, and its own archive credential scope. It does not migrate or read the default client's `%LOCALAPPDATA%\Dak` profile.
 - In-app updates are disabled. MCP, media and calls lack parity with the default client.

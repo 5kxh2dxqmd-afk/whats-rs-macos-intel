@@ -15,6 +15,6 @@ python desktop/assets/sounds/generate.py --check
 The check verifies format, duration, signal level, silent endpoints, and
 byte-for-byte agreement with the deterministic generator.
 
-For the Pidgin sounds shipped in older upstream ZapFast versions (replaced
+For the Pidgin sounds shipped in older upstream versions (replaced
 here by the original whats-rs effects above), see the
 [historical notice](../../THIRD-PARTY-NOTICES.md#pidgin-notification-sounds-historical).

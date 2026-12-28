@@ -1,9 +1,9 @@
-# Turkish translation of ZapFast.
-# Distributed under the same MIT license as ZapFast.
+# Turkish translation of whats-rs.
+# Distributed under the same MIT license as whats-rs.
 msgid ""
 msgstr ""
-"Project-Id-Version: ZapFast\n"
-"Report-Msgid-Bugs-To: https://github.com/crmne/zapfast/issues/new?"
+"Project-Id-Version: whats-rs\n"
+"Report-Msgid-Bugs-To: https://github.com/parthkhxndelwal/whats-rs/issues/new?"
 "template=translation.yml\n"
 "POT-Creation-Date: 2026-12-24 18:54+0100\n"
 "PO-Revision-Date: 2026-12-26 01:35+0300\n"
@@ -22,20 +22,20 @@ msgid "all"
 msgstr "herkes"
 
 #: src/macos.rs:54
-msgid "About ZapFast"
-msgstr "ZapFast Hakkında"
+msgid "About whats-rs"
+msgstr "whats-rs Hakkında"
 
 #: src/macos.rs:58
 msgid "Settings…"
 msgstr "Ayarlar…"
 
 #: src/macos.rs:64
-msgid "Hide ZapFast"
-msgstr "ZapFast'i Gizle"
+msgid "Hide whats-rs"
+msgstr "whats-rs'i Gizle"
 
 #: src/macos.rs:70
-msgid "Quit ZapFast"
-msgstr "ZapFast'ten Çık"
+msgid "Quit whats-rs"
+msgstr "whats-rs'ten Çık"
 
 #: src/macos.rs:74
 msgid "File"
@@ -112,8 +112,8 @@ msgid "Zoom"
 msgstr "Büyüt"
 
 #: src/macos.rs:154
-msgid "Show ZapFast"
-msgstr "ZapFast'i Göster"
+msgid "Show whats-rs"
+msgstr "whats-rs'i Göster"
 
 #: src/macos.rs:158
 msgid "Help"
@@ -124,8 +124,8 @@ msgid "Keyboard Shortcuts"
 msgstr "Klavye Kısayolları"
 
 #: src/macos.rs:165
-msgid "ZapFast Help"
-msgstr "ZapFast Yardım"
+msgid "whats-rs Help"
+msgstr "whats-rs Yardım"
 
 #: src/new_group.rs:191 src/ui/new_group.rs:347
 msgid "Enter a name for the group."
@@ -1092,8 +1092,8 @@ msgid "You left this channel"
 msgstr "Bu kanaldan ayrıldınız"
 
 #: src/ui/conversation.rs:1631
-msgid "Channels are read-only in ZapFast"
-msgstr "ZapFast'te kanallar salt okunurdur"
+msgid "Channels are read-only in whats-rs"
+msgstr "whats-rs'te kanallar salt okunurdur"
 
 #: src/ui/conversation.rs:1654
 msgid "You left this group"
@@ -1336,10 +1336,10 @@ msgstr "Gönderilmedi"
 
 #: src/ui/conversation.rs:7653 src/ui/conversation.rs:7846
 msgid ""
-"This message could not be sent, and ZapFast will not retry it. Send it again "
+"This message could not be sent, and whats-rs will not retry it. Send it again "
 "yourself."
 msgstr ""
-"Bu mesaj gönderilemedi ve ZapFast tekrar denemeyecek. Kendin yeniden "
+"Bu mesaj gönderilemedi ve whats-rs tekrar denemeyecek. Kendin yeniden "
 "gönder."
 
 #: src/ui/conversation.rs:7715 src/ui/conversation.rs:8268
@@ -1808,18 +1808,18 @@ msgstr "Kilitli sohbetleri ayarla"
 #: src/ui/dialogs.rs:380
 msgid ""
 "Choose a local code to open the Locked tab. It is separate from your phone's "
-"code. This hides chats in ZapFast, it does not add another encryption layer."
+"code. This hides chats in whats-rs, it does not add another encryption layer."
 msgstr ""
 "Kilitli sekmesini açmak için yerel bir kod belirleyin. Bu kod telefonunuzun "
-"kodundan ayrıdır. Bu işlem sohbetleri ZapFast'te gizler, ek bir şifreleme "
+"kodundan ayrıdır. Bu işlem sohbetleri whats-rs'te gizler, ek bir şifreleme "
 "katmanı eklemez."
 
 #: src/ui/dialogs.rs:385
 msgid ""
-"Enter your local ZapFast code. Leaving the Locked tab or closing the window "
+"Enter your local whats-rs code. Leaving the Locked tab or closing the window "
 "locks it again."
 msgstr ""
-"Yerel ZapFast kodunuzu girin. Kilitli sekmesinden çıkmak veya pencereyi "
+"Yerel whats-rs kodunuzu girin. Kilitli sekmesinden çıkmak veya pencereyi "
 "kapatmak sekmenin yeniden kilitlenmesini sağlar."
 
 #: src/ui/dialogs.rs:396
@@ -1859,11 +1859,11 @@ msgstr "Bu sohbet kilitlensin mi?"
 msgid ""
 "This moves the chat to the Locked tab, hiding it from the normal chat list, "
 "search, unread badges, and notifications. The lock status also syncs to your "
-"phone. Open Locked with a separate local ZapFast code to read it."
+"phone. Open Locked with a separate local whats-rs code to read it."
 msgstr ""
 "Bu işlem sohbeti Kilitli sekmesine taşır; normal sohbet listesinden, "
 "aramadan, okunmamış rozetlerinden ve bildirimlerden gizler. Kilit durumu "
-"telefonunuzla da eşitlenir. Okumak için ayrı bir yerel ZapFast koduyla "
+"telefonunuzla da eşitlenir. Okumak için ayrı bir yerel whats-rs koduyla "
 "Kilitli sekmesini açın."
 
 #: src/ui/dialogs.rs:516 src/ui/dialogs.rs:644 src/ui/new_group.rs:165
@@ -2086,15 +2086,15 @@ msgstr "Baştan başlansın mı?"
 
 #: src/ui/dialogs.rs:1854
 msgid ""
-"ZapFast keeps your unreadable archive as a separate file, creates a new one, "
+"whats-rs keeps your unreadable archive as a separate file, creates a new one, "
 "and asks you to link again. Linking again brings back recent history from "
-"your phone. Afterwards, remove the old ZapFast entry under Linked devices on "
+"your phone. Afterwards, remove the old whats-rs entry under Linked devices on "
 "your phone."
 msgstr ""
-"ZapFast okunamayan arşivinizi ayrı bir dosya olarak saklar, yenisini "
+"whats-rs okunamayan arşivinizi ayrı bir dosya olarak saklar, yenisini "
 "oluşturur ve sizden tekrar bağlamanızı ister. Tekrar bağlandığınızda son "
 "geçmiş telefonunuzdan geri gelir. Ardından telefonunuzda Bağlı cihazlar "
-"altındaki eski ZapFast kaydını kaldırın."
+"altındaki eski whats-rs kaydını kaldırın."
 
 #: src/ui/dialogs.rs:1858
 msgid ""
@@ -2471,9 +2471,9 @@ msgstr ""
 
 #: src/ui/settings.rs:407
 msgid ""
-"Custom themes could not be loaded. Run zapfast reload-themes to try again."
+"Custom themes could not be loaded. Run whats-rs reload-themes to try again."
 msgstr ""
-"Özel temalar yüklenemedi. Yeniden denemek için zapfast reload-themes "
+"Özel temalar yüklenemedi. Yeniden denemek için whats-rs reload-themes "
 "komutunu çalıştırın."
 
 #: src/ui/settings.rs:417
@@ -2530,9 +2530,9 @@ msgstr "Özel başlık çubuğu"
 
 #: src/ui/settings.rs:507
 msgid ""
-"Draw ZapFast's own title bar and window buttons instead of the desktop's."
+"Draw whats-rs's own title bar and window buttons instead of the desktop's."
 msgstr ""
-"Masaüstünün yerine ZapFast'in kendi başlık çubuğunu ve pencere düğmelerini "
+"Masaüstünün yerine whats-rs'in kendi başlık çubuğunu ve pencere düğmelerini "
 "çiz."
 
 #: src/ui/settings.rs:515
@@ -2699,9 +2699,9 @@ msgstr "Yönet"
 
 #: src/ui/settings.rs:724
 msgid ""
-"Could not load your account privacy. Trying again when ZapFast reconnects."
+"Could not load your account privacy. Trying again when whats-rs reconnects."
 msgstr ""
-"Hesap gizliliğiniz yüklenemedi. ZapFast yeniden bağlandığında tekrar "
+"Hesap gizliliğiniz yüklenemedi. whats-rs yeniden bağlandığında tekrar "
 "denenecek."
 
 #: src/ui/settings.rs:729
@@ -2725,9 +2725,9 @@ msgid "Show in the menu bar"
 msgstr "Menü çubuğunda göster"
 
 #: src/ui/settings.rs:785
-msgid "Closing the window keeps ZapFast in the Dock. Quit with Ctrl+Q."
+msgid "Closing the window keeps whats-rs in the Dock. Quit with Ctrl+Q."
 msgstr ""
-"Pencereyi kapatmak ZapFast'i Dock'ta açık tutar. Çıkmak için Ctrl+Q "
+"Pencereyi kapatmak whats-rs'i Dock'ta açık tutar. Çıkmak için Ctrl+Q "
 "kullanın."
 
 #: src/ui/settings.rs:791
@@ -2760,9 +2760,9 @@ msgid "Check for updates"
 msgstr "Güncellemeleri denetle"
 
 #: src/ui/settings.rs:831
-msgid "Asks GitHub once a day, sending only the ZapFast version."
+msgid "Asks GitHub once a day, sending only the whats-rs version."
 msgstr ""
-"Günde bir kez yalnızca ZapFast sürümünü göndererek GitHub'ı kontrol eder."
+"Günde bir kez yalnızca whats-rs sürümünü göndererek GitHub'ı kontrol eder."
 
 #: src/ui/settings.rs:836
 msgid "Download updates automatically"
@@ -2771,10 +2771,10 @@ msgstr "Güncellemeleri otomatik indir"
 #: src/ui/settings.rs:839
 msgid ""
 "You still choose when to restart. Package managers and Flatpak update "
-"ZapFast themselves."
+"whats-rs themselves."
 msgstr ""
 "Yeniden başlatma zamanını yine siz seçersiniz. Paket yöneticileri ve "
-"Flatpak, ZapFast'i kendileri günceller."
+"Flatpak, whats-rs'i kendileri günceller."
 
 #: src/ui/settings.rs:852
 msgid ""
@@ -2933,10 +2933,10 @@ msgstr "Kilitlenme süresi"
 
 #: src/ui/settings.rs:1085
 msgid ""
-"Time without using ZapFast, also counted while it is in the tray. "
+"Time without using whats-rs, also counted while it is in the tray. "
 "Ctrl+Shift+L locks it at once."
 msgstr ""
-"ZapFast kullanılmadan geçen süre (sistem tepsisindeyken de sayılır). "
+"whats-rs kullanılmadan geçen süre (sistem tepsisindeyken de sayılır). "
 "Ctrl+Shift+L anında kilitler."
 
 #: src/ui/settings.rs:1128
@@ -3513,19 +3513,19 @@ msgstr "Gelen arama"
 #: src/app/calls.rs:687
 #, rust-format
 msgid ""
-"{caller} is calling {group}. ZapFast can't join group calls yet: answer on "
+"{caller} is calling {group}. whats-rs can't join group calls yet: answer on "
 "your phone."
 msgstr ""
-"{caller}, {group} grubunu arıyor. ZapFast henüz grup aramalarına "
+"{caller}, {group} grubunu arıyor. whats-rs henüz grup aramalarına "
 "katılamıyor: telefonunuzdan yanıtlayın."
 
 #: src/app/calls.rs:695
 #, rust-format
 msgid ""
-"{caller} is calling you and others. ZapFast can't join group calls yet: "
+"{caller} is calling you and others. whats-rs can't join group calls yet: "
 "answer on your phone."
 msgstr ""
-"{caller} sizi ve başkalarını arıyor. ZapFast henüz grup aramalarına "
+"{caller} sizi ve başkalarını arıyor. whats-rs henüz grup aramalarına "
 "katılamıyor: telefonunuzdan yanıtlayın."
 
 #. Translators: {name} is replaced by the author's name, shown as a link.
@@ -3627,12 +3627,12 @@ msgid "Enter a valid international phone number"
 msgstr "Geçerli bir uluslararası telefon numarası girin"
 
 #: src/app.rs:1637 src/app.rs:2894 src/app.rs:23496
-msgid "Show or hide ZapFast"
-msgstr "ZapFast'i göster veya gizle"
+msgid "Show or hide whats-rs"
+msgstr "whats-rs'i göster veya gizle"
 
 #: src/app.rs:1638 src/app.rs:2896 src/app.rs:23500
-msgid "Lock ZapFast"
-msgstr "ZapFast'i kilitle"
+msgid "Lock whats-rs"
+msgstr "whats-rs'i kilitle"
 
 #: src/app.rs:1640 src/app.rs:2897 src/app.rs:23506 src/ui/keys.rs:1478
 msgid "Quit"
@@ -3742,8 +3742,8 @@ msgstr "Bu resim kullanılamadı."
 
 #: src/app.rs:6289
 #, rust-format
-msgid "ZapFast {} is available"
-msgstr "ZapFast {} kullanılabilir"
+msgid "whats-rs {} is available"
+msgstr "whats-rs {} kullanılabilir"
 
 #: src/app.rs:6348 src/app.rs:12604 src/backend/worker.rs:9471
 msgid "This file is no longer on this computer. Download it again."
@@ -3762,9 +3762,9 @@ msgstr ""
 "Gruptan birinin aramasını isteyin ve buradan yanıtlayın."
 
 #: src/app.rs:6362 src/app.rs:9991
-msgid "ZapFast can't join group calls yet: open the link on your phone."
+msgid "whats-rs can't join group calls yet: open the link on your phone."
 msgstr ""
-"ZapFast henüz grup aramalarına katılamıyor: bağlantıyı telefonunuzda açın."
+"whats-rs henüz grup aramalarına katılamıyor: bağlantıyı telefonunuzda açın."
 
 #: src/app.rs:6368
 msgid "Connect to WhatsApp to change disappearing messages."
@@ -3807,8 +3807,8 @@ msgid "Could not confirm unarchiving on WhatsApp. Try again"
 msgstr "WhatsApp'ta arşivden çıkarma onaylanamadı. Tekrar deneyin."
 
 #: src/app.rs:6444
-msgid "WhatsApp updated this chat, but ZapFast could not save the change"
-msgstr "WhatsApp bu sohbeti güncelledi ancak ZapFast değişikliği kaydedemedi"
+msgid "WhatsApp updated this chat, but whats-rs could not save the change"
+msgstr "WhatsApp bu sohbeti güncelledi ancak whats-rs değişikliği kaydedemedi"
 
 #: src/app.rs:6532
 msgid "Connecting"
@@ -3827,8 +3827,8 @@ msgid "Unblock this contact to send messages."
 msgstr "Mesaj göndermek için bu kişinin engelini kaldırın."
 
 #: src/app.rs:7343
-msgid "Not sent: ZapFast is not connected to WhatsApp."
-msgstr "Gönderilmedi: ZapFast WhatsApp'a bağlı değil."
+msgid "Not sent: whats-rs is not connected to WhatsApp."
+msgstr "Gönderilmedi: whats-rs WhatsApp'a bağlı değil."
 
 #: src/app.rs:7347
 msgid ""
@@ -3883,16 +3883,16 @@ msgid "This attachment is larger than the 64 MiB automatic download limit"
 msgstr "Bu ek 64 MiB otomatik indirme sınırından büyük"
 
 #: src/app.rs:9734
-msgid "ZapFast could not display this file"
-msgstr "ZapFast bu dosyayı görüntüleyemedi"
+msgid "whats-rs could not display this file"
+msgstr "whats-rs bu dosyayı görüntüleyemedi"
 
 #: src/app.rs:9975
 msgid "The folder is unavailable"
 msgstr "Klasöre erişilemiyor"
 
 #: src/app.rs:10001
-msgid "This link type cannot be opened from ZapFast"
-msgstr "Bu bağlantı türü ZapFast içinden açılamıyor"
+msgid "This link type cannot be opened from whats-rs"
+msgstr "Bu bağlantı türü whats-rs içinden açılamıyor"
 
 #: src/app.rs:10032 src/app.rs:14683
 msgid "Copied"
@@ -3916,8 +3916,8 @@ msgstr "GIF gönderiliyor…"
 
 #: src/app.rs:11511 src/ui/labels.rs:248
 #, rust-format
-msgid "You have {limit} labels, the most ZapFast keeps."
-msgstr "ZapFast'in tutabileceği maksimum sınır olan {limit} etikete ulaştınız."
+msgid "You have {limit} labels, the most whats-rs keeps."
+msgstr "whats-rs'in tutabileceği maksimum sınır olan {limit} etikete ulaştınız."
 
 #: src/app.rs:11704
 msgid "No chat open"
@@ -3967,8 +3967,8 @@ msgid "For safety, open this file yourself from its folder"
 msgstr "Güvenlik için bu dosyayı klasöründen kendiniz açın"
 
 #: src/app.rs:13040
-msgid "Allow ZapFast in System Settings, under Login Items."
-msgstr "Sistem Ayarları → Oturum Açma Öğeleri altında ZapFast'e izin verin."
+msgid "Allow whats-rs in System Settings, under Login Items."
+msgstr "Sistem Ayarları → Oturum Açma Öğeleri altında whats-rs'e izin verin."
 
 #: src/app.rs:13049
 #, rust-format
@@ -4475,12 +4475,12 @@ msgid "Keyboard shortcuts (? when not typing)"
 msgstr "Klavye kısayolları (yazmıyorken ?)"
 
 #: src/ui/keys.rs:1473
-msgid "Lock ZapFast (with an app lock password)"
-msgstr "ZapFast'i kilitle (uygulama kilidi parolasıyla)"
+msgid "Lock whats-rs (with an app lock password)"
+msgstr "whats-rs'i kilitle (uygulama kilidi parolasıyla)"
 
 #: src/ui/keys.rs:1476
-msgid "Close the window (ZapFast remains in the tray)"
-msgstr "Pencereyi kapat (ZapFast sistem tepsisinde kalır)"
+msgid "Close the window (whats-rs remains in the tray)"
+msgstr "Pencereyi kapat (whats-rs sistem tepsisinde kalır)"
 
 #: src/privacy.rs:42
 msgctxt "privacy"
@@ -4664,16 +4664,16 @@ msgid "Play motion photo"
 msgstr "Hareketli fotoğrafı oynat"
 
 #: src/ui/image_preview.rs:1278
-msgid "This image could not be displayed in ZapFast."
-msgstr "Bu görüntü ZapFast'te gösterilemedi."
+msgid "This image could not be displayed in whats-rs."
+msgstr "Bu görüntü whats-rs'te gösterilemedi."
 
 #: src/ui/image_preview.rs:1281
 msgid "Open externally"
 msgstr "Harici olarak aç"
 
 #: src/ui/lock.rs:18
-msgid "ZapFast is locked"
-msgstr "ZapFast kilitli"
+msgid "whats-rs is locked"
+msgstr "whats-rs kilitli"
 
 #: src/ui/lock.rs:24
 msgid "Unlinking this computer…"
@@ -4761,14 +4761,14 @@ msgstr "Bireysel sohbetler ve gruplar"
 
 #: src/main.rs:588
 msgid ""
-"ZapFast could not start because the graphics driver does not offer OpenGL "
-"2.1 or newer, which ZapFast needs to draw its window.\n"
+"whats-rs could not start because the graphics driver does not offer OpenGL "
+"2.1 or newer, which whats-rs needs to draw its window.\n"
 "\n"
 "Install the current driver from the maker of the graphics chip (Intel, AMD "
 "or NVIDIA). The Microsoft Basic Display Adapter, some virtual machines and "
 "some remote desktop sessions offer no usable OpenGL."
 msgstr ""
-"ZapFast başlatılamadı çünkü grafik sürücüsü pencereyi çizmek için gereken "
+"whats-rs başlatılamadı çünkü grafik sürücüsü pencereyi çizmek için gereken "
 "OpenGL 2.1 veya daha yeni bir sürümü sunmuyor.\n"
 "\n"
 "Grafik yongası üreticisinden (Intel, AMD veya NVIDIA) güncel sürücüyü "
@@ -4776,8 +4776,8 @@ msgstr ""
 "bazı uzak masaüstü oturumları kullanılabilir OpenGL sunmaz."
 
 #: src/main.rs:592
-msgid "ZapFast could not start."
-msgstr "ZapFast başlatılamadı."
+msgid "whats-rs could not start."
+msgstr "whats-rs başlatılamadı."
 
 #: src/main.rs:599
 #, rust-format
@@ -4918,13 +4918,13 @@ msgid "Archive has no parent directory"
 msgstr "Arşivin üst klasörü yok"
 
 #: src/backend/worker.rs:264 src/backend/worker.rs:21361
-msgid "The OS keyring could not open ZapFast's archive key"
-msgstr "İşletim sistemi anahtarlığı ZapFast arşiv anahtarını açamadı"
+msgid "The OS keyring could not open whats-rs's archive key"
+msgstr "İşletim sistemi anahtarlığı whats-rs arşiv anahtarını açamadı"
 
 #: src/backend/worker.rs:268 src/backend/worker.rs:21364
-msgid "Unlock your OS keyring and restart ZapFast"
+msgid "Unlock your OS keyring and restart whats-rs"
 msgstr ""
-"İşletim sistemi anahtarlığınızın kilidini açıp ZapFast'i yeniden başlatın"
+"İşletim sistemi anahtarlığınızın kilidini açıp whats-rs'i yeniden başlatın"
 
 #: src/backend/worker.rs:272
 msgid "The archive key in the OS keyring is invalid"
@@ -5118,8 +5118,8 @@ msgid "WhatsApp has temporarily blocked this account ({:?})"
 msgstr "WhatsApp bu hesabı geçici olarak engelledi ({:?})"
 
 #: src/backend/worker.rs:5223
-msgid "WhatsApp rejected this version of ZapFast. Update the app"
-msgstr "WhatsApp bu ZapFast sürümünü reddetti. Uygulamayı güncelleyin"
+msgid "WhatsApp rejected this version of whats-rs. Update the app"
+msgstr "WhatsApp bu whats-rs sürümünü reddetti. Uygulamayı güncelleyin"
 
 #: src/backend/worker.rs:5602
 msgid "Connect to WhatsApp to change your profile."
@@ -5154,8 +5154,8 @@ msgid "Could not request older messages from your phone: {error}"
 msgstr "Telefonunuzdan eski mesajlar istenemedi: {error}"
 
 #: src/backend/worker.rs:8498 src/backend/worker.rs:11803
-msgid "This conversation is read-only in ZapFast"
-msgstr "Bu sohbet ZapFast'te salt okunur"
+msgid "This conversation is read-only in whats-rs"
+msgstr "Bu sohbet whats-rs'te salt okunur"
 
 #: src/backend/worker.rs:8928
 msgid "Could not confirm the deletion. It will be retried after reconnecting"
@@ -5271,8 +5271,8 @@ msgstr "Gizlilik ayarları güncellenemedi."
 #: src/backend/worker.rs:9963 src/backend/worker.rs:9999
 #: src/backend/worker/calls.rs:267 src/backend/worker/calls.rs:342
 #: src/backend/worker/calls.rs:425
-msgid "ZapFast is not connected to WhatsApp"
-msgstr "ZapFast, WhatsApp'a bağlı değil"
+msgid "whats-rs is not connected to WhatsApp"
+msgstr "whats-rs, WhatsApp'a bağlı değil"
 
 #: src/backend/worker.rs:10169
 #, rust-format
@@ -5296,8 +5296,8 @@ msgid "Could not read this chat's messages. Try again"
 msgstr "Bu sohbetin mesajları okunamadı. Tekrar deneyin"
 
 #: src/backend/worker.rs:10356
-msgid "The phone cleared this chat, but ZapFast could not clear it here"
-msgstr "Telefon bu sohbeti temizledi ancak ZapFast burada temizleyemedi"
+msgid "The phone cleared this chat, but whats-rs could not clear it here"
+msgstr "Telefon bu sohbeti temizledi ancak whats-rs burada temizleyemedi"
 
 #: src/backend/worker.rs:10366
 msgid "The phone did not clear this chat. Try again when connected"
@@ -5475,10 +5475,10 @@ msgstr "Onaylanan silme işlemi yerel kurtarma için kaydedilemedi"
 
 #: src/backend/worker.rs:13555
 msgid ""
-"WhatsApp accepted the deletion, but ZapFast could not remove its copy. Local "
+"WhatsApp accepted the deletion, but whats-rs could not remove its copy. Local "
 "cleanup is saved for restart or reconnect"
 msgstr ""
-"WhatsApp silme işlemini kabul etti ancak ZapFast kendi kopyasını "
+"WhatsApp silme işlemini kabul etti ancak whats-rs kendi kopyasını "
 "kaldıramadı. Yerel temizlik yeniden başlatma veya bağlantı için kaydedildi"
 
 #: src/backend/worker.rs:13583 src/backend/worker.rs:13617
@@ -5639,8 +5639,8 @@ msgid "Text file"
 msgstr "Metin dosyası"
 
 #: src/backend/worker/chat_export.rs:233
-msgid "Choose a folder outside ZapFast's application data"
-msgstr "ZapFast'in uygulama verileri dışında bir klasör seçin"
+msgid "Choose a folder outside whats-rs's application data"
+msgstr "whats-rs'in uygulama verileri dışında bir klasör seçin"
 
 #: src/backend/worker/device_store.rs:21
 msgid "Device store compatibility task failed"
@@ -5660,10 +5660,10 @@ msgstr "Bu grup davetinin süresi doldu."
 
 #: src/backend/worker/interactive/replies.rs:254
 msgid ""
-"This option is unavailable in ZapFast. Open the message in WhatsApp Web or "
+"This option is unavailable in whats-rs. Open the message in WhatsApp Web or "
 "on your phone."
 msgstr ""
-"Bu seçenek ZapFast'te kullanılamıyor. Mesajı WhatsApp Web'de veya "
+"Bu seçenek whats-rs'te kullanılamıyor. Mesajı WhatsApp Web'de veya "
 "telefonunuzda açın."
 
 #: src/backend/worker/polls.rs:419
@@ -6133,8 +6133,8 @@ msgstr "Sohbet geçmişi yükleniyor…"
 
 #: src/ui/mod.rs:616
 #, rust-format
-msgid "ZapFast {version} is available"
-msgstr "ZapFast {version} sürümü mevcut"
+msgid "whats-rs {version} is available"
+msgstr "whats-rs {version} sürümü mevcut"
 
 #: src/ui/mod.rs:633
 #, rust-format
@@ -6414,8 +6414,8 @@ msgid "Participant details are not available yet"
 msgstr "Katılımcı ayrıntıları henüz mevcut değil"
 
 #: src/ui/update.rs:25 src/ui/update.rs:38
-msgid "Update ZapFast"
-msgstr "ZapFast'i Güncelle"
+msgid "Update whats-rs"
+msgstr "whats-rs'i Güncelle"
 
 #: src/ui/update.rs:49
 msgid "Close update"
@@ -6444,11 +6444,11 @@ msgstr "Yüklemeye hazır"
 
 #: src/ui/update.rs:112
 msgid ""
-"Finish any unsent messages or recordings before restarting. ZapFast will "
+"Finish any unsent messages or recordings before restarting. whats-rs will "
 "briefly disconnect, then reconnect automatically."
 msgstr ""
 "Yeniden başlatmadan önce gönderilmemiş mesajları veya kayıtları tamamlayın. "
-"ZapFast'in bağlantısı kısa süreliğine kesilecek ve ardından otomatik olarak "
+"whats-rs'in bağlantısı kısa süreliğine kesilecek ve ardından otomatik olarak "
 "yeniden bağlanacaktır."
 
 #: src/ui/update.rs:118

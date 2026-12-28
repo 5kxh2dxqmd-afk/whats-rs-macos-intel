@@ -1109,7 +1109,7 @@ fn download(
     let unavailable = || {
         gettext(
             w.locale,
-            "This action is not available in this version of ZapFast.",
+            "This action is not available in this version of whats-rs.",
         )
         .into_owned()
     };

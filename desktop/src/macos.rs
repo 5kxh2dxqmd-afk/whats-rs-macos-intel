@@ -24,7 +24,7 @@ struct MenuInput(Arc<Mutex<Vec<egui::Event>>>);
 
 impl egui::plugin::Plugin for MenuInput {
     fn debug_name(&self) -> &'static str {
-        "zapfast-macos-menu"
+        "whats-rs-macos-menu"
     }
 
     fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
@@ -51,7 +51,7 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
     let menu = Menu::new();
     let app = Submenu::new(crate::APP_NAME, true);
     app.append_items(&[
-        &item("about", &app_label(locale, "About ZapFast"), None),
+        &item("about", &app_label(locale, "About whats-rs"), None),
         &Native::separator(),
         &item(
             "settings",
@@ -61,13 +61,13 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
         &Native::separator(),
         &Native::services(None),
         &Native::separator(),
-        &Native::hide(Some(&app_label(locale, "Hide ZapFast"))),
+        &Native::hide(Some(&app_label(locale, "Hide whats-rs"))),
         &Native::hide_others(None),
         &Native::show_all(None),
         &Native::separator(),
         &item(
             "quit",
-            &app_label(locale, "Quit ZapFast"),
+            &app_label(locale, "Quit whats-rs"),
             Some("Super+KeyQ"),
         ),
     ])?;
@@ -149,7 +149,7 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
         // The window's zoom, not the setting.
         &Native::maximize(Some(pgettext(locale, "application menu", "Zoom").as_ref())),
         &Native::separator(),
-        &item("show-window", &app_label(locale, "Show ZapFast"), None),
+        &item("show-window", &app_label(locale, "Show whats-rs"), None),
     ])?;
     let help = Submenu::new(gettext(locale, "Help").as_ref(), true);
     help.append_items(&[
@@ -158,7 +158,7 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
             gettext(locale, "Keyboard Shortcuts").as_ref(),
             Some("Super+Slash"),
         ),
-        &item("help", &app_label(locale, "ZapFast Help"), None),
+        &item("help", &app_label(locale, "whats-rs Help"), None),
     ])?;
     menu.append_items(&[&app, &file, &edit, &view, &window, &help])?;
     window.set_as_windows_menu_for_nsapp();
@@ -290,7 +290,7 @@ fn action(id: &str) -> Option<Action> {
         "zoom-out" => Action::ZoomBy(-0.1),
         "zoom-reset" => Action::ResetZoom,
         "shortcuts" => Action::ShowDialog(Dialog::Shortcuts),
-        "help" => Action::OpenUrl("https://zapfast.rocks/using-zapfast/".into()),
+        "help" => Action::OpenUrl("https://github.com/parthkhxndelwal/whats-rs#readme".into()),
         "show-window" => Action::ShowWindow,
         _ => return None,
     })

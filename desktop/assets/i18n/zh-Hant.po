@@ -1,9 +1,9 @@
-# Traditional Chinese translation of ZapFast.
-# Distributed under the same MIT license as ZapFast.
+# Traditional Chinese translation of whats-rs.
+# Distributed under the same MIT license as whats-rs.
 msgid ""
 msgstr ""
-"Project-Id-Version: ZapFast\n"
-"Report-Msgid-Bugs-To: https://github.com/crmne/zapfast/issues/new?"
+"Project-Id-Version: whats-rs\n"
+"Report-Msgid-Bugs-To: https://github.com/parthkhxndelwal/whats-rs/issues/new?"
 "template=translation.yml\n"
 "POT-Creation-Date: 2026-12-24 18:54+0100\n"
 "PO-Revision-Date: 2026-10-02 18:51+0800\n"
@@ -22,7 +22,7 @@ msgid "all"
 msgstr "所有人"
 
 #: src/macos.rs:54
-msgid "About ZapFast"
+msgid "About whats-rs"
 msgstr ""
 
 #: src/macos.rs:58
@@ -31,11 +31,11 @@ msgid "Settings…"
 msgstr "設定"
 
 #: src/macos.rs:64
-msgid "Hide ZapFast"
+msgid "Hide whats-rs"
 msgstr ""
 
 #: src/macos.rs:70
-msgid "Quit ZapFast"
+msgid "Quit whats-rs"
 msgstr ""
 
 #: src/macos.rs:74
@@ -122,7 +122,7 @@ msgid "Zoom"
 msgstr "縮放"
 
 #: src/macos.rs:154
-msgid "Show ZapFast"
+msgid "Show whats-rs"
 msgstr ""
 
 #: src/macos.rs:158
@@ -136,8 +136,8 @@ msgstr "鍵盤快捷鍵"
 
 #: src/macos.rs:165
 #, fuzzy
-msgid "ZapFast Help"
-msgstr "ZapFast 已鎖定"
+msgid "whats-rs Help"
+msgstr "whats-rs 已鎖定"
 
 #: src/new_group.rs:191 src/ui/new_group.rs:347
 msgid "Enter a name for the group."
@@ -1163,8 +1163,8 @@ msgid "You left this channel"
 msgstr "您已離開這個頻道"
 
 #: src/ui/conversation.rs:1631
-msgid "Channels are read-only in ZapFast"
-msgstr "在 ZapFast 中，頻道僅供閱讀"
+msgid "Channels are read-only in whats-rs"
+msgstr "在 whats-rs 中，頻道僅供閱讀"
 
 #: src/ui/conversation.rs:1654
 msgid "You left this group"
@@ -1420,7 +1420,7 @@ msgstr "以 Enter 送出"
 
 #: src/ui/conversation.rs:7653 src/ui/conversation.rs:7846
 msgid ""
-"This message could not be sent, and ZapFast will not retry it. Send it again "
+"This message could not be sent, and whats-rs will not retry it. Send it again "
 "yourself."
 msgstr ""
 
@@ -1909,12 +1909,12 @@ msgstr "已鎖定的對話"
 #: src/ui/dialogs.rs:380
 msgid ""
 "Choose a local code to open the Locked tab. It is separate from your phone's "
-"code. This hides chats in ZapFast, it does not add another encryption layer."
+"code. This hides chats in whats-rs, it does not add another encryption layer."
 msgstr ""
 
 #: src/ui/dialogs.rs:385
 msgid ""
-"Enter your local ZapFast code. Leaving the Locked tab or closing the window "
+"Enter your local whats-rs code. Leaving the Locked tab or closing the window "
 "locks it again."
 msgstr ""
 
@@ -1960,7 +1960,7 @@ msgstr "對方"
 msgid ""
 "This moves the chat to the Locked tab, hiding it from the normal chat list, "
 "search, unread badges, and notifications. The lock status also syncs to your "
-"phone. Open Locked with a separate local ZapFast code to read it."
+"phone. Open Locked with a separate local whats-rs code to read it."
 msgstr ""
 
 #: src/ui/dialogs.rs:516 src/ui/dialogs.rs:644 src/ui/new_group.rs:165
@@ -2180,14 +2180,14 @@ msgstr "要重新開始嗎？"
 
 #: src/ui/dialogs.rs:1854
 msgid ""
-"ZapFast keeps your unreadable archive as a separate file, creates a new one, "
+"whats-rs keeps your unreadable archive as a separate file, creates a new one, "
 "and asks you to link again. Linking again brings back recent history from "
-"your phone. Afterwards, remove the old ZapFast entry under Linked devices on "
+"your phone. Afterwards, remove the old whats-rs entry under Linked devices on "
 "your phone."
 msgstr ""
-"ZapFast 會將無法讀取的存檔另存為獨立檔案、建立新的存檔，並請您重新連結。重新"
+"whats-rs 會將無法讀取的存檔另存為獨立檔案、建立新的存檔，並請您重新連結。重新"
 "連結後，最近的記錄會從手機取回。之後，請在手機的「已連結的裝置」中移除舊的 "
-"ZapFast 項目。"
+"whats-rs 項目。"
 
 #: src/ui/dialogs.rs:1858
 msgid ""
@@ -2534,7 +2534,7 @@ msgstr ""
 
 #: src/ui/settings.rs:407
 msgid ""
-"Custom themes could not be loaded. Run zapfast reload-themes to try again."
+"Custom themes could not be loaded. Run whats-rs reload-themes to try again."
 msgstr ""
 
 #: src/ui/settings.rs:417
@@ -2589,8 +2589,8 @@ msgstr "自訂標題列"
 
 #: src/ui/settings.rs:507
 msgid ""
-"Draw ZapFast's own title bar and window buttons instead of the desktop's."
-msgstr "使用 ZapFast 自己的標題列和視窗按鈕，而不是桌面環境提供的。"
+"Draw whats-rs's own title bar and window buttons instead of the desktop's."
+msgstr "使用 whats-rs 自己的標題列和視窗按鈕，而不是桌面環境提供的。"
 
 #: src/ui/settings.rs:515
 msgid "Enter sends"
@@ -2753,8 +2753,8 @@ msgstr "管理標籤"
 
 #: src/ui/settings.rs:724
 msgid ""
-"Could not load your account privacy. Trying again when ZapFast reconnects."
-msgstr "無法載入您的帳號隱私設定，將在 ZapFast 重新連線後再試一次。"
+"Could not load your account privacy. Trying again when whats-rs reconnects."
+msgstr "無法載入您的帳號隱私設定，將在 whats-rs 重新連線後再試一次。"
 
 #: src/ui/settings.rs:729
 msgid "Connect to WhatsApp to change your account privacy."
@@ -2778,7 +2778,7 @@ msgid "Show in the menu bar"
 msgstr "在對話中顯示"
 
 #: src/ui/settings.rs:785
-msgid "Closing the window keeps ZapFast in the Dock. Quit with Ctrl+Q."
+msgid "Closing the window keeps whats-rs in the Dock. Quit with Ctrl+Q."
 msgstr ""
 
 #: src/ui/settings.rs:791
@@ -2810,8 +2810,8 @@ msgid "Check for updates"
 msgstr "檢查更新"
 
 #: src/ui/settings.rs:831
-msgid "Asks GitHub once a day, sending only the ZapFast version."
-msgstr "每天向 GitHub 詢問一次，只傳送 ZapFast 的版本資訊。"
+msgid "Asks GitHub once a day, sending only the whats-rs version."
+msgstr "每天向 GitHub 詢問一次，只傳送 whats-rs 的版本資訊。"
 
 #: src/ui/settings.rs:836
 msgid "Download updates automatically"
@@ -2820,9 +2820,9 @@ msgstr "自動下載更新"
 #: src/ui/settings.rs:839
 msgid ""
 "You still choose when to restart. Package managers and Flatpak update "
-"ZapFast themselves."
+"whats-rs themselves."
 msgstr ""
-"您仍可自行選擇重新啟動的時間。套件管理員與 Flatpak 會自行更新 ZapFast。"
+"您仍可自行選擇重新啟動的時間。套件管理員與 Flatpak 會自行更新 whats-rs。"
 
 #: src/ui/settings.rs:852
 msgid ""
@@ -2973,10 +2973,10 @@ msgstr "自動鎖定"
 
 #: src/ui/settings.rs:1085
 msgid ""
-"Time without using ZapFast, also counted while it is in the tray. "
+"Time without using whats-rs, also counted while it is in the tray. "
 "Ctrl+Shift+L locks it at once."
 msgstr ""
-"未使用 ZapFast 經過的時間，在系統匣中也會計算。Ctrl+Shift+L 可立即鎖定。"
+"未使用 whats-rs 經過的時間，在系統匣中也會計算。Ctrl+Shift+L 可立即鎖定。"
 
 #: src/ui/settings.rs:1128
 msgid "Set an app lock password"
@@ -3570,18 +3570,18 @@ msgstr "來電"
 #: src/app/calls.rs:687
 #, rust-format
 msgid ""
-"{caller} is calling {group}. ZapFast can't join group calls yet: answer on "
+"{caller} is calling {group}. whats-rs can't join group calls yet: answer on "
 "your phone."
 msgstr ""
-"{caller} 正在撥打給 {group}。ZapFast 暫時無法加入群組通話：請在手機上接聽。"
+"{caller} 正在撥打給 {group}。whats-rs 暫時無法加入群組通話：請在手機上接聽。"
 
 #: src/app/calls.rs:695
 #, rust-format
 msgid ""
-"{caller} is calling you and others. ZapFast can't join group calls yet: "
+"{caller} is calling you and others. whats-rs can't join group calls yet: "
 "answer on your phone."
 msgstr ""
-"{caller} 正在撥打給你和其他人。ZapFast 暫時無法加入群組通話：請在手機上接聽。"
+"{caller} 正在撥打給你和其他人。whats-rs 暫時無法加入群組通話：請在手機上接聽。"
 
 #. Translators: {name} is replaced by the author's name, shown as a link.
 #: src/ui/widgets.rs:1362
@@ -3677,12 +3677,12 @@ msgstr "請輸入有效的國際電話號碼"
 
 #: src/app.rs:1637 src/app.rs:2894 src/app.rs:23496
 #, fuzzy
-msgid "Show or hide ZapFast"
+msgid "Show or hide whats-rs"
 msgstr "在對話中顯示"
 
 #: src/app.rs:1638 src/app.rs:2896 src/app.rs:23500
 #, fuzzy
-msgid "Lock ZapFast"
+msgid "Lock whats-rs"
 msgstr "已鎖定的對話"
 
 #: src/app.rs:1640 src/app.rs:2897 src/app.rs:23506 src/ui/keys.rs:1478
@@ -3796,8 +3796,8 @@ msgstr "無法使用此圖片。"
 
 #: src/app.rs:6289
 #, fuzzy, rust-format
-msgid "ZapFast {} is available"
-msgstr "ZapFast 已鎖定"
+msgid "whats-rs {} is available"
+msgstr "whats-rs 已鎖定"
 
 #: src/app.rs:6348 src/app.rs:12604 src/backend/worker.rs:9471
 msgid "This file is no longer on this computer. Download it again."
@@ -3816,8 +3816,8 @@ msgstr ""
 "裡接聽。"
 
 #: src/app.rs:6362 src/app.rs:9991
-msgid "ZapFast can't join group calls yet: open the link on your phone."
-msgstr "ZapFast 暫時無法加入群組通話：請在手機上開啟此連結。"
+msgid "whats-rs can't join group calls yet: open the link on your phone."
+msgstr "whats-rs 暫時無法加入群組通話：請在手機上開啟此連結。"
 
 #: src/app.rs:6368
 #, fuzzy
@@ -3869,7 +3869,7 @@ msgid "Could not confirm unarchiving on WhatsApp. Try again"
 msgstr "無法建立群組，請再試一次。"
 
 #: src/app.rs:6444
-msgid "WhatsApp updated this chat, but ZapFast could not save the change"
+msgid "WhatsApp updated this chat, but whats-rs could not save the change"
 msgstr ""
 
 #: src/app.rs:6532
@@ -3890,8 +3890,8 @@ msgid "Unblock this contact to send messages."
 msgstr ""
 
 #: src/app.rs:7343
-msgid "Not sent: ZapFast is not connected to WhatsApp."
-msgstr "未送出：ZapFast 尚未連線至 WhatsApp。"
+msgid "Not sent: whats-rs is not connected to WhatsApp."
+msgstr "未送出：whats-rs 尚未連線至 WhatsApp。"
 
 #: src/app.rs:7347
 msgid ""
@@ -3940,7 +3940,7 @@ msgstr ""
 
 #: src/app.rs:9734
 #, fuzzy
-msgid "ZapFast could not display this file"
+msgid "whats-rs could not display this file"
 msgstr "無法使用這張圖片"
 
 #: src/app.rs:9975
@@ -3950,8 +3950,8 @@ msgstr "此訊息已無法使用。"
 
 #: src/app.rs:10001
 #, fuzzy
-msgid "This link type cannot be opened from ZapFast"
-msgstr "ZapFast 無法顯示這張圖片。"
+msgid "This link type cannot be opened from whats-rs"
+msgstr "whats-rs 無法顯示這張圖片。"
 
 #: src/app.rs:10032 src/app.rs:14683
 #, fuzzy
@@ -3977,8 +3977,8 @@ msgstr "儲存中…"
 
 #: src/app.rs:11511 src/ui/labels.rs:248
 #, rust-format
-msgid "You have {limit} labels, the most ZapFast keeps."
-msgstr "您已有 {limit} 個標籤，已達 ZapFast 的上限。"
+msgid "You have {limit} labels, the most whats-rs keeps."
+msgstr "您已有 {limit} 個標籤，已達 whats-rs 的上限。"
 
 #: src/app.rs:11704
 #, fuzzy
@@ -4026,7 +4026,7 @@ msgid "For safety, open this file yourself from its folder"
 msgstr ""
 
 #: src/app.rs:13040
-msgid "Allow ZapFast in System Settings, under Login Items."
+msgid "Allow whats-rs in System Settings, under Login Items."
 msgstr ""
 
 #: src/app.rs:13049
@@ -4535,11 +4535,11 @@ msgstr "鍵盤快捷鍵"
 
 #: src/ui/keys.rs:1473
 #, fuzzy
-msgid "Lock ZapFast (with an app lock password)"
+msgid "Lock whats-rs (with an app lock password)"
 msgstr "設定應用程式鎖密碼"
 
 #: src/ui/keys.rs:1476
-msgid "Close the window (ZapFast remains in the tray)"
+msgid "Close the window (whats-rs remains in the tray)"
 msgstr ""
 
 #: src/privacy.rs:42
@@ -4727,16 +4727,16 @@ msgid "Play motion photo"
 msgstr "播放動態照片"
 
 #: src/ui/image_preview.rs:1278
-msgid "This image could not be displayed in ZapFast."
-msgstr "ZapFast 無法顯示這張圖片。"
+msgid "This image could not be displayed in whats-rs."
+msgstr "whats-rs 無法顯示這張圖片。"
 
 #: src/ui/image_preview.rs:1281
 msgid "Open externally"
 msgstr "以外部應用程式開啟"
 
 #: src/ui/lock.rs:18
-msgid "ZapFast is locked"
-msgstr "ZapFast 已鎖定"
+msgid "whats-rs is locked"
+msgstr "whats-rs 已鎖定"
 
 #: src/ui/lock.rs:24
 msgid "Unlinking this computer…"
@@ -4823,8 +4823,8 @@ msgstr "個人對話和群組"
 
 #: src/main.rs:588
 msgid ""
-"ZapFast could not start because the graphics driver does not offer OpenGL "
-"2.1 or newer, which ZapFast needs to draw its window.\n"
+"whats-rs could not start because the graphics driver does not offer OpenGL "
+"2.1 or newer, which whats-rs needs to draw its window.\n"
 "\n"
 "Install the current driver from the maker of the graphics chip (Intel, AMD "
 "or NVIDIA). The Microsoft Basic Display Adapter, some virtual machines and "
@@ -4832,7 +4832,7 @@ msgid ""
 msgstr ""
 
 #: src/main.rs:592
-msgid "ZapFast could not start."
+msgid "whats-rs could not start."
 msgstr ""
 
 #: src/main.rs:599
@@ -4858,7 +4858,7 @@ msgstr "無法使用此圖片。"
 #: src/backend/worker.rs:152
 #, fuzzy
 msgid "This picture could not be read"
-msgstr "ZapFast 無法顯示這張圖片。"
+msgstr "whats-rs 無法顯示這張圖片。"
 
 #: src/backend/worker.rs:155
 msgid "This picture is too large to draw on"
@@ -4973,11 +4973,11 @@ msgid "Archive has no parent directory"
 msgstr ""
 
 #: src/backend/worker.rs:264 src/backend/worker.rs:21361
-msgid "The OS keyring could not open ZapFast's archive key"
+msgid "The OS keyring could not open whats-rs's archive key"
 msgstr ""
 
 #: src/backend/worker.rs:268 src/backend/worker.rs:21364
-msgid "Unlock your OS keyring and restart ZapFast"
+msgid "Unlock your OS keyring and restart whats-rs"
 msgstr ""
 
 #: src/backend/worker.rs:272
@@ -5177,7 +5177,7 @@ msgid "WhatsApp has temporarily blocked this account ({:?})"
 msgstr ""
 
 #: src/backend/worker.rs:5223
-msgid "WhatsApp rejected this version of ZapFast. Update the app"
+msgid "WhatsApp rejected this version of whats-rs. Update the app"
 msgstr ""
 
 #: src/backend/worker.rs:5602
@@ -5216,8 +5216,8 @@ msgstr ""
 
 #: src/backend/worker.rs:8498 src/backend/worker.rs:11803
 #, fuzzy
-msgid "This conversation is read-only in ZapFast"
-msgstr "在 ZapFast 中，頻道僅供閱讀"
+msgid "This conversation is read-only in whats-rs"
+msgstr "在 whats-rs 中，頻道僅供閱讀"
 
 #: src/backend/worker.rs:8928
 msgid "Could not confirm the deletion. It will be retried after reconnecting"
@@ -5344,8 +5344,8 @@ msgstr ""
 #: src/backend/worker/calls.rs:267 src/backend/worker/calls.rs:342
 #: src/backend/worker/calls.rs:425
 #, fuzzy
-msgid "ZapFast is not connected to WhatsApp"
-msgstr "未送出：ZapFast 尚未連線至 WhatsApp。"
+msgid "whats-rs is not connected to WhatsApp"
+msgstr "未送出：whats-rs 尚未連線至 WhatsApp。"
 
 #: src/backend/worker.rs:10169
 #, fuzzy, rust-format
@@ -5373,7 +5373,7 @@ msgid "Could not read this chat's messages. Try again"
 msgstr "無法建立群組，請再試一次。"
 
 #: src/backend/worker.rs:10356
-msgid "The phone cleared this chat, but ZapFast could not clear it here"
+msgid "The phone cleared this chat, but whats-rs could not clear it here"
 msgstr ""
 
 #: src/backend/worker.rs:10366
@@ -5577,7 +5577,7 @@ msgstr ""
 
 #: src/backend/worker.rs:13555
 msgid ""
-"WhatsApp accepted the deletion, but ZapFast could not remove its copy. Local "
+"WhatsApp accepted the deletion, but whats-rs could not remove its copy. Local "
 "cleanup is saved for restart or reconnect"
 msgstr ""
 
@@ -5748,7 +5748,7 @@ msgid "Text file"
 msgstr "開啟檔案"
 
 #: src/backend/worker/chat_export.rs:233
-msgid "Choose a folder outside ZapFast's application data"
+msgid "Choose a folder outside whats-rs's application data"
 msgstr ""
 
 #: src/backend/worker/device_store.rs:21
@@ -5772,7 +5772,7 @@ msgstr ""
 #: src/backend/worker/interactive/replies.rs:254
 #, fuzzy
 msgid ""
-"This option is unavailable in ZapFast. Open the message in WhatsApp Web or "
+"This option is unavailable in whats-rs. Open the message in WhatsApp Web or "
 "on your phone."
 msgstr "請在手機上開啟 WhatsApp 以追蹤。"
 
@@ -6266,7 +6266,7 @@ msgstr "正在載入對話記錄"
 
 #: src/ui/mod.rs:616
 #, rust-format
-msgid "ZapFast {version} is available"
+msgid "whats-rs {version} is available"
 msgstr ""
 
 #: src/ui/mod.rs:633
@@ -6555,7 +6555,7 @@ msgid "Participant details are not available yet"
 msgstr ""
 
 #: src/ui/update.rs:25 src/ui/update.rs:38
-msgid "Update ZapFast"
+msgid "Update whats-rs"
 msgstr ""
 
 #: src/ui/update.rs:49
@@ -6587,7 +6587,7 @@ msgstr ""
 
 #: src/ui/update.rs:112
 msgid ""
-"Finish any unsent messages or recordings before restarting. ZapFast will "
+"Finish any unsent messages or recordings before restarting. whats-rs will "
 "briefly disconnect, then reconnect automatically."
 msgstr ""
 
