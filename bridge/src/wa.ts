@@ -1954,7 +1954,7 @@ export class WhatsApp {
     const ext = EXT[(post.media.mime ?? '').split(';')[0]!.trim()] ?? (post.kind === 'image' ? '.jpg' : '.mp4');
     const path = join(dir, `status${ext}`);
     const part = `${path}.part`;
-    const stream = await downloadMediaMessage(m, 'stream', this.#mediaDownloadOptions(), { logger: waLogger, reuploadRequest: sock.updateMediaMessage });
+    const stream = await this.#downloadStream(sock, m, downloadMediaMessage, true);
     let received = 0;
     let renamed = false;
     try {
@@ -2290,7 +2290,8 @@ export class WhatsApp {
     if (at && Array.isArray(ids) && ids.includes(EVERYONE_MENTION_ID)) throw new Error(EVERYONE_MENTION_UNAVAILABLE);
     const targets = ids?.length ? await this.#targets(chat, text, ids) : {};
     let quoted: WAMessage | undefined;
-    if (quote !== undefined) {
+    // The desktop serializes an absent reply as JSON null.
+    if (quote !== undefined && quote !== null) {
       quoted = this.#scopedRaw(chat, quote);
       if (!quoted?.message || quoted.key.isViewOnce || viewOnce(quoted.message)
         || quoted.messageStubType === proto.WebMessageInfo.StubType.REVOKE
@@ -3316,6 +3317,43 @@ export class WhatsApp {
     return this.#proxyAgent ? { agent: this.#proxyAgent } : {};
   }
 
+  async #downloadStream(sock: WASocket, message: WAMessage, transfer: typeof downloadMediaMessage, allowReupload: boolean) {
+    const options = this.#mediaDownloadOptions();
+    const context = allowReupload ? { logger: waLogger, reuploadRequest: sock.updateMediaMessage } : undefined;
+    try {
+      return await transfer(message, 'stream', options, context);
+    } catch (error) {
+      // Baileys retries 404/410, but an expired or revoked CDN token returns
+      // 403. Ask the phone once for a fresh media URL and retry the transfer.
+      if (!allowReupload || mediaStatus(error) !== 403) throw error;
+      let refreshed: WAMessage | undefined;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        refreshed = await Promise.race([
+          sock.updateMediaMessage(message),
+          new Promise<undefined>(resolve => {
+            timer = setTimeout(() => resolve(undefined), 30_000);
+            timer.unref?.();
+          }),
+        ]);
+      } catch {
+        refreshed = undefined;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!refreshed?.message) throw error;
+      this.#commit(() => {
+        const chat = refreshed!.key.remoteJid && this.id(refreshed!.key.remoteJid);
+        const id = refreshed!.key.id;
+        const ts = num(refreshed!.messageTimestamp);
+        if (chat && id && ts > 0) {
+          this.#store.putRaw(chat, id, ts, proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(refreshed!)).finish());
+        }
+      });
+      return await transfer(refreshed, 'stream', options, context);
+    }
+  }
+
   async download(params: P<'download'>, transfer = downloadMediaMessage): R<'download'> {
     const { chat, id, bounded, motion } = params;
     if (bounded !== undefined && (bounded === null || typeof bounded !== 'object' || params.dir !== undefined)) {
@@ -3386,7 +3424,7 @@ export class WhatsApp {
     const part = `${path}.${randomBytes(8).toString('hex')}.part`;
     // Use only the stored descriptor for a derived attachment; never ask the
     // phone to reupload it.
-    const stream = await transfer(m, 'stream', this.#mediaDownloadOptions(), derived ? undefined : { logger: waLogger, reuploadRequest: sock.updateMediaMessage });
+    const stream = await this.#downloadStream(sock, m, transfer, !derived);
     let received = 0;
     try {
       await pipeline(stream, new Transform({
@@ -3920,10 +3958,19 @@ function photoUrl(raw: unknown): string {
   let url: URL;
   try { url = new URL(raw); }
   catch { throw new Error('unexpected profile photo URL'); }
-  if (url.protocol !== 'https:' || url.hostname !== PHOTO_HOST || url.port !== '' || url.username !== '' || url.password !== '') {
+  const hostAllowed = url.hostname === PHOTO_HOST || (url.hostname.endsWith('.whatsapp.net') && url.hostname !== 'a.whatsapp.net');
+  if (url.protocol !== 'https:' || !hostAllowed || url.port !== '' || url.username !== '' || url.password !== '') {
+    log('warn', `profile photo URL rejected (scheme ${url.protocol.replace(':', '')}, host ${url.hostname.slice(0, 80)})`);
     throw new Error('unexpected profile photo URL');
   }
   return url.toString();
+}
+
+function mediaStatus(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const candidate = error as { output?: { statusCode?: unknown }; status?: unknown; statusCode?: unknown };
+  const status = candidate.output?.statusCode ?? candidate.status ?? candidate.statusCode;
+  return typeof status === 'number' ? status : undefined;
 }
 
 function isPhotoDenied(error: unknown): boolean {

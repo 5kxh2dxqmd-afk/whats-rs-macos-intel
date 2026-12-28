@@ -270,7 +270,8 @@ test('text replies require a stored quote in the same chat, including known alia
   assert.equal(quoted.key.remoteJid, lid);
   assert.equal(quoted.key.remoteJidAlt, PEER);
   assert.equal(quoted.message.conversation, 'hello');
-  await wa.send({ chat: PEER, id: 'R2', text: 'Plain text' });
+  const plain = JSON.parse(JSON.stringify({ chat: PEER, id: 'R2', text: 'Plain text', quote: null }));
+  await wa.send(plain);
   assert.deepEqual(sock.calls.at(-1), ['send', PEER, { text: 'Plain text', linkPreview: null }, { messageId: 'R2' }]);
 });
 
@@ -469,6 +470,30 @@ test('automatic downloads bound both declared and actual bytes and never leave p
   assert.equal(readFileSync(validPath, 'utf8'), 'abcdef');
   assert.deepEqual(readdirSync(downloadDir), ['M1.png']);
   assert.deepEqual(await wa.download({ chat: PEER, id: 'M1', dir: downloadDir }, transfer), { path: validPath });
+});
+
+test('a forbidden media URL requests one reupload and retries the transfer', async () => {
+  const retryDir = join(dir, 'reupload');
+  const key = { remoteJid: PEER, id: 'M403', fromMe: false };
+  receive({ key, message: { imageMessage: { mimetype: 'image/png', fileLength: 3 } } });
+  let reads = 0;
+  let updates = 0;
+  const forbidden = Object.assign(new Error('Failed to fetch stream'), { output: { statusCode: 403 } });
+  (sock as any).updateMediaMessage = async (message: any) => {
+    updates++;
+    message.message.imageMessage.url = 'https://mmg.whatsapp.net/refreshed';
+    return message;
+  };
+  const transfer = (async (message: any) => {
+    reads++;
+    if (reads === 1) throw forbidden;
+    assert.equal(message.message.imageMessage.url, 'https://mmg.whatsapp.net/refreshed');
+    return Readable.from([Buffer.from('abc')]);
+  }) as unknown as typeof downloadMediaMessage;
+  const result = await wa.download({ chat: PEER, id: 'M403', dir: retryDir }, transfer);
+  assert.equal(updates, 1);
+  assert.equal(reads, 2);
+  assert.equal(readFileSync(result.path, 'utf8'), 'abc');
 });
 
 test('download refuses view-once from either wrapper or key before opening a transfer', async () => {
