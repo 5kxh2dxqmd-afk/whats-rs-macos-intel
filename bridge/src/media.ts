@@ -421,7 +421,7 @@ export function playbackArgs(): string[] {
 
 function pulsePlaybackArgs(route: InputSpec): string[] {
   return ['-hide_banner', '-loglevel', 'error', '-f', 's16le', '-ar', String(CALL_RATE),
-    '-ch_layout', 'mono', '-i', 'pipe:0', '-f', 'pulse', '-device', route.input, 'ZapFast call'];
+    '-ch_layout', 'mono', '-i', 'pipe:0', '-f', 'pulse', '-device', route.input, 'whats-rs call'];
 }
 
 function waitForCapture(child: ChildProcess, kind: CallDeviceKind): Promise<void> {
@@ -454,6 +454,13 @@ function waitForExit(child: ChildProcess): Promise<void> {
     const timer = setTimeout(done, CAPTURE_START_MS);
     child.once('close', done);
   });
+}
+
+/** Stops a VOIP player and clears its frame clock even when stopping the resource throws. */
+function stopPlayer(player: { stop(): unknown } | undefined) {
+  if (!player) return;
+  try { player.stop(); } catch {}
+  try { (player as unknown as { halt?: () => void }).halt?.(); } catch {}
 }
 
 /** Encodes sampled raw camera frames to small JPEGs for the in-app self-view. */
@@ -625,7 +632,7 @@ export class MediaSession {
     this.#mic = undefined;
     const stream = this.#micStream;
     this.#micStream = undefined;
-    try { this.#player?.stop(); } catch {}
+    stopPlayer(this.#player);
     try { this.#audioSub?.unsubscribe(); } catch {}
     this.#player = undefined;
     this.#audioSub = undefined;
@@ -802,7 +809,7 @@ export class MediaSession {
   }
 
   disableVideo() {
-    try { this.#videoPlayer?.stop(); } catch {}
+    stopPlayer(this.#videoPlayer);
     try { this.#videoSub?.unsubscribe(); } catch {}
     this.#videoSub = undefined;
     this.#videoPlayer = undefined;

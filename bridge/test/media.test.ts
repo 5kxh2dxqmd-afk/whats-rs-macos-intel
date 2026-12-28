@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import type { ChildProcess } from 'node:child_process';
 import { MediaSession } from '../src/media.ts';
 import type { MediaPlan } from '../src/media.ts';
 
 // `sort` (Windows) and `cat` (POSIX) keep reading stdin with unknown arguments.
-after(() => {
-  if (process.platform === 'win32' && process.env.CI === 'true') {
-    console.error('media active resources:', process.getActiveResourcesInfo());
-  }
-});
 
 const HANGING_TOOL = process.platform === 'win32' ? 'sort' : 'cat';
 const PLAN: MediaPlan = {
@@ -98,7 +93,7 @@ test('speaker mute stops playback, drains incoming PCM, and reopens without repl
     assert.equal(children.length, 2);
     session.setSpeakerMuted(false);
     const resumed = children.at(-1)!;
-    assert.deepEqual(resumed.args.slice(-4), ['pulse', '-device', 'alsa_output.usb', 'ZapFast call']);
+    assert.deepEqual(resumed.args.slice(-4), ['pulse', '-device', 'alsa_output.usb', 'whats-rs call']);
     call.incoming.write(Buffer.from('after'));
     assert.equal(Buffer.concat(resumed.received).toString(), 'after');
     assert.equal(call.players.length, 1);
@@ -168,6 +163,7 @@ test('MediaSession.destroy still tears down media and listeners when videoPlayer
     assert.equal(session.remoteActive, false);
     assert.equal(call.unsubscribed, 1);
     assert.equal(call.videoReceiver.listenerCount('frame'), 0);
+    assert.equal(call.players[0].timer, undefined, 'a throwing stop must not leave the video clock running');
   } finally {
     session.destroy();
     restore?.();
@@ -189,6 +185,7 @@ test('MediaSession.disableVideo keeps cleaning up when videoPlayer.stop throws',
     assert.equal(session.videoActive, false);
     assert.equal(call.unsubscribed, 1);
     assert.equal(session.destroyed, false);
+    assert.equal(call.players[0].timer, undefined, 'disableVideo must halt the player even when stop throws');
   } finally {
     session.destroy();
     restore?.();
