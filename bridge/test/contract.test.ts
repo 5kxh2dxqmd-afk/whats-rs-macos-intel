@@ -39,7 +39,7 @@ const msg = (id: string, message: proto.IMessage, extra: object = {}) => ({ key:
 const receive = (m: any, type: 'notify' | 'append' = 'notify') => sock.ev.emit('messages.upsert', { messages: [m], type });
 
 test('the socket offers every function the bridge calls', () => {
-  for (const f of ['connect', 'destroy', 'getStatus', 'logout', 'sendMessage', 'readMessages', 'chatModify', 'sendPresenceUpdate', 'requestPairingCode', 'groupFetchAllParticipating', 'updateMediaMessage'] as const)
+  for (const f of ['connect', 'destroy', 'getStatus', 'logout', 'sendMessage', 'fetchMessageHistory', 'readMessages', 'chatModify', 'sendPresenceUpdate', 'requestPairingCode', 'groupFetchAllParticipating', 'updateMediaMessage'] as const)
     assert.equal(typeof sock[f], 'function', f);
   assert.equal(sock.getStatus(), 'idle');
 });
@@ -137,6 +137,42 @@ test('history gives chats, names and old messages', () => {
   assert.deepEqual(e[1].chats[0], { id: PN, ts: 1_700_000_000, unread: 3, pinned: true, mutedUntil: Number.MAX_SAFE_INTEGER, archived: false });
   assert.equal(e[2].origin, 'history');
   assert.deepEqual(live, [{ event: 'history', progress: 40 }]);
+});
+
+test('initial history without progress still announces syncing until completion', () => {
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: false,
+    syncType: proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: false,
+    syncType: proto.HistorySync.HistorySyncType.RECENT,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: true,
+    syncType: proto.HistorySync.HistorySyncType.RECENT, progress: 100,
+  });
+  assert.deepEqual(live, [
+    { event: 'history', progress: null },
+    { event: 'history', progress: null },
+    { event: 'history', progress: 100 },
+  ]);
+});
+
+test('non-history chunks and on-demand pages do not emit history progress', () => {
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [],
+    syncType: proto.HistorySync.HistorySyncType.PUSH_NAME,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: false,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [],
+    syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    peerDataRequestSessionId: 'request-H1', progress: 50,
+  });
+  assert.deepEqual(live, [{ event: 'historyPage', requestId: 'request-H1' }]);
 });
 
 test('chat updates pass on "read" but not running counts', () => {

@@ -1,0 +1,71 @@
+name: PR upkeep
+
+on:
+  pull_request_target:
+
+permissions: {}
+
+concurrency:
+  group: reporelief-upkeep-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Check out only the trusted base. The read-only token persisted by checkout is used by
+      # the explicit fetch below to read PR Git objects; the PR head is never checked out.
+      - name: Check out trusted base
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Fetch pull request objects
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          git cat-file -e "$HEAD_SHA^{commit}"
+      - name: Set up Node 22
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Scan base and head findings
+        id: scan
+        uses: brunnojob/reporelief/.github/actions/pr-upkeep-scan@4a5c2e79672fcd17991ff5f3fbc0edaedf84a2a4 # v1.1.0
+        with:
+          base-ref: ${{ github.event.pull_request.base.sha }}
+          head-ref: ${{ github.event.pull_request.head.sha }}
+          output-file: reporelief-pr-comment.json
+      - name: Upload PR upkeep payload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: reporelief-pr-comment
+          path: reporelief-pr-comment.json
+          if-no-files-found: error
+          retention-days: 1
+
+  comment:
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Download PR upkeep payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reporelief-pr-comment
+      - name: Post or update sticky comment
+        uses: brunnojob/reporelief/.github/actions/pr-upkeep-comment@4a5c2e79672fcd17991ff5f3fbc0edaedf84a2a4 # v1.1.0
+        with:
+          github-token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          comment-file: reporelief-pr-comment.json

@@ -424,8 +424,15 @@ impl Store {
             return Ok(changes);
         }
         let removed = match event {
-            Event::Delete { chat, id } | Event::Mark { chat, id, gone: true, .. } => message_paths(&tx, chat, Some(id))?,
+            Event::Delete { chat, id, .. } | Event::Mark { chat, id, gone: true, .. } => message_paths(&tx, chat, Some(id))?,
             Event::ChatGone { chat } | Event::ChatCleared { chat } => message_paths(&tx, chat, None)?,
+            Event::ChatClearRange { chat, through, keep_starred, scope } if (1..=now).contains(through) => {
+                let (paths, changed) = clear_range(&tx, chat, *through, *keep_starred, scope.as_deref())?;
+                if changed {
+                    changes.touch(chat);
+                }
+                paths
+            }
             _ => Vec::new(),
         };
         effects(&tx, event, now, &mut changes)?;
@@ -984,6 +991,42 @@ fn message_paths(tx: &Transaction, chat: &str, id: Option<&str>) -> Result<Vec<S
     tx.prepare("SELECT path FROM messages WHERE chat=? AND path IS NOT NULL")?.query_map([chat], |r| r.get(0))?.collect()
 }
 
+fn clear_range(
+    tx: &Transaction,
+    chat: &str,
+    through: i64,
+    keep_starred: bool,
+    scope: Option<&[String]>,
+) -> Result<(Vec<String>, bool)> {
+    let scope = scope.map(|ids| ids.iter().map(String::as_str).collect::<HashSet<_>>());
+    let mut query = tx.prepare(
+        "SELECT id, path FROM messages WHERE chat = ?1 AND ts BETWEEN 1 AND ?2
+         AND status > 1 AND (NOT ?3 OR NOT starred)",
+    )?;
+    let selected = query.query_map(params![chat, through, keep_starred], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?.collect::<Result<Vec<_>>>()?;
+    let mut paths = Vec::new();
+    let mut changed = false;
+    for (id, path) in selected {
+        if scope.as_ref().is_some_and(|scope| !scope.contains(id.as_str())) {
+            continue;
+        }
+        for table in PER_MESSAGE {
+            tx.execute(&format!("DELETE FROM {table} WHERE chat = ? AND id = ?"), [chat, &id])?;
+        }
+        paths.extend(path);
+        changed = true;
+    }
+    if changed {
+        tx.execute(
+            "UPDATE chats SET unread = min(unread, (SELECT count(*) FROM messages WHERE chat = ? AND NOT from_me)) WHERE id = ?",
+            [chat, chat],
+        )?;
+    }
+    Ok((paths, changed))
+}
+
 /// Removes cached media only when its canonical parent is this profile's media or voice directory.
 fn remove_owned_file(root: &Path, path: &Path) {
     let Some(name) = path.file_name() else { return };
@@ -1133,7 +1176,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             }
             out.touch(chat);
         }
-        Event::Delete { chat, id } => {
+        Event::Delete { chat, id, .. } => {
             tx.execute("UPDATE messages SET kind = 'deleted', text = '', quote_id = NULL, quote_text = NULL, quote_sender = NULL, path = NULL, mime = NULL, file_name = NULL, link_url = NULL, link_title = NULL, link_text = NULL, pinned = 0, starred = 0 WHERE chat = ? AND id = ?", [chat, id])?;
             tx.execute("UPDATE messages SET quote_text = NULL, quote_id = NULL, quote_sender = NULL WHERE chat = ? AND quote_id = ?", [chat, id])?;
             tx.execute("DELETE FROM thumbs WHERE chat = ? AND id = ?", [chat, id])?;
@@ -1181,6 +1224,8 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             tx.execute("UPDATE chats SET unread = 0 WHERE id = ?", [chat])?;
             out.touch(chat);
         }
+        // Applied with its exact cache paths in Store::apply.
+        Event::ChatClearRange { .. } => {}
         Event::Blocklist { chats } => {
             tx.execute("UPDATE chats SET blocked = 0 WHERE blocked", [])?;
             let mut q = tx.prepare_cached("INSERT INTO chats (id, blocked) VALUES (?, 1) ON CONFLICT DO UPDATE SET blocked = 1")?;
@@ -1260,7 +1305,7 @@ fn effects(tx: &Transaction, event: &Event, now: i64, out: &mut Changes) -> Resu
             out.merged.push((from.clone(), to.clone()));
             out.touch(to);
         }
-        Event::Connection { .. } | Event::History { .. } | Event::PhotoChanged { .. } | Event::Presence { .. } | Event::Call { .. } | Event::CallVideo { .. } | Event::Unknown => {}
+        Event::Connection { .. } | Event::LinkPreviewsDisabled { .. } | Event::History { .. } | Event::PhotoChanged { .. } | Event::Presence { .. } | Event::Call { .. } | Event::CallVideo { .. } | Event::CallHistory { .. } | Event::ChatLock { .. } | Event::FavoriteChats { .. } | Event::FavoriteChatsAvailable { .. } | Event::MotionChanged { .. } | Event::Unknown => {}
     }
     Ok(())
 }

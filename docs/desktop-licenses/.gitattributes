@@ -1,0 +1,5 @@
+# Verified upstream license/notice bytes have exact SHA-256 values recorded in
+# upstream-sources.json. Disable Git EOL conversion for that corpus and its
+# manifest so Windows checkouts cannot rewrite bytes and break the hashes.
+upstream/** -text
+upstream-sources.json -text

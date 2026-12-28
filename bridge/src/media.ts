@@ -4,12 +4,13 @@
  * the app. baileys-voip carries all of it inside the call (PCM, yuv420p, H.264).
  *
  * FFmpeg and FFplay are separate programs. The app ships them and passes their
- * places in FFMPEG_PATH and FFPLAY_PATH; without those they are taken from PATH. FFplay is used for playback because FFmpeg has no portable
- * "play to the default output device" muxer.
+ * places in FFMPEG_PATH and FFPLAY_PATH; without those they are taken from PATH.
+ * FFplay uses the default output, and FFmpeg can target a named PulseAudio sink.
  */
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import {
@@ -18,6 +19,7 @@ import {
   type AudioPlayer, type AudioResource, type Call as VoipCall, type ReceivedVideoFrame, type VideoPlayer, type VideoResource,
 } from 'baileys-voip';
 import { log } from './log.ts';
+import type { CallDevice, CallDeviceChoices, CallDeviceKind, CallDeviceList, CallDeviceState } from './protocol.ts';
 
 export const CALL_RATE = 16_000;
 export const VIDEO_W = 640;
@@ -27,12 +29,15 @@ const VIDEO_BITRATE = 600_000;
 /** Longest side of a remote preview frame. The other side keeps its own aspect ratio. */
 const REMOTE_MAX = 480;
 const REMOTE_FPS_GAP_MS = 70;
+const MAX_REMOTE_DECODERS = 8;
+const REMOTE_IDLE_MS = 6_000;
 const PREVIEW_W = 320;
 const PREVIEW_H = 180;
 const PREVIEW_EVERY = 3;
 const PREVIEW_GAP_MS = 110;
 const FRAME_BYTES = VIDEO_W * VIDEO_H * 3 / 2;
 const DEVICE_TTL_MS = 30_000;
+const CAPTURE_START_MS = 5_000;
 
 export interface InputSpec {
   /** FFmpeg input format: dshow, avfoundation, pulse, alsa or v4l2. */
@@ -47,11 +52,21 @@ export interface MediaPlan {
   audio: InputSpec;
   /** Present when the call may send video. */
   video?: InputSpec;
+  /** Named PulseAudio output. Absent uses the system output through FFplay. */
+  speaker?: InputSpec;
+  devices?: CallDeviceState;
 }
 
 interface ToolPaths { ffmpeg: string; ffplay: string }
 let toolsCache: Promise<ToolPaths> | undefined;
-let deviceCache: { ffmpeg: string; at: number; audio: InputSpec[]; video: InputSpec[] } | undefined;
+const DEVICE_KINDS = ['microphone', 'speaker', 'camera'] as const;
+interface DeviceEntry extends CallDevice { route: InputSpec }
+interface DeviceCatalog {
+  choices: Record<CallDeviceKind, DeviceEntry[]>;
+  defaults: Partial<Record<CallDeviceKind, InputSpec>>;
+  echoPairs?: { source: string; sink: string }[];
+}
+let deviceCache: { ffmpeg: string; at: number; catalog: Promise<DeviceCatalog> } | undefined;
 
 /** For tests: forget probes and enumerated devices. */
 export function resetMediaCache() {
@@ -69,14 +84,19 @@ export function parseDshowDevices(text: string): { audio: string[]; video: strin
 }
 
 export function parseAvfoundationDevices(text: string): { audio: string[]; video: string[] } {
-  const out = { audio: [] as string[], video: [] as string[] };
+  const devices = avfoundationEntries(text);
+  return { audio: devices.audio.map(device => device.index), video: devices.video.map(device => device.index) };
+}
+
+function avfoundationEntries(text: string) {
+  const out = { audio: [] as { index: string; label: string }[], video: [] as { index: string; label: string }[] };
   let section: 'audio' | 'video' | undefined;
   for (const line of text.split(/\r?\n/)) {
     if (/AVFoundation video devices/i.test(line)) { section = 'video'; continue; }
     if (/AVFoundation audio devices/i.test(line)) { section = 'audio'; continue; }
     if (!section) continue;
-    const m = /\[(\d+)\]\s+(.*)$/.exec(line);
-    if (m) out[section].push(m[1]!);
+    const m = /\[(\d{1,4})\]\s+([^\x00-\x1f\x7f]+)$/.exec(line);
+    if (m) out[section].push({ index: m[1]!, label: m[2]! });
   }
   return out;
 }
@@ -207,43 +227,173 @@ export async function waveform(path: string): Promise<Uint8Array> {
   return Uint8Array.from(steps, s => Math.round(s / top * 100));
 }
 
-async function findDevices(ffmpeg: string): Promise<{ audio: InputSpec[]; video: InputSpec[] }> {
-  const now = Date.now();
-  if (deviceCache && deviceCache.ffmpeg === ffmpeg && now - deviceCache.at < DEVICE_TTL_MS) {
-    return { audio: deviceCache.audio, video: deviceCache.video };
-  }
-  let audio: InputSpec[] = [];
-  let video: InputSpec[] = [];
+function entry(kind: CallDeviceKind, label: string, route: InputSpec, key = route.input): DeviceEntry {
+  const id = createHash('sha256').update(JSON.stringify([kind, route.format, key])).digest('hex');
+  return { id, label, route };
+}
+
+function probeText(ffmpeg: string, args: string[], timeout?: number) {
+  return run(ffmpeg, args, timeout).then(
+    result => `${result.stdout}\n${result.stderr}`,
+    () => '',
+  );
+}
+
+export function parsePulseDevices(text: string) {
+  return text.split(/\r?\n/).flatMap(line => {
+    const device = /^\s*(?:\*\s+)?([a-zA-Z0-9_.-]{1,250})\s+\[([^\x00-\x1f\x7f]+)\]\s*$/.exec(line);
+    return device && !device[1]!.startsWith('-') ? [{ name: device[1]!, label: device[2]! }] : [];
+  });
+}
+
+/** Existing modules only; never load a module or change the system defaults.
+ * Only explicitly paired endpoints that FFmpeg also lists can become routes. */
+export function parsePulseEchoPairs(text: string) {
+  return text.split(/\r?\n/).flatMap(line => {
+    const [, module, args] = line.split('\t');
+    if (module !== 'module-echo-cancel' || !args) return [];
+    const source = /(?:^|\s)source_name=([a-zA-Z0-9_.-]+)(?=\s|$)/.exec(args)?.[1];
+    const sink = /(?:^|\s)sink_name=([a-zA-Z0-9_.-]+)(?=\s|$)/.exec(args)?.[1];
+    return source && sink ? [{ source, sink }] : [];
+  });
+}
+
+async function probeDevices(ffmpeg: string): Promise<DeviceCatalog> {
+  const choices: DeviceCatalog['choices'] = { microphone: [], camera: [], speaker: [] };
+  const defaults: DeviceCatalog['defaults'] = {};
+  let echoPairs: DeviceCatalog['echoPairs'];
   if (process.platform === 'win32') {
-    const listed = await run(ffmpeg, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], 8_000).catch(() => undefined);
-    const devices = parseDshowDevices(`${listed?.stdout ?? ''}\n${listed?.stderr ?? ''}`);
-    audio = devices.audio.map(name => ({ format: 'dshow', input: `audio=${name}` }));
-    video = devices.video.map(name => ({ format: 'dshow', input: `video=${name}` }));
+    const devices = parseDshowDevices(await probeText(ffmpeg, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], 8_000));
+    for (const kind of ['microphone', 'camera'] as const) {
+      const input = kind === 'microphone' ? 'audio' : 'video';
+      // ':' is DirectShow's separator between device specifiers.
+      choices[kind] = [...new Set(devices[input])].filter(name => /^[^:\x00-\x1f\x7f]{1,512}$/.test(name))
+        .map(name => entry(kind, name, { format: 'dshow', input: `${input}=${name}` }));
+      defaults[kind] = choices[kind][0]?.route;
+    }
   } else if (process.platform === 'darwin') {
-    const listed = await run(ffmpeg, ['-hide_banner', '-f', 'avfoundation', '-list_devices', 'true', '-i', ''], 8_000).catch(() => undefined);
-    const devices = parseAvfoundationDevices(`${listed?.stdout ?? ''}\n${listed?.stderr ?? ''}`);
-    audio = devices.audio.map(index => ({ format: 'avfoundation', input: `:${index}` }));
-    video = devices.video.map(index => ({ format: 'avfoundation', input: `${index}:none` }));
+    const devices = avfoundationEntries(await probeText(ffmpeg, ['-hide_banner', '-f', 'avfoundation', '-list_devices', 'true', '-i', ''], 8_000));
+    for (const kind of ['microphone', 'camera'] as const) {
+      const audio = kind === 'microphone';
+      // AVFoundation also advertises displays; never open those as cameras.
+      const listed = audio ? devices.audio : devices.video.filter(device => !/^Capture screen /i.test(device.label));
+      choices[kind] = listed.map(({ index, label }) => entry(kind, label, {
+        format: 'avfoundation',
+        input: audio ? `none:${index}` : `${index}:none`,
+      }, listed.filter(found => found.label === label).length === 1 ? label : `${label}\0${index}`));
+      if (listed.length) defaults[kind] = { format: 'avfoundation', input: audio ? 'none:default' : 'default:none' };
+    }
   } else {
-    const listed = await run(ffmpeg, ['-hide_banner', '-devices'], 5_000).catch(() => undefined);
-    const text = `${listed?.stdout ?? ''}\n${listed?.stderr ?? ''}`;
-    if (/\bpulse\b/.test(text)) audio = [{ format: 'pulse', input: 'default' }];
-    else if (/\balsa\b/.test(text)) audio = [{ format: 'alsa', input: 'default' }];
-    if (existsSync('/dev/video0')) video = [{ format: 'v4l2', input: '/dev/video0' }];
+    const formats = await probeText(ffmpeg, ['-hide_banner', '-devices']);
+    if (/\bpulse\b/.test(formats)) {
+      const [sources, sinks, modules] = await Promise.all([
+        probeText(ffmpeg, ['-hide_banner', '-sources', 'pulse']),
+        probeText(ffmpeg, ['-hide_banner', '-sinks', 'pulse']),
+        probeText('pactl', ['list', 'short', 'modules'], 2_000),
+      ]);
+      choices.microphone = parsePulseDevices(sources).filter(device => !device.name.endsWith('.monitor'))
+        .map(({ name, label }) => entry('microphone', label, { format: 'pulse', input: name }));
+      choices.speaker = parsePulseDevices(sinks)
+        .map(({ name, label }) => entry('speaker', label, { format: 'pulse', input: name }));
+      echoPairs = parsePulseEchoPairs(modules);
+      defaults.microphone = { format: 'pulse', input: 'default' };
+    } else if (/\balsa\b/.test(formats)) {
+      defaults.microphone = { format: 'alsa', input: 'default' };
+    }
+    if (/\b(?:video4linux2|v4l2)\b/.test(formats)) {
+      let files: string[] = [];
+      try { files = readdirSync('/dev'); } catch {}
+      choices.camera = files.filter(file => /^video\d{1,4}$/.test(file))
+        .sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)))
+        .map(file => entry('camera', file, { format: 'v4l2', input: `/dev/${file}` }));
+      defaults.camera = choices.camera[0]?.route;
+    }
   }
-  deviceCache = { ffmpeg, at: now, audio, video };
-  return { audio, video };
+  return { choices, defaults, echoPairs };
+}
+
+function findDevices(ffmpeg: string, refresh = false): Promise<DeviceCatalog> {
+  const now = Date.now();
+  if (!deviceCache || deviceCache.ffmpeg !== ffmpeg || refresh || now - deviceCache.at >= DEVICE_TTL_MS) {
+    deviceCache = { ffmpeg, at: now, catalog: probeDevices(ffmpeg) };
+  }
+  return deviceCache.catalog;
+}
+
+export async function listCallDevices(): Promise<CallDeviceList> {
+  const ffmpeg = commandEnv('FFMPEG_PATH') ?? 'ffmpeg';
+  const { choices } = await findDevices(ffmpeg, true);
+  const expose = ({ id, label }: DeviceEntry) => ({ id, label });
+  return {
+    microphones: choices.microphone.map(expose),
+    speakers: choices.speaker.map(expose),
+    cameras: choices.camera.map(expose),
+  };
+}
+
+function deviceEntry(catalog: DeviceCatalog, kind: CallDeviceKind, id: unknown): DeviceEntry | undefined {
+  if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) return;
+  return catalog.choices[kind].find(device => device.id === id);
+}
+
+/** Only a currently enumerated opaque id can resolve to a named FFmpeg route. */
+export async function resolveCallDevice(kind: CallDeviceKind, id: string | null): Promise<InputSpec | undefined> {
+  if (!DEVICE_KINDS.includes(kind)) throw new Error('Unknown call device kind.');
+  if (id !== null && (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id))) {
+    throw new Error(`The selected ${kind} is no longer available for calls.`);
+  }
+  const ffmpeg = commandEnv('FFMPEG_PATH') ?? 'ffmpeg';
+  const catalog = await findDevices(ffmpeg);
+  if (id === null) {
+    const route = catalog.defaults[kind];
+    if (!route && kind !== 'speaker') throw new Error(`No ${kind} was found for calls.`);
+    return route;
+  }
+  const device = deviceEntry(catalog, kind, id) ?? deviceEntry(await findDevices(ffmpeg, true), kind, id);
+  if (!device) throw new Error(`The selected ${kind} is no longer available for calls.`);
+  return device.route;
 }
 
 /** Checks tools and picks the default input devices before a call is placed or answered. */
-export async function planMedia(wantsVideo: boolean): Promise<MediaPlan> {
+export async function planMedia(wantsVideo: boolean, preferred?: CallDeviceChoices): Promise<MediaPlan> {
   const { ffmpeg, ffplay } = await resolveTools();
-  const devices = await findDevices(ffmpeg);
-  const audio = devices.audio[0];
+  return planWithCatalog({ ffmpeg, ffplay }, await findDevices(ffmpeg), wantsVideo, preferred);
+}
+
+export function planWithCatalog(tools: ToolPaths, catalog: DeviceCatalog, wantsVideo: boolean, preferred?: CallDeviceChoices): MediaPlan {
+  const devices: CallDeviceState = { selected: { microphone: null, speaker: null, camera: null }, unavailable: [] };
+  const choose = (kind: CallDeviceKind) => {
+    const wanted = preferred?.[kind];
+    const found = deviceEntry(catalog, kind, wanted);
+    if (wanted != null && !found && (kind !== 'camera' || wantsVideo)) devices.unavailable.push(kind);
+    devices.selected[kind] = found?.id ?? null;
+    return found?.route ?? catalog.defaults[kind];
+  };
+  let audio = choose('microphone');
+  let speaker = choose('speaker');
+  // The echo filter needs the matching playback reference. A selected
+  // echo-cancel source or sink can bring along its other half, but never
+  // override a user's explicitly chosen endpoint.
+  if (preferred?.speaker == null && audio?.format === 'pulse') {
+    const pair = catalog.echoPairs?.find(pair => pair.source === audio?.input);
+    const paired = pair && catalog.choices.speaker.find(device => device.route.input === pair.sink);
+    if (paired) {
+      speaker = paired.route;
+      devices.selected.speaker = paired.id;
+    }
+  } else if (preferred?.microphone == null && speaker?.format === 'pulse') {
+    const pair = catalog.echoPairs?.find(pair => pair.sink === speaker?.input);
+    const paired = pair && catalog.choices.microphone.find(device => device.route.input === pair.source);
+    if (paired) {
+      audio = paired.route;
+      devices.selected.microphone = paired.id;
+    }
+  }
+  const video = choose('camera');
   if (!audio) throw new Error('No microphone was found for calls.');
-  if (wantsVideo && !devices.video[0]) throw new Error('No camera was found for video calls.');
+  if (wantsVideo && !video) throw new Error('No camera was found for video calls.');
   // Keep the camera in a voice call's plan too: the call can be upgraded to video later.
-  return { ffmpeg, ffplay, audio, ...(devices.video[0] ? { video: devices.video[0] } : {}) };
+  return { ...tools, audio, video, speaker, devices };
 }
 
 export function audioCaptureArgs(plan: MediaPlan): string[] {
@@ -267,6 +417,50 @@ export function videoCaptureArgs(plan: MediaPlan): string[] {
 export function playbackArgs(): string[] {
   // FFplay 8 no longer takes -ac; -ch_layout works there and in FFmpeg 6+ builds.
   return ['-hide_banner', '-loglevel', 'error', '-nodisp', '-autoexit', '-fflags', 'nobuffer', '-f', 's16le', '-ar', String(CALL_RATE), '-ch_layout', 'mono', '-i', 'pipe:0'];
+}
+
+function pulsePlaybackArgs(route: InputSpec): string[] {
+  return ['-hide_banner', '-loglevel', 'error', '-f', 's16le', '-ar', String(CALL_RATE),
+    '-ch_layout', 'mono', '-i', 'pipe:0', '-f', 'pulse', '-device', route.input, 'whats-rs call'];
+}
+
+function waitForCapture(child: ChildProcess, kind: CallDeviceKind): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const output = child.stdout!;
+    const settle = (error?: Error) => {
+      clearTimeout(timer);
+      output.off('data', ready);
+      child.off('error', failed);
+      child.off('close', failed);
+      if (error) reject(error);
+      else resolve();
+    };
+    const ready = () => settle();
+    const failed = () => settle(new Error(`Could not open the selected ${kind} for this call.`));
+    const timer = setTimeout(failed, CAPTURE_START_MS);
+    output.once('data', ready);
+    child.once('error', failed);
+    child.once('close', failed);
+  });
+}
+
+function waitForExit(child: ChildProcess): Promise<void> {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      child.off('close', done);
+      resolve();
+    };
+    const timer = setTimeout(done, CAPTURE_START_MS);
+    child.once('close', done);
+  });
+}
+
+/** Stops a VOIP player and clears its frame clock even when stopping the resource throws. */
+function stopPlayer(player: { stop(): unknown } | undefined) {
+  if (!player) return;
+  try { player.stop(); } catch {}
+  try { (player as unknown as { halt?: () => void }).halt?.(); } catch {}
 }
 
 /** Encodes sampled raw camera frames to small JPEGs for the in-app self-view. */
@@ -305,19 +499,33 @@ export function remoteVideoArgs(plan: MediaPlan, orientation = 0): string[] {
 
 export type FrameSource = 'remote' | 'local';
 
+interface RemoteDecoder {
+  process: ChildProcess;
+  stream: Readable;
+  orientation: number;
+  device?: string;
+  touched: number;
+}
+
 interface MediaSessionOptions {
   call: VoipCall;
   plan: MediaPlan;
-  onFrame?: (jpeg: Buffer, source: FrameSource) => void;
+  onFrame?: (jpeg: Buffer, source: FrameSource, sender?: string) => void;
+  onRemoteStopped?: (sender?: string) => void;
+  canWatch?: (sender: string) => boolean;
   onProblem?: (what: string, error?: unknown) => void;
+  spawn?: (cmd: string, args: string[], stdio: ('ignore' | 'pipe')[]) => ChildProcess;
 }
 
 /** Moves audio and video between one call and the desktop's devices. */
 export class MediaSession {
   #call: VoipCall;
   #plan: MediaPlan;
-  #onFrame?: (jpeg: Buffer, source: FrameSource) => void;
+  #onFrame?: (jpeg: Buffer, source: FrameSource, sender?: string) => void;
+  #onRemoteStopped?: (sender?: string) => void;
+  #canWatch?: (sender: string) => boolean;
   #onProblem: (what: string, error?: unknown) => void;
+  #spawnProcess: NonNullable<MediaSessionOptions['spawn']>;
   #destroyed = false;
   #procs = new Set<ChildProcess>();
   #mic?: ChildProcess;
@@ -327,18 +535,16 @@ export class MediaSession {
   #audioSub?: { unsubscribe(): void };
   #incoming?: Readable;
   #speaker?: ChildProcess;
+  #speakerMuted = false;
   #cam?: ChildProcess;
   #camStream?: PassThrough;
   #videoPlayer?: VideoPlayer;
   #videoResource?: VideoResource;
   #videoSub?: { unsubscribe(): void };
-  #h264?: Readable;
-  #decoder?: ChildProcess;
   #remote = false;
-  /** Rotation the remote decoder was built with (0, 90, 180 or 270 degrees). */
-  #remoteOrientation: number | undefined;
+  #remoteDecoders = new Map<string, RemoteDecoder>();
   #remoteListener?: (frame: ReceivedVideoFrame) => void;
-  #lastFrame = 0;
+  #remoteSweep?: ReturnType<typeof setInterval>;
   #preview?: ChildProcess;
   #previewPending: Buffer = Buffer.alloc(0);
   #previewFrames = 0;
@@ -347,9 +553,13 @@ export class MediaSession {
 
   constructor(options: MediaSessionOptions) {
     this.#call = options.call;
-    this.#plan = options.plan;
+    this.#plan = { ...options.plan };
     this.#onFrame = options.onFrame;
+    this.#onRemoteStopped = options.onRemoteStopped;
+    this.#canWatch = options.canWatch;
     this.#onProblem = options.onProblem ?? ((what, error) => log('warn', `call ${what}`, error));
+    this.#spawnProcess = options.spawn ?? ((cmd, args, stdio) =>
+      spawn(cmd, args, { stdio: stdio as never, shell: false, windowsHide: true }));
   }
 
   get destroyed() { return this.#destroyed; }
@@ -357,7 +567,7 @@ export class MediaSession {
   get remoteActive() { return this.#remote; }
 
   #spawn(cmd: string, args: string[], stdio: ('ignore' | 'pipe')[]): ChildProcess {
-    const child = spawn(cmd, args, { stdio: stdio as never, windowsHide: true });
+    const child = this.#spawnProcess(cmd, args, stdio);
     this.#procs.add(child);
     child.once('close', () => { this.#procs.delete(child); });
     return child;
@@ -375,11 +585,19 @@ export class MediaSession {
   }
 
   startAudio() {
-    if (this.#destroyed || this.#player) return;
+    if (this.#destroyed || this.#incoming) return;
+    try { this.#startMicrophone(); } catch (error) { this.#problem('microphone', error); }
+    this.#incoming = this.#call.receiver.subscribe();
+    this.#incoming.on('error', error => this.#problem('audio', error));
+    this.#startSpeaker();
+  }
+
+  #startMicrophone() {
     // Microphone -> PCM -> AudioPlayer -> call.
     const mic = this.#spawn(this.#plan.ffmpeg, audioCaptureArgs(this.#plan), ['ignore', 'pipe', 'pipe']);
     this.#mic = mic;
     const micStream = new PassThrough();
+    micStream.on('error', () => {});
     this.#micStream = micStream;
     let micErr = '';
     mic.stderr!.on('data', d => { micErr = (micErr + String(d)).slice(-2_000); });
@@ -403,26 +621,110 @@ export class MediaSession {
       this.#audioSub = this.#call.subscribe(player);
       player.play(resource);
     } catch (error) {
-      this.#problem('microphone', error);
-      this.#kill(mic);
-      this.#mic = undefined;
-      micStream.destroy();
+      this.#stopMicrophone();
+      throw error;
     }
 
-    // Call -> PCM -> FFplay -> default output device.
-    const incoming = this.#call.receiver.subscribe();
-    this.#incoming = incoming;
-    const speaker = this.#spawn(this.#plan.ffplay, playbackArgs(), ['pipe', 'ignore', 'pipe']);
+  }
+
+  #stopMicrophone() {
+    const mic = this.#mic;
+    this.#mic = undefined;
+    const stream = this.#micStream;
+    this.#micStream = undefined;
+    stopPlayer(this.#player);
+    try { this.#audioSub?.unsubscribe(); } catch {}
+    this.#player = undefined;
+    this.#audioSub = undefined;
+    this.#audioResource = undefined;
+    this.#kill(mic);
+    stream?.destroy();
+  }
+
+  #startSpeaker() {
+    const incoming = this.#incoming;
+    if (!incoming || this.#speaker) return;
+    if (this.#speakerMuted) {
+      incoming.resume();
+      return;
+    }
+    // Call -> PCM -> default FFplay output, or a named PulseAudio sink.
+    const route = this.#plan.speaker;
+    const speaker = this.#spawn(route ? this.#plan.ffmpeg : this.#plan.ffplay,
+      route ? pulsePlaybackArgs(route) : playbackArgs(), ['pipe', 'ignore', 'pipe']);
     this.#speaker = speaker;
     let speakerErr = '';
     speaker.stderr!.on('data', d => { speakerErr = (speakerErr + String(d)).slice(-2_000); });
     speaker.stdin!.on('error', () => {});
     speaker.once('error', error => { if (this.#speaker === speaker) this.#problem('audio playback', error); });
     speaker.once('close', code => {
-      if (this.#speaker === speaker && code && code !== 0) this.#problem('audio playback', new Error(speakerErr.trim() || `FFplay exited with ${code}`));
+      if (this.#speaker !== speaker) return;
+      this.#stopSpeaker();
+      if (code && code !== 0) this.#problem('audio playback', new Error(speakerErr.trim() || `Playback exited with ${code}`));
     });
-    incoming.on('error', error => this.#problem('audio', error));
     incoming.pipe(speaker.stdin!);
+  }
+
+  #stopSpeaker() {
+    const speaker = this.#speaker;
+    this.#speaker = undefined;
+    if (speaker?.stdin) {
+      this.#incoming?.unpipe(speaker.stdin);
+      speaker.stdin.destroy();
+    }
+    this.#kill(speaker);
+    this.#incoming?.resume();
+  }
+
+  setSpeakerMuted(muted: boolean) {
+    if (this.#destroyed || this.#speakerMuted === muted) return;
+    this.#speakerMuted = muted;
+    if (muted) this.#stopSpeaker();
+    else {
+      try { this.#startSpeaker(); } catch (error) {
+        this.#speakerMuted = true;
+        throw error;
+      }
+    }
+  }
+
+  async setDevice(kind: CallDeviceKind, route: InputSpec | undefined) {
+    if (this.#destroyed) throw new Error('This call has already ended.');
+    const slot = kind === 'microphone' ? 'audio' : kind === 'camera' ? 'video' : 'speaker';
+    const previous = this.#plan;
+    const current = previous[slot];
+    if (current?.format === route?.format && current?.input === route?.input) return;
+    if (kind === 'microphone' && !route) throw new Error('No microphone was found for calls.');
+
+    const stop = kind === 'microphone' ? () => this.#stopMicrophone()
+      : kind === 'camera' ? () => this.disableVideo() : () => this.#stopSpeaker();
+    const start = kind === 'microphone' ? () => this.#startMicrophone()
+      : kind === 'camera' ? () => this.enableVideo() : () => this.#startSpeaker();
+    const running = kind === 'camera' ? Boolean(this.#videoPlayer) : Boolean(this.#incoming);
+    const oldCapture = kind === 'microphone' ? this.#mic : kind === 'camera' ? this.#cam : undefined;
+    // FFmpeg may still hold the capture device while exiting. This matters when
+    // the default and the named route refer to the same physical device.
+    if (running) {
+      const closed = oldCapture?.pid && oldCapture.exitCode === null && oldCapture.signalCode === null
+        ? waitForExit(oldCapture)
+        : undefined;
+      stop();
+      await closed;
+      if (this.#destroyed) throw new Error('This call has already ended.');
+    }
+    this.#plan = { ...previous, [slot]: route };
+    if (!running) return;
+    try {
+      start();
+      const capture = kind === 'microphone' ? this.#mic : kind === 'camera' ? this.#cam : undefined;
+      if (capture) await waitForCapture(capture, kind);
+    } catch (error) {
+      if (this.#destroyed) throw error;
+      stop();
+      this.#plan = previous;
+      try { start(); } catch (recovery) { this.#problem(kind, recovery); }
+      throw error;
+    }
   }
 
   /** Starts the camera and feeds it to the call. Throws when there is no camera. */
@@ -432,6 +734,7 @@ export class MediaSession {
     const cam = this.#spawn(this.#plan.ffmpeg, videoCaptureArgs(this.#plan), ['ignore', 'pipe', 'pipe']);
     this.#cam = cam;
     const stream = new PassThrough();
+    stream.on('error', () => {});
     this.#camStream = stream;
     let camErr = '';
     cam.stderr!.on('data', d => { camErr = (camErr + String(d)).slice(-2_000); });
@@ -464,6 +767,7 @@ export class MediaSession {
       if (this.#preview === preview && code && code !== 0) this.#problem('self view', new Error(previewErr.trim() || `FFmpeg exited with ${code}`));
     });
     preview.stdout!.on('data', (chunk: Buffer) => {
+      if (this.#preview !== preview) return;
       for (const jpeg of this.#previewSplitter.push(chunk)) {
         const now = performance.now();
         if (now - this.#lastPreview < PREVIEW_GAP_MS) continue;
@@ -474,7 +778,7 @@ export class MediaSession {
     // Every raw frame also goes to the preview encoder at a low sampling rate.
     stream.on('data', (chunk: Buffer) => {
       const encoder = this.#preview;
-      if (!encoder || encoder.exitCode !== null) return;
+      if (this.#camStream !== stream || !encoder || encoder.exitCode !== null) return;
       this.#previewPending = this.#previewPending.length ? Buffer.concat([this.#previewPending, chunk]) : chunk;
       while (this.#previewPending.length >= FRAME_BYTES) {
         const frame = this.#previewPending.subarray(0, FRAME_BYTES);
@@ -505,7 +809,7 @@ export class MediaSession {
   }
 
   disableVideo() {
-    try { this.#videoPlayer?.stop(); } catch {}
+    stopPlayer(this.#videoPlayer);
     try { this.#videoSub?.unsubscribe(); } catch {}
     this.#videoSub = undefined;
     this.#videoPlayer = undefined;
@@ -518,43 +822,63 @@ export class MediaSession {
     this.#camStream = undefined;
   }
 
-  /** Starts a fresh remote subscription and decoder with the given rotation. */
-  #startRemoteDecoder(orientation: number) {
-    if (this.#destroyed || !this.#remote) return;
-    this.#remoteOrientation = orientation;
-    const oldStream = this.#h264;
-    this.#h264 = undefined;
-    try { oldStream?.unpipe(); } catch {}
-    try { oldStream?.destroy(); } catch {}
-    const oldDecoder = this.#decoder;
-    this.#decoder = undefined;
-    if (oldDecoder) {
-      try { oldDecoder.stdin?.destroy(); } catch {}
-      this.#kill(oldDecoder);
+  #dropRemoteDecoder(sender: string, notify: boolean) {
+    const decoder = this.#remoteDecoders.get(sender);
+    if (!decoder) return;
+    this.#remoteDecoders.delete(sender);
+    decoder.stream.unpipe();
+    decoder.stream.destroy();
+    decoder.process.stdin?.destroy();
+    this.#kill(decoder.process);
+    if (notify) this.#onRemoteStopped?.(sender || undefined);
+  }
+
+  stopRemoteVideo(jid?: string) {
+    for (const [sender, decoder] of this.#remoteDecoders) {
+      if ((!sender && !this.#call.isGroup) || (jid && (sender === jid || decoder.device === jid))) {
+        this.#dropRemoteDecoder(sender, true);
+      }
     }
-    // A fresh subscription waits for a keyframe and asks the sender for one, so
-    // a rotation never feeds the new decoder the tail of the old picture.
-    const stream = this.#call.receiver.video();
-    this.#h264 = stream;
-    const decoder = this.#spawn(this.#plan.ffmpeg, remoteVideoArgs(this.#plan, orientation), ['pipe', 'pipe', 'pipe']);
-    this.#decoder = decoder;
+  }
+
+  /** One keyframe-gated stream per sender. Never pass the group's mixed call id to the decoder. */
+  #startRemoteDecoder(sender: string, orientation: number, device?: string) {
+    const existing = this.#remoteDecoders.get(sender);
+    if (!existing && this.#remoteDecoders.size >= MAX_REMOTE_DECODERS) return;
+    this.#dropRemoteDecoder(sender, false);
+    const stream = this.#call.receiver.video(device || sender || undefined);
+    let decoder: ChildProcess;
+    try {
+      decoder = this.#spawn(this.#plan.ffmpeg, remoteVideoArgs(this.#plan, orientation), ['pipe', 'pipe', 'pipe']);
+    } catch (error) {
+      stream.destroy();
+      this.#onRemoteStopped?.(sender || undefined);
+      this.#problem('remote video', error);
+      return;
+    }
+    const live: RemoteDecoder = { process: decoder, stream, orientation, device, touched: performance.now() };
+    this.#remoteDecoders.set(sender, live);
     let err = '';
     decoder.stderr!.on('data', d => { err = (err + String(d)).slice(-2_000); });
     decoder.stdin!.on('error', () => {});
-    decoder.once('error', error => { if (this.#decoder === decoder) this.#problem('remote video', error); });
-    decoder.once('close', code => {
-      if (this.#decoder === decoder && code && code !== 0) this.#problem('remote video', new Error(err.trim() || `FFmpeg exited with ${code}`));
-    });
-    stream.on('error', error => { if (this.#h264 === stream) this.#problem('remote video', error); });
+    const failed = (error?: unknown) => {
+      if (this.#remoteDecoders.get(sender) !== live) return;
+      this.#dropRemoteDecoder(sender, true);
+      if (error) this.#problem('remote video', error);
+    };
+    decoder.once('error', failed);
+    decoder.once('close', code => failed(code ? new Error(err.trim() || `FFmpeg exited with ${code}`) : undefined));
+    stream.on('error', failed);
     stream.pipe(decoder.stdin!);
     const splitter = new JpegSplitter();
+    let lastFrame = -Infinity;
     decoder.stdout!.on('data', (chunk: Buffer) => {
-      if (this.#decoder !== decoder) return;
+      if (this.#remoteDecoders.get(sender) !== live) return;
       for (const jpeg of splitter.push(chunk)) {
         const now = performance.now();
-        if (now - this.#lastFrame < REMOTE_FPS_GAP_MS) continue;
-        this.#lastFrame = now;
-        try { this.#onFrame?.(jpeg, 'remote'); } catch (error) { this.#problem('remote video', error); }
+        if (now - lastFrame < REMOTE_FPS_GAP_MS) continue;
+        lastFrame = now;
+        try { this.#onFrame?.(jpeg, 'remote', sender || undefined); } catch (error) { this.#problem('remote video', error); }
       }
     });
   }
@@ -565,65 +889,50 @@ export class MediaSession {
    * the rotated aspect ratio, so a portrait phone arrives as a portrait picture.
    */
   watchRemoteVideo() {
-    if (this.#destroyed || this.#remote || this.#call.isGroup) return;
+    if (this.#destroyed || this.#remote) return;
     this.#remote = true;
     const receiver = this.#call.videoReceiver;
     if (receiver && typeof receiver.on === 'function') {
       this.#remoteListener = (frame: ReceivedVideoFrame) => {
+        const sender = this.#call.isGroup ? frame.sender : '';
+        if (this.#call.isGroup && (!sender || this.#canWatch?.(sender) === false)) return;
+        if (sender && this.#remoteDecoders.has('')) this.#dropRemoteDecoder('', true);
+        const device = sender ? frame.device || sender : undefined;
         const orientation = orientationDegrees(frame.orientation);
-        if (orientation !== this.#remoteOrientation) this.#startRemoteDecoder(orientation);
+        const active = this.#remoteDecoders.get(sender);
+        if (!active || active.orientation !== orientation || active.device !== device) {
+          this.#startRemoteDecoder(sender, orientation, device);
+        } else {
+          active.touched = performance.now();
+        }
       };
       receiver.on('frame', this.#remoteListener);
     }
-    this.#startRemoteDecoder(0);
+    this.#remoteSweep = setInterval(() => {
+      const time = performance.now();
+      for (const [sender, decoder] of this.#remoteDecoders) {
+        if (time - decoder.touched > REMOTE_IDLE_MS) this.#dropRemoteDecoder(sender, true);
+      }
+    }, REMOTE_IDLE_MS / 2);
+    if (!this.#call.isGroup) this.#startRemoteDecoder('', 0);
   }
 
   destroy() {
     if (this.#destroyed) return;
     this.#destroyed = true;
-    try { this.#player?.stop(); } catch {}
-    try { this.#audioSub?.unsubscribe(); } catch {}
-    this.#player = undefined;
-    this.#audioSub = undefined;
-    this.#audioResource = undefined;
-    const mic = this.#mic;
-    this.#mic = undefined;
-    this.#kill(mic);
-    this.#micStream?.destroy();
-    this.#micStream = undefined;
-
-    try { this.#incoming?.destroy(); } catch {}
-    try { (this.#incoming as Readable & { unpipe?: (dest: unknown) => void } | undefined)?.unpipe?.(this.#speaker?.stdin); } catch {}
+    this.#stopMicrophone();
+    this.#stopSpeaker();
+    this.#incoming?.destroy();
     this.#incoming = undefined;
-    const speaker = this.#speaker;
-    this.#speaker = undefined;
-    try { speaker?.stdin?.destroy(); } catch {}
-    this.#kill(speaker);
-
-    try { this.#videoPlayer?.stop(); } catch {}
-    try { this.#videoSub?.unsubscribe(); } catch {}
-    this.#videoPlayer = undefined;
-    this.#videoSub = undefined;
-    this.#videoResource = undefined;
-    this.#stopPreview();
-    const cam = this.#cam;
-    this.#cam = undefined;
-    this.#kill(cam);
-    this.#camStream?.destroy();
-    this.#camStream = undefined;
+    this.disableVideo();
 
     if (this.#remoteListener) {
       try { this.#call.videoReceiver?.off('frame', this.#remoteListener); } catch {}
       this.#remoteListener = undefined;
     }
     this.#remote = false;
-    this.#remoteOrientation = undefined;
-    try { this.#h264?.destroy(); } catch {}
-    this.#h264 = undefined;
-    const decoder = this.#decoder;
-    this.#decoder = undefined;
-    try { decoder?.stdin?.destroy(); } catch {}
-    this.#kill(decoder);
+    clearInterval(this.#remoteSweep);
+    for (const sender of this.#remoteDecoders.keys()) this.#dropRemoteDecoder(sender, false);
 
     for (const proc of this.#procs) this.#kill(proc);
   }

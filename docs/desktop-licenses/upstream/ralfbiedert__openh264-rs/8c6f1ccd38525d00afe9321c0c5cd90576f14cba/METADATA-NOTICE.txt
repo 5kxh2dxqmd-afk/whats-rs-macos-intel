@@ -1,0 +1,42 @@
+Upstream metadata and license-declaration record
+================================================
+
+Package: openh264 0.9.10 (Rust wrapper)
+Repository: https://github.com/ralfbiedert/openh264-rs
+Pinned commit: 8c6f1ccd38525d00afe9321c0c5cd90576f14cba
+Crate path in repository: openh264/
+
+This file transcribes public upstream metadata and documentation. It is not a
+copyright notice, does not add any copyright claim, and is not a substitute for
+the license texts bundled alongside it.
+
+The pinned repository and crate archive contain no standalone LICENSE or
+COPYING file for the openh264 wrapper crate and publish no explicit copyright
+line for the wrapper. Cargo metadata names Ralf Biedert <rb@xr.io> as author
+and declares BSD-2-Clause; the README states that wrapper code is BSD-2,
+Ralf Biedert. The separate SPDX BSD-2-Clause standard license text is included
+in this bundle with its copyright placeholder retained because no upstream
+copyright notice was published. Cisco's core OpenH264 license notice is cached
+separately in the sibling openh264-sys2 0.9.10 crate at
+openh264-sys2/upstream/LICENSE (Copyright (c) 2013, Cisco Systems) and is
+included in this bundle under licenses/crates/openh264-sys2-0.9.10/upstream/LICENSE.
+
+From Cargo.toml at the pinned commit
+(https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/openh264/Cargo.toml,
+SHA-256 fed4892d8dc7ad14826eed1882598b116182e0574e5ef2799c31becafbac89a0;
+workspace values in Cargo.toml at the same commit,
+https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/Cargo.toml,
+SHA-256 b1a918870801f51537d171c261dd161c4e7da0aa1c448f70fb21c1644d824402):
+  name = "openh264"
+  version = "0.9.10"
+  authors = ["Ralf Biedert <rb@xr.io>"]
+  license = "BSD-2-Clause"
+  repository = "https://github.com/ralfbiedert/openh264-rs"
+
+Verbatim excerpt from README.md at the pinned commit
+(https://raw.githubusercontent.com/ralfbiedert/openh264-rs/8c6f1ccd38525d00afe9321c0c5cd90576f14cba/README.md,
+SHA-256 0d0543f21eccd301aaac17dd47e31e15e8bdbeb2be4bbd5645eb2355b33433ea):
+  ### License
+
+  - OpenH264 core library is [BSD-2](openh264-sys2/upstream/LICENSE), Cisco.
+  - Wrapper code is [BSD-2](https://opensource.org/licenses/BSD-2-Clause), Ralf Biedert.

@@ -1,0 +1,46 @@
+Upstream metadata and license-declaration record
+================================================
+
+Package: oncemutex 0.1.1
+Repository: https://github.com/reem/rust-once-mutex
+Pinned release commit: 5d3d564184e752eced5f3a753906d21b80424716
+
+This file transcribes public upstream metadata and documentation. It is not a
+copyright notice, does not add any copyright claim, and is not a substitute for
+the license texts bundled alongside it.
+
+The pinned release commit contains no standalone LICENSE or COPYING file and
+publishes no explicit copyright line. The upstream manifest names Jonathan
+Reem as author, and both the manifest and README declare MIT/Apache-2.0. The
+separate SPDX MIT and Apache-2.0 standard license texts are included in this
+bundle; the MIT template retains the SPDX copyright placeholder because no
+upstream copyright notice was published.
+
+Verbatim from Cargo.toml at the pinned commit
+(https://raw.githubusercontent.com/reem/rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/Cargo.toml,
+SHA-256 0e2b98e3bed86c97c0e463d75dd95deeb58df5b00ae8b5f5599001e9326ced9e):
+  name = "oncemutex"
+  version = "0.1.1"
+  authors = ["Jonathan Reem <jonathan.reem@gmail.com>"]
+  repository = "https://github.com/reem/rust-once-mutex.git"
+  license = "MIT/Apache-2.0"
+
+Verbatim excerpt from README.md at the pinned commit
+(https://raw.githubusercontent.com/reem/rust-once-mutex/5d3d564184e752eced5f3a753906d21b80424716/README.md,
+SHA-256 b45b55f4358e7df8c0ec4a446f37c5efd41145c4c6d0cdccd2b1d9a8b9bbe522):
+  ## Author
+
+  [Jonathan Reem](https://medium.com/@jreem) is the primary author and maintainer of OnceMutex.
+
+  ## License
+
+  MIT/Apache-2.0
+
+Upstream licensing record links:
+- Relicensing commit by repository owner Jonathan Reem:
+  https://github.com/reem/rust-once-mutex/commit/5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821
+  ("(chore) Relicense under MIT/Apache-2.0.", closes #5)
+- Relicensing issue and contributor sign-off:
+  https://github.com/reem/rust-once-mutex/issues/5
+  The suggested headers in the issue were not committed to the release and are
+  not treated here as a published copyright notice.

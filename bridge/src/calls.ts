@@ -4,11 +4,11 @@
  * MediaSession moves audio/video to the desktop's devices.
  */
 import { createCallManager } from 'baileys-voip';
-import type { Call as VoipCall, CallEndReason, CallManager } from 'baileys-voip';
+import type { Call as VoipCall, CallEndReason, CallManager, GroupCallRoster } from 'baileys-voip';
 import { log } from './log.ts';
-import { MediaSession, planMedia } from './media.ts';
-import type { FrameSource, MediaPlan } from './media.ts';
-import type { CallInfo, CallPhase, LiveEvent } from './protocol.ts';
+import { MediaSession, planMedia, resolveCallDevice } from './media.ts';
+import type { FrameSource, InputSpec, MediaPlan } from './media.ts';
+import type { CallDeviceChoices, CallDeviceKind, CallInfo, CallPhase, LiveEvent } from './protocol.ts';
 
 /** What CallCenter needs from baileys-voip's CallManager. */
 export interface CallManagerLike {
@@ -40,6 +40,9 @@ export interface MediaLike {
   enableVideo(): void | Promise<void>;
   disableVideo(): void;
   watchRemoteVideo(): void;
+  stopRemoteVideo?(jid?: string): void;
+  setSpeakerMuted(muted: boolean): void;
+  setDevice(kind: CallDeviceKind, route: InputSpec | undefined): void | Promise<void>;
   destroy(): void;
 }
 
@@ -47,9 +50,13 @@ export interface CallCenterOptions {
   emit: (event: LiveEvent) => void;
   /** Maps a jid to the canonical chat id the app uses. */
   id: (jid: string) => string;
+  owns?: (jid: string) => boolean;
   /** Checks tools and devices before placing or answering. */
-  prepare?: (video: boolean) => Promise<MediaPlan>;
-  media?: (call: VoipCall, plan: MediaPlan, onFrame: (jpeg: Buffer, source: FrameSource) => void, onProblem: (what: string, error?: unknown) => void) => MediaLike;
+  prepare?: (video: boolean, devices?: CallDeviceChoices) => Promise<MediaPlan>;
+  findDevice?: typeof resolveCallDevice;
+  media?: (call: VoipCall, plan: MediaPlan, onFrame: (jpeg: Buffer, source: FrameSource, sender?: string) => void,
+    onProblem: (what: string, error?: unknown) => void, stopped: (sender?: string) => void,
+    canWatch: (sender: string) => boolean) => MediaLike;
   now?: () => number;
 }
 
@@ -65,6 +72,7 @@ interface Tracked {
   videoStopped: boolean;
   /** We asked the other side to upgrade to video (startVideo) and they have not answered yet. */
   pendingUpgrade: boolean;
+  mediaChange: Promise<unknown>;
 }
 
 function phaseOf(status: string): CallPhase {
@@ -119,7 +127,9 @@ export class CallCenter {
   #manager: CallManagerLike;
   #emit: (event: LiveEvent) => void;
   #id: (jid: string) => string;
-  #prepare: (video: boolean) => Promise<MediaPlan>;
+  #owns: (jid: string) => boolean;
+  #prepare: NonNullable<CallCenterOptions['prepare']>;
+  #findDevice: typeof resolveCallDevice;
   #makeMedia: NonNullable<CallCenterOptions['media']>;
   #now: () => number;
   #offers = new Map<string, Pending>();
@@ -135,8 +145,11 @@ export class CallCenter {
     this.#manager = manager;
     this.#emit = options.emit;
     this.#id = options.id;
+    this.#owns = options.owns ?? (() => false);
     this.#prepare = options.prepare ?? planMedia;
-    this.#makeMedia = options.media ?? ((call, plan, onFrame, onProblem) => new MediaSession({ call, plan, onFrame, onProblem }));
+    this.#findDevice = options.findDevice ?? resolveCallDevice;
+    this.#makeMedia = options.media ?? ((call, plan, onFrame, onProblem, onRemoteStopped, canWatch) =>
+      new MediaSession({ call, plan, onFrame, onProblem, onRemoteStopped, canWatch }));
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1000));
 
     manager.on('incoming', (offer: IncomingLike) => this.#incoming(offer));
@@ -168,6 +181,7 @@ export class CallCenter {
       videoOn: false,
       muted: false,
       phase: 'ringing',
+      ...(offer.isGroup && offer.caller ? { caller: this.#id(offer.callerPn || offer.caller) } : {}),
       ...(offer.name ? { name: offer.name } : {}),
     };
     this.#offers.set(offer.id, { offer, info });
@@ -218,14 +232,14 @@ export class CallCenter {
 
   // --- actions ---------------------------------------------------------------
 
-  async place({ chat, video }: { chat: string; video: boolean }): Promise<{ id: string }> {
+  async place({ chat, video, devices }: { chat: string; video: boolean; devices?: CallDeviceChoices }): Promise<{ id: string }> {
     if (this.#destroyed) throw new Error('Calls are not available right now.');
     if (this.#calls.size || this.#offers.size || this.#starting) throw new Error('You are already in a call.');
     this.#starting = true;
     try {
       let plan: MediaPlan;
       try {
-        plan = await this.#prepare(video);
+        plan = await this.#prepare(video, devices);
       } catch (error) {
         if (this.#destroyed) throw new Error('Calls are not available right now.');
         throw error;
@@ -256,6 +270,7 @@ export class CallCenter {
         video,
         videoOn: call.videoEnabled,
         muted: call.muted,
+        ...(plan.devices ? { devices: plan.devices } : {}),
         phase,
         ...(phase === 'active' ? { since: this.#now() } : {}),
       };
@@ -269,7 +284,7 @@ export class CallCenter {
   }
 
   /** Joins a WhatsApp call link. `video` sends our camera; the link itself decides audio vs video. */
-  async joinLink({ link, video }: { link: string; video: boolean }): Promise<{ id: string }> {
+  async joinLink({ link, video, devices }: { link: string; video: boolean; devices?: CallDeviceChoices }): Promise<{ id: string }> {
     if (this.#destroyed) throw new Error('Calls are not available right now.');
     if (this.#calls.size || this.#offers.size || this.#starting) throw new Error('You are already in a call.');
     const clean = link.trim();
@@ -278,7 +293,7 @@ export class CallCenter {
     try {
       let plan: MediaPlan;
       try {
-        plan = await this.#prepare(video);
+        plan = await this.#prepare(video, devices);
       } catch (error) {
         if (this.#destroyed) throw new Error('Calls are not available right now.');
         throw error;
@@ -306,6 +321,7 @@ export class CallCenter {
         video: linkWantsVideo(clean) || video,
         videoOn: call.videoEnabled,
         muted: call.muted,
+        ...(plan.devices ? { devices: plan.devices } : {}),
         phase,
         name: 'Call link',
         ...(phase === 'active' ? { since: this.#now() } : {}),
@@ -319,7 +335,7 @@ export class CallCenter {
     }
   }
 
-  async answer({ id, video }: { id: string; video: boolean }): Promise<null> {
+  async answer({ id, video, devices }: { id: string; video: boolean; devices?: CallDeviceChoices }): Promise<null> {
     const pending = this.#offers.get(id);
     if (!pending) throw new Error('This call is no longer ringing.');
     if (this.#accepting.has(id)) throw new Error('This call is already being answered.');
@@ -329,7 +345,7 @@ export class CallCenter {
     try {
       let plan: MediaPlan;
       try {
-        plan = await this.#prepare(wantsVideo);
+        plan = await this.#prepare(wantsVideo, devices);
       } catch (error) {
         if (this.#offers.get(id) === pending) this.#emitInfo(pending.info);
         throw error;
@@ -369,6 +385,7 @@ export class CallCenter {
         phase,
         videoOn: call.videoEnabled,
         muted: call.muted,
+        ...(plan.devices ? { devices: plan.devices } : {}),
         upgrade: false,
         ...(phase === 'active' ? { since: this.#now() } : {}),
       };
@@ -437,8 +454,50 @@ export class CallCenter {
     return null;
   }
 
+  speakerMute({ id, muted }: { id: string; muted: boolean }): null {
+    if (typeof muted !== 'boolean') throw new Error('Invalid speaker mute setting.');
+    const tracked = this.#requireCall(id);
+    if (!tracked.media) throw new Error('This call is not ready for audio playback yet.');
+    tracked.media.setSpeakerMuted(muted);
+    tracked.info.speakerMuted = muted;
+    this.#emitCall(tracked);
+    return null;
+  }
+
+  async device({ id, kind, device }: { id: string; kind: CallDeviceKind; device: string | null }): Promise<null> {
+    const tracked = this.#requireCall(id);
+    return this.#mediaChange(tracked, async () => {
+      if (!tracked.media) throw new Error('This call is not ready for device changes yet.');
+      const route = await this.#findDevice(kind, device);
+      if (!tracked.media || this.#calls.get(id) !== tracked) throw new Error('This call has already ended.');
+      await tracked.media.setDevice(kind, route);
+      if (this.#calls.get(id) !== tracked) throw new Error('This call has already ended.');
+      const previous = tracked.info.devices;
+      const selected = previous?.selected ?? { microphone: null, speaker: null, camera: null };
+      tracked.info.devices = {
+        selected: { ...selected, [kind]: device },
+        unavailable: previous?.unavailable.filter(missing => missing !== kind) ?? [],
+      };
+      this.#emitCall(tracked);
+      return null;
+    });
+  }
+
   async video({ id, on }: { id: string; on: boolean }): Promise<null> {
     const tracked = this.#requireCall(id);
+    return this.#mediaChange(tracked, () => this.#video(tracked, on));
+  }
+
+  #mediaChange<T>(tracked: Tracked, change: () => Promise<T>): Promise<T> {
+    const next = tracked.mediaChange.then(() => {
+      if (this.#requireCall(tracked.call.id) !== tracked) throw new Error('This call has already ended.');
+      return change();
+    });
+    tracked.mediaChange = next.catch(() => {});
+    return next;
+  }
+
+  async #video(tracked: Tracked, on: boolean): Promise<null> {
     const call = tracked.call;
     if (!on) {
       try {
@@ -468,7 +527,7 @@ export class CallCenter {
       await tracked.media.enableVideo();
       tracked.info.video = true;
       // A direct call can start receiving the other side's video as soon as it is upgraded.
-      if (!call.isGroup) tracked.media.watchRemoteVideo();
+      tracked.media.watchRemoteVideo();
       const asking = !tracked.info.upgrade && !tracked.videoStopped;
       if (tracked.info.upgrade) await call.acceptVideo();
       else if (tracked.videoStopped) await call.resumeVideo();
@@ -518,7 +577,7 @@ export class CallCenter {
   }
 
   #track(call: VoipCall, info: CallInfo): Tracked {
-    const tracked: Tracked = { call, info, videoStopped: false, pendingUpgrade: false };
+    const tracked: Tracked = { call, info, videoStopped: false, pendingUpgrade: false, mediaChange: Promise.resolve() };
     this.#calls.set(call.id, tracked);
     call.on('stateChange', () => this.#changed(tracked));
     call.on('error', (error: unknown) => log('warn', 'call media', error));
@@ -528,13 +587,44 @@ export class CallCenter {
       tracked.info.upgrade = true;
       this.#emitCall(tracked);
     });
-    call.on('peerVideo', (state: string) => this.#peerVideo(tracked, state));
+    call.on('peerVideo', (state: string, jid?: string) => this.#peerVideo(tracked, state, jid));
+    call.on('rosterUpdate', (roster: GroupCallRoster) => {
+      if (this.#calls.get(call.id) !== tracked) return;
+      this.#roster(tracked, roster);
+      if (tracked.info.video) tracked.media?.watchRemoteVideo();
+      this.#emitCall(tracked);
+    });
+    const roster = call.groupState?.snapshot;
+    if (roster) this.#roster(tracked, roster);
     return tracked;
   }
 
+  #roster(tracked: Tracked, roster: GroupCallRoster) {
+    const info = tracked.info;
+    const previous = new Map(info.participants?.map(person => [person.id, person]));
+    const people = new Map<string, NonNullable<CallInfo['participants']>[number]>();
+    info.group = true;
+    if (roster.media === 'video') info.video = true;
+    if (roster.callCreator) info.caller = this.#id(roster.callCreator);
+    for (const person of roster.participants) {
+      if (!person.jid || this.#owns(person.jid)) continue;
+      const id = this.#id(person.jid);
+      if (!id) continue;
+      const joined = person.state === 'connected' || !!people.get(id)?.joined;
+      people.set(id, { id, joined, video: joined && previous.get(id)?.video === true });
+    }
+    info.participants = [...people.values()];
+  }
+
   /** The other side's video state changed: upgrade accepted/rejected, camera off, and so on. */
-  #peerVideo(tracked: Tracked, state: string) {
+  #peerVideo(tracked: Tracked, state: string, jid?: string) {
     if (this.#calls.get(tracked.call.id) !== tracked) return;
+    if (state === 'disabled' || state === 'stopped' || state === 'paused') {
+      tracked.media?.stopRemoteVideo?.(jid);
+      this.#remotePicture(tracked, false, jid);
+    } else if (state === 'enabled') {
+      tracked.media?.watchRemoteVideo();
+    }
     // A plain "disabled" from the peer can just mean their camera is off while
     // they consider our upgrade request; only explicit refusal states cancel it.
     const refused = state === 'upgradeReject' || state === 'upgradeRejectByTimeout' || state === 'upgradeCancel'
@@ -579,11 +669,15 @@ export class CallCenter {
       media = this.#makeMedia(
         tracked.call,
         plan,
-        (jpeg, source) => {
+        (jpeg, source, sender) => {
           if (this.#destroyed || this.#calls.get(tracked.call.id) !== tracked) return;
-          this.#emit({ event: 'callVideo', id: tracked.call.id, stream: source, jpeg: jpeg.toString('base64') });
+          if (source === 'remote' && !this.#remotePicture(tracked, true, sender)) return;
+          const from = source === 'remote' && sender ? this.#id(sender) : undefined;
+          this.#emit({ event: 'callVideo', id: tracked.call.id, stream: source, jpeg: jpeg.toString('base64'), ...(from ? { from } : {}) });
         },
         (what, error) => log('warn', `call ${what}`, error),
+        sender => { this.#remotePicture(tracked, false, sender); },
+        sender => !this.#owns(sender) && tracked.info.participants?.some(person => person.joined && person.id === this.#id(sender)) === true,
       );
     } catch (error) {
       log('warn', 'starting call media', error);
@@ -603,8 +697,27 @@ export class CallCenter {
     attempt('audio', () => media.startAudio());
     if (video) {
       attempt('camera', () => media.enableVideo());
-      attempt('remote video', () => media.watchRemoteVideo());
     }
+    if (tracked.info.video) attempt('remote video', () => media.watchRemoteVideo());
+  }
+
+  #remotePicture(tracked: Tracked, visible: boolean, sender?: string): boolean {
+    if (this.#destroyed || this.#calls.get(tracked.call.id) !== tracked) return false;
+    if (tracked.info.group) {
+      if (!sender) return false;
+      const id = this.#id(sender);
+      const person = tracked.info.participants?.find(person => person.joined && person.id === id);
+      if (!person) return false;
+      if (person.video !== visible) {
+        const next = { ...person, video: visible };
+        tracked.info.participants = tracked.info.participants!.map(person => person.id === id ? next : person);
+        this.#emitCall(tracked);
+      }
+    } else if (Boolean(tracked.info.remoteVideo) !== visible) {
+      tracked.info.remoteVideo = visible;
+      this.#emitCall(tracked);
+    }
+    return true;
   }
 
   #changed(tracked: Tracked) {

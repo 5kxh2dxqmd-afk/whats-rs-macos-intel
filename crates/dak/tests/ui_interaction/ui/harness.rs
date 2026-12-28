@@ -453,7 +453,7 @@ fn seed_store(store: &mut Store) {
     for i in 1..=SHORT_TOTAL {
         let from_me = i % 3 == 0;
         messages.push(BridgeMessage {
-            forwarded: None, album: None, thumb: None, link: None, mentions: None,
+            forwarded: None, album: None, thumb: None, link: None, mentions: None, ephemeral: None, group_invite: None,
             id: format!("short-{i:03}"),
             chat: SHORT_ID.into(),
             sender: Some(if from_me { ME } else { SHORT_ID }.into()),
@@ -481,7 +481,7 @@ fn seed_store(store: &mut Store) {
             format!("long message {i:03}")
         };
         messages.push(BridgeMessage {
-            forwarded: None, album: None, thumb: None, link: None, mentions: None,
+            forwarded: None, album: None, thumb: None, link: None, mentions: None, ephemeral: None, group_invite: None,
             id: format!("long-{i:03}"),
             chat: LONG_ID.into(),
             sender: Some(if from_me { ME } else { LONG_ID }.into()),
@@ -497,7 +497,7 @@ fn seed_store(store: &mut Store) {
     }
     for i in 1..=3 {
         messages.push(BridgeMessage {
-            forwarded: None, album: None, thumb: None, link: None, mentions: None,
+            forwarded: None, album: None, thumb: None, link: None, mentions: None, ephemeral: None, group_invite: None,
             id: format!("unread-{i:03}"),
             chat: UNREAD_ID.into(),
             sender: Some(UNREAD_ID.into()),

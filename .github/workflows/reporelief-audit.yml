@@ -1,0 +1,42 @@
+name: RepoRelief audit
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reporelief-audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Node 22
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Run RepoRelief audit
+        id: audit
+        uses: brunnojob/reporelief@4a5c2e79672fcd17991ff5f3fbc0edaedf84a2a4 # v1.1.0
+        with:
+          format: markdown
+      - name: Upload maintenance plan
+        if: ${{ !cancelled() && steps.audit.outputs.report != '' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: reporelief-maintenance-plan
+          path: ${{ steps.audit.outputs.report }}
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/brunnojob/reporelief/4a5c2e79672fcd17991ff5f3fbc0edaedf84a2a4/reporelief.schema.json",
+  "ignore": [
+    "target/**",
+    "desktop/target/**",
+    "docs/desktop-licenses/upstream/**"
+  ],
+  "testPatterns": [
+    {
+      "source": "desktop/src/{path}.rs",
+      "test": "desktop/src/{path}_tests.rs"
+    },
+    {
+      "source": "desktop/src/backend/baileys/{path}.rs",
+      "test": "desktop/src/backend/baileys/{path}/tests.rs"
+    }
+  ],
+  "severity": {}
+}

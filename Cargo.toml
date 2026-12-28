@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/dak", "vendor/iced_tiny_skia"]
+exclude = ["desktop"]
 resolver = "3"
 
 [profile.release]
