@@ -66,6 +66,7 @@ jobs:
       - name: Check, build and test baseline bridge
         working-directory: bridge
         shell: pwsh
+        timeout-minutes: 15
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true

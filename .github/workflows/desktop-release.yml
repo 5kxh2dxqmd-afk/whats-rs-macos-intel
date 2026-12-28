@@ -145,6 +145,7 @@ jobs:
       - name: Build and test baseline bridge
         working-directory: bridge
         shell: pwsh
+        timeout-minutes: 15
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -155,6 +156,7 @@ jobs:
 
       - name: Build and verify candidate bridge (cf8c754)
         shell: pwsh
+        timeout-minutes: 20
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true

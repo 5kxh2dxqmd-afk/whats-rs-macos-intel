@@ -25,6 +25,7 @@ jobs:
         working-directory: bridge
       - run: npm test
         working-directory: bridge
+        timeout-minutes: 15
       - if: github.event_name == 'workflow_dispatch'
         run: npm run test:live
         working-directory: bridge

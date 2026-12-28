@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import type { ChildProcess } from 'node:child_process';
 import { MediaSession } from '../src/media.ts';
 import type { MediaPlan } from '../src/media.ts';
 
 // `sort` (Windows) and `cat` (POSIX) keep reading stdin with unknown arguments.
+after(() => {
+  if (process.platform === 'win32' && process.env.CI === 'true') {
+    console.error('media active resources:', process.getActiveResourcesInfo());
+  }
+});
+
 const HANGING_TOOL = process.platform === 'win32' ? 'sort' : 'cat';
 const PLAN: MediaPlan = {
   ffmpeg: HANGING_TOOL,
