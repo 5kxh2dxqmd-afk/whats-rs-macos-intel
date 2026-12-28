@@ -2631,7 +2631,7 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_does_not_list_update_controls() {
+    fn the_updater_lists_update_controls() {
         let root = tempfile::tempdir().unwrap();
         let dirs = crate::paths::AppDirs::under(root.path());
         let (mut app, _) = App::headless(dirs, crate::settings::Settings::default());
@@ -2650,7 +2650,7 @@ mod tests {
             "Check for updates now",
             "Download updates automatically",
         ] {
-            assert!(!rows.iter().any(|row| row == label), "{label} is visible");
+            assert!(rows.iter().any(|row| row == label), "{label} is missing");
         }
     }
 

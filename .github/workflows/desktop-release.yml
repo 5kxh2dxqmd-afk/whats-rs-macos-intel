@@ -1,0 +1,332 @@
+name: Desktop release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to dry-run build (for example v0.23.0-beta.1); never publishes'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Validate release source and notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      notes_exists: ${{ steps.meta.outputs.notes_exists }}
+    steps:
+      - name: Check out release tag with history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tag ancestry, desktop version and release notes
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG.Trim() } else { $env:REF_NAME }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw 'A release tag is required.' }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+            throw "Release tag '$tag' must look like vX.Y.Z or vX.Y.Z-prerelease (for example v0.23.0-beta.1)."
+          }
+          $version = $tag.Substring(1)
+
+          $tagCommitLines = & git rev-parse --verify "refs/tags/$tag^{commit}" 2>$null
+          if ($LASTEXITCODE -ne 0) { throw "Tag $tag is not available in the checkout." }
+          $tagCommit = ($tagCommitLines | Out-String).Trim()
+          $head = (& git rev-parse HEAD | Out-String).Trim()
+          if ($tagCommit -ne $head) {
+            throw "Checked-out commit $head is not the tagged commit $tagCommit for $tag."
+          }
+
+          & git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch origin/main to verify tag ancestry.' }
+          & git merge-base --is-ancestor $tagCommit refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tagged commit $tagCommit ($tag) is not an ancestor of origin/main. Merge the change to main before tagging a release."
+          }
+
+          $cargoToml = Get-Content -LiteralPath 'desktop/Cargo.toml' -Raw
+          $packageSection = [regex]::Match($cargoToml, '(?ms)^\[package\][ \t]*\r?\n(.*?)(?=^\[|\z)')
+          if (!$packageSection.Success) { throw 'desktop/Cargo.toml has no [package] section.' }
+          $versionMatch = [regex]::Match($packageSection.Groups[1].Value, '(?m)^version[ \t]*=[ \t]*"([^"]+)"')
+          if (!$versionMatch.Success) { throw 'desktop/Cargo.toml has no [package] version.' }
+          $cargoVersion = $versionMatch.Groups[1].Value
+          if ($cargoVersion -cne $version) {
+            throw "desktop/Cargo.toml version '$cargoVersion' does not match tag '$tag' (expected '$version')."
+          }
+
+          $prerelease = $version.Contains('-')
+          $notesPath = "packaging/release-notes/$tag.md"
+          $notesExists = Test-Path -LiteralPath $notesPath -PathType Leaf
+          if (!$notesExists -and !$prerelease) {
+            throw "Stable release $tag requires reviewed notes at $notesPath. Write and commit them before tagging."
+          }
+          if ($notesExists) {
+            $notesText = Get-Content -LiteralPath $notesPath -Raw
+            if ([string]::IsNullOrWhiteSpace($notesText)) {
+              throw "Release notes file $notesPath is empty."
+            }
+          }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($prerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "notes_exists=$($notesExists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Output "Release tag $tag matches desktop/Cargo.toml version $cargoVersion; prerelease=$prerelease, notes_exists=$notesExists."
+
+  build:
+    name: Build Windows x64 release assets
+    needs: guard
+    runs-on: windows-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      DAK_DATA: ${{ runner.temp }}/desktop-release-ci-data
+      FASTFRAME_EGUI_BIDI: '1'
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.guard.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Node 26.3.1 x64
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '26.3.1'
+          architecture: 'x64'
+          package-manager-cache: false
+
+      - name: Install Rust toolchain from desktop/rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $toolchainToml = Get-Content -LiteralPath 'desktop/rust-toolchain.toml' -Raw
+          $channelMatch = [regex]::Match($toolchainToml, '(?m)^channel\s*=\s*"([^"]+)"')
+          if (!$channelMatch.Success) { throw 'desktop/rust-toolchain.toml has no channel.' }
+          $channel = $channelMatch.Groups[1].Value
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy
+          rustup default $channel
+          Push-Location -LiteralPath 'desktop'
+          try {
+            $active = (& rustup show active-toolchain | Out-String).Trim()
+          } finally {
+            Pop-Location
+          }
+          if (-not $active.StartsWith($channel, [System.StringComparison]::Ordinal)) {
+            throw "Rust toolchain mismatch: expected $channel from desktop/rust-toolchain.toml, got '$active'."
+          }
+
+      - name: Build and test baseline bridge
+        working-directory: bridge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm.cmd ci --no-audit --no-fund
+          npm.cmd run check
+          npm.cmd run build
+          npm.cmd test
+
+      - name: Build and verify candidate bridge (cf8c754)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./packaging/build-preview-bridge.ps1
+          $candidate = Get-ChildItem -LiteralPath 'target' -Directory -Filter 'bridge-cf8c754135a4269d8e6b1438271685dc6ca113b4*' |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+          if (!$candidate) { throw 'build-preview-bridge.ps1 did not produce a candidate bridge directory.' }
+          if (!(Test-Path -LiteralPath (Join-Path $candidate.FullName 'BAILEYS-PREVIEW.txt') -PathType Leaf)) {
+            throw 'Candidate bridge is missing BAILEYS-PREVIEW.txt.'
+          }
+          "CANDIDATE_BRIDGE=$($candidate.FullName)" >> $env:GITHUB_ENV
+          Write-Output "Using candidate bridge: $($candidate.FullName)"
+
+      - name: Test and build desktop
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path $env:DAK_DATA | Out-Null
+          cargo test --locked --lib
+          cargo build --locked --release
+
+      - name: Package strict release ZIP with candidate bridge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:CANDIDATE_BRIDGE) { throw 'CANDIDATE_BRIDGE is not set.' }
+          ./packaging/package-desktop.ps1 -BridgeDist $env:CANDIDATE_BRIDGE -AllowCandidateBridge -OutputDirectory 'dist/package'
+
+      - name: Install Inno Setup 6.7.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Get-Command iscc.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$iscc) {
+            & choco install innosetup --version=6.7.1 --no-progress -y
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+              throw "Chocolatey failed to install Inno Setup (exit code $LASTEXITCODE)."
+            }
+          }
+          $isccPath = @(
+            (Get-Command iscc.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source,
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (!$isccPath) { throw 'ISCC.exe not found after installing Inno Setup.' }
+          "ISCC=$isccPath" >> $env:GITHUB_ENV
+          Write-Output "Using Inno Setup compiler: $isccPath"
+
+      - name: Assemble versioned portable ZIP, installer and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./packaging/assemble-desktop-release.ps1 `
+            -PackageZip 'dist/package/whats-rs-desktop-preview-windows-x64.zip' `
+            -Version '${{ needs.guard.outputs.version }}' `
+            -OutputDirectory 'dist/release' `
+            -IsccPath $env:ISCC `
+            -RequireCandidateBridge
+          ./packaging/verify-desktop-release.ps1 -Directory 'dist/release' -Version '${{ needs.guard.outputs.version }}'
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: desktop-release-assets
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [guard, build]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: desktop-release
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.guard.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Node 26.3.1 x64
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '26.3.1'
+          architecture: 'x64'
+          package-manager-cache: false
+
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-release-assets
+          path: dist/release
+
+      - name: Verify checksums and sidecars
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./packaging/verify-desktop-release.ps1 -Directory 'dist/release' -Version '${{ needs.guard.outputs.version }}'
+
+      - name: Sign update manifest
+        shell: pwsh
+        env:
+          WHATS_RS_UPDATE_SIGNING_KEY: ${{ secrets.WHATS_RS_UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WHATS_RS_UPDATE_SIGNING_KEY)) {
+            throw 'WHATS_RS_UPDATE_SIGNING_KEY is not configured in the desktop-release environment; refusing to publish an unsigned update manifest.'
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          node packaging/sign-update.mjs dist/release
+          ./packaging/verify-desktop-release.ps1 -Directory 'dist/release' -Version '${{ needs.guard.outputs.version }}' -RequireSignature
+
+      - name: Prepare release notes
+        shell: pwsh
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+          PRERELEASE: ${{ needs.guard.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $notesPath = "packaging/release-notes/$env:TAG.md"
+          if (!(Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+            if ($env:PRERELEASE -ne 'true') {
+              throw "Stable release $env:TAG requires reviewed notes at $notesPath."
+            }
+            $notesPath = Join-Path $env:RUNNER_TEMP "release-notes-$($env:TAG).md"
+            [System.IO.File]::WriteAllText(
+              $notesPath,
+              "Prerelease build of whats-rs $($env:TAG).`n",
+              [System.Text.UTF8Encoding]::new($false))
+            Write-Output "No committed notes for prerelease $env:TAG; using placeholder."
+          } else {
+            Write-Output "Using committed release notes $notesPath."
+          }
+          "NOTES_FILE=$notesPath" >> $env:GITHUB_ENV
+
+      - name: Create GitHub release with explicit notes and assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          PRERELEASE: ${{ needs.guard.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:NOTES_FILE -or !(Test-Path -LiteralPath $env:NOTES_FILE -PathType Leaf)) {
+            throw 'Release notes file is missing.'
+          }
+          $assets = @(Get-ChildItem -LiteralPath 'dist/release' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($assets.Count -eq 0) { throw 'No release assets are staged.' }
+          $ghArgs = @(
+            'release', 'create', $env:TAG,
+            '--verify-tag',
+            '--title', "whats-rs $($env:TAG)",
+            '--notes-file', $env:NOTES_FILE
+          )
+          if ($env:PRERELEASE -eq 'true') {
+            $ghArgs += @('--prerelease', '--latest=false')
+          } else {
+            $ghArgs += @('--latest')
+          }
+          $ghArgs += $assets
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE." }

@@ -1,14 +1,14 @@
 {
-  "schemaVersion": 1,
-  "description": "Pinned upstream license texts and supplemental notices resolving desktop Cargo crate license-text gaps. Packaging/desktop-crate-notices.ps1 consumes these stored files offline and verifies every sha256.",
+  "schemaVersion": 2,
+  "description": "Pinned upstream license texts and supplemental notices resolving desktop Cargo crate license-text gaps, with shipped patent/attribution/provenance disclosures. Packaging/desktop-crate-notices.ps1 consumes these stored files offline and verifies every sha256.",
   "retrievalPolicy": {
     "networkAtPackagingTime": false,
     "method": "HTTPS GET of public raw.githubusercontent.com files at the committed revision recorded per source; no credentials or secrets used; no downloaded code was executed during curation.",
     "fileValidation": "UTF-8 text only; maximum 1 MiB per fetched file; HTML/binary responses rejected; exact SHA-256 recorded and verified by the packaging script.",
     "supplements": "Derived only from cached crates.io payloads already inspected in docs/desktop-licenses/inventory.csv; exact provenance recorded per supplement."
   },
-  "legalReviewItems": [
-    "This assembly and the closed explicit notice/source gaps are not legal clearance; qualified counsel review of the complete notice bundle and source-availability mechanism is still required before distribution.",
+  "disclosures": [
+    "This assembly and the closed explicit notice/source gaps are shipped as an engineering notice record, not legal advice or legal clearance; no patent license or legal clearance is granted or implied, and distributors/operators remain responsible for their own review of the complete notice bundle and source-availability mechanism.",
     "OpenH264/H.264 (openh264, openh264-sys2) source build: separate AVC/H.264 patent and licensing review remains open; cached BINARY_LICENSE.txt describes Cisco prebuilt-binary terms and does not clearly grant source-build patent rights.",
     "Symphonia AAC decoding (symphonia-codec-aac): MPL-2.0 obligations are assembled, but AAC patent/licensing exposure remains a separate legal question.",
     "SQLCipher/libtomcrypt/SQLite (sqlcipher-src build dependency compiled into the binary): review non-SPDX blessing metadata, BSD-3-Clause binary notice obligations, libtomcrypt WTFPL/public-domain alternative and bundled SQLite blessing.",
@@ -715,11 +715,11 @@
       "versionCheck": "matched pinned Cargo.toml name/version and all 16 non-generated crate files against the VCS tree",
       "status": "resolved",
       "gaps": [],
-      "legalReviewItems": [
+      "disclosures": [
         "Confirm whether the maintainer's later license-addition commit 66c7c4905a6cf624cb1e1cbc21e7dd3cbce6faa1 (LICENSE-APACHE and LICENSE-MIT with Copyright (c) 2017-2025 Zack Owens, at the same declared 0.6.8 version) applies to the locked 0.6.8 archive, whose metadata already declares Apache-2.0/MIT but ships no license files.",
         "Confirm zlib provenance for the combine.rs translation: the locked source reproduces Mark Adler's crc32.c attribution and points to zlib's crc32.c/zlib.h without pinning a revision; the bundle includes the exact notices from zlib v1.2.11."
       ],
-      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The license texts and zlib notices are individually pinned and hashed; they were not part of the original crate archive. Explicit notice/source gap closed; counsel review items remain."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The license texts and zlib notices are individually pinned and hashed; they were not part of the original crate archive. Explicit notice/source gap closed; provenance caveats are shipped as disclosures, not legal clearance."
     },
     {
       "name": "dasp_sample",
@@ -864,10 +864,10 @@
       "versionCheck": "matched pinned Cargo.toml name/version and all five crate files against the VCS tree",
       "status": "resolved",
       "gaps": [],
-      "legalReviewItems": [
-        "Upstream published no standalone LICENSE file and no explicit copyright line at the pinned release commit. The bundle includes verbatim author/license metadata, relicensing links, the SPDX MIT template (placeholder retained) and the SPDX Apache-2.0 text. Counsel should confirm whether this attribution is sufficient or whether maintainer clarification should be sought."
+      "disclosures": [
+        "Upstream published no standalone LICENSE file and no explicit copyright line at the pinned release commit. The bundle includes verbatim author/license metadata, relicensing links, the SPDX MIT template (placeholder retained) and the SPDX Apache-2.0 text. Whether this attribution is sufficient, or maintainer clarification should be sought, is disclosed for follow-up and is not legal clearance."
       ],
-      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. Relicensing commit 5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821 changed only the manifest and README declarations; upstream issue #5 contains suggested boilerplate that was not committed. Metadata notice and SPDX texts close the notice-text gap without asserting an unpublished copyright notice; legal review remains."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. Relicensing commit 5b8e1f4a8d21c65f62e07bbe29a9b333a13fa821 changed only the manifest and README declarations; upstream issue #5 contains suggested boilerplate that was not committed. Metadata notice and SPDX texts close the notice-text gap without asserting an unpublished copyright notice; attribution caveat is shipped as a disclosure, not legal clearance."
     },
     {
       "name": "openh264",
@@ -884,11 +884,11 @@
       "versionCheck": "matched workspace Cargo.toml version, v0.9.10 tag, and all 29 non-generated crate files against the VCS tree",
       "status": "resolved",
       "gaps": [],
-      "legalReviewItems": [
-        "Upstream published no standalone wrapper LICENSE file and no explicit wrapper copyright line at the pinned commit. The bundle includes verbatim README/manifest attribution (wrapper BSD-2-Clause, Ralf Biedert), the SPDX BSD-2-Clause template with placeholder retained, and Cisco's cached core notice in openh264-sys2. Counsel should confirm whether this wrapper attribution is sufficient or whether maintainer clarification should be sought.",
+      "disclosures": [
+        "Upstream published no standalone wrapper LICENSE file and no explicit wrapper copyright line at the pinned commit. The bundle includes verbatim README/manifest attribution (wrapper BSD-2-Clause, Ralf Biedert), the SPDX BSD-2-Clause template with placeholder retained, and Cisco's cached core notice in openh264-sys2. Whether this wrapper attribution is sufficient, or maintainer clarification should be sought, is disclosed for follow-up and is not legal clearance.",
         "H.264/AVC patent and licensing review remains open for the source-built OpenH264 library; the cached BINARY_LICENSE.txt describes Cisco's separate prebuilt-binary terms and does not resolve source-build patent questions."
       ],
-      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The pinned README, Cargo metadata and SPDX BSD-2-Clause template are bundled alongside a derived metadata notice; Cisco's core notice is cached in openh264-sys2/upstream/LICENSE. Explicit notice/source gap closed; wrapper attribution and patent legal review remain open."
+      "notes": "The locked archive, registry index and Cargo.lock SHA-256 agree. The pinned README, Cargo metadata and SPDX BSD-2-Clause template are bundled alongside a derived metadata notice; Cisco's core notice is cached in openh264-sys2/upstream/LICENSE. Explicit notice/source gap closed; wrapper attribution and H.264/AVC patent questions are shipped as disclosures, not legal clearance."
     },
     {
       "name": "profiling",

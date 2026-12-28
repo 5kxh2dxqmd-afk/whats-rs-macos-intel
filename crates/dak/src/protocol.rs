@@ -706,7 +706,7 @@ pub enum Event {
     Connection { state: Link, qr: Option<String>, user: Option<User> },
     LinkPreviewsDisabled { disabled: bool },
     FavoriteChatsAvailable { account: String, available: bool },
-    History { progress: f64 },
+    History { progress: Option<f64> },
     PhotoChanged { chat: String, removed: bool },
     /// Someone in the chat is online, typing, or both, plus when they were last
     /// seen (Unix seconds, when WhatsApp shares it). Live only; never stored.
@@ -944,5 +944,13 @@ mod tests {
         assert!(matches!(serde_json::from_str(page), Ok(ChatActionEvent::HistoryPage { request_id }) if request_id == "H"));
         let request: HistoryRequest = serde_json::from_str(r#"{"requestId":"H"}"#).unwrap();
         assert_eq!(request.request_id, "H");
+    }
+
+    #[test]
+    fn history_progress_may_be_indeterminate() {
+        let progress = r#"{"event":"history","progress":42}"#;
+        assert!(matches!(parse(progress), Ok(Line::Event { event: Event::History { progress: Some(value) }, .. }) if value == 42.0));
+        let indeterminate = r#"{"event":"history","progress":null}"#;
+        assert!(matches!(parse(indeterminate), Ok(Line::Event { event: Event::History { progress: None }, .. })));
     }
 }

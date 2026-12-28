@@ -376,6 +376,109 @@ pub fn is_protocol_target(target: &str) -> bool {
         || module == "waproto"
 }
 
+/// Longest error detail one log line keeps, in bytes.
+pub const MAX_ERROR_DETAIL: usize = 160;
+
+fn is_unsafe_log_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+fn looks_like_url(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.contains("www.")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("ws:")
+        || lower.starts_with("wss:")
+}
+
+fn push_digit_run(run: &mut String, out: &mut String) {
+    if run.len() >= 6 {
+        out.push_str("[number]");
+    } else {
+        out.push_str(run);
+    }
+    run.clear();
+}
+
+fn push_redacted_digits(word: &str, out: &mut String) {
+    let mut run = String::new();
+    for c in word.chars() {
+        if c.is_ascii_digit() {
+            run.push(c);
+        } else {
+            push_digit_run(&mut run, out);
+            out.push(c);
+        }
+    }
+    push_digit_run(&mut run, out);
+}
+
+fn bound_error_detail(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let marker = "...";
+    let mut end = max.saturating_sub(marker.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = String::with_capacity(max.min(text.len()));
+    bounded.push_str(&text[..end]);
+    bounded.push_str(marker);
+    bounded
+}
+
+/// Sanitizes an error string before it is appended to a log line: URLs, JIDs,
+/// and long digit runs are replaced by fixed markers, control characters and
+/// line breaks become spaces, and the result is bounded to
+/// [`MAX_ERROR_DETAIL`] bytes.
+pub fn sanitize_error_detail(detail: &str) -> String {
+    let mut out = String::new();
+    for word in detail.split(|c: char| c.is_whitespace() || is_unsafe_log_char(c)) {
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if looks_like_url(word) {
+            out.push_str("[url]");
+        } else if word.contains('@') {
+            out.push_str("[jid]");
+        } else {
+            push_redacted_digits(word, &mut out);
+        }
+    }
+    bound_error_detail(&out, MAX_ERROR_DETAIL)
+}
+
+/// Error detail for an operation shown in a desktop toast, safe for the log.
+pub fn sanitize_operation_error(detail: &str) -> String {
+    sanitize_error_detail(detail)
+}
+
+/// Error detail for a failed attachment download, safe for the log.
+pub fn sanitize_attachment_error(detail: &str) -> String {
+    sanitize_error_detail(detail)
+}
+
+/// Error reason returned by a bridge RPC, safe for the log.
+pub fn sanitize_bridge_error(detail: &str) -> String {
+    sanitize_error_detail(detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,5 +849,77 @@ mod tests {
                 "protocol diagnostic (private details omitted)"
             );
         }
+    }
+
+    #[test]
+    fn error_details_redact_urls_jids_phones_and_control_characters() {
+        let raw = "download https://mmg.whatsapp.net/v/t62?token=SECRET failed for \
+                   15550001111@s.whatsapp.net phone 15550002222\nsecond\r\nline\x1b[0m";
+        let safe = sanitize_error_detail(raw);
+        for secret in [
+            "https://",
+            "mmg.whatsapp.net",
+            "SECRET",
+            "15550001111",
+            "15550002222",
+            "s.whatsapp.net",
+            "\n",
+            "\r",
+            "\x1b",
+        ] {
+            assert!(!safe.contains(secret), "{safe}");
+        }
+        assert!(safe.contains("[url]"), "{safe}");
+        assert!(safe.contains("[jid]"), "{safe}");
+        assert!(safe.contains("[number]"), "{safe}");
+        assert_eq!(safe.lines().count(), 1);
+        assert!(!safe.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn error_details_keep_useful_short_text_and_redact_bare_phone_numbers() {
+        assert_eq!(
+            sanitize_operation_error("WhatsApp did not confirm the message."),
+            "WhatsApp did not confirm the message."
+        );
+        assert_eq!(
+            sanitize_attachment_error("Could not download the attachment (HTTP 404)"),
+            "Could not download the attachment (HTTP 404)"
+        );
+        assert_eq!(
+            sanitize_bridge_error("download failed for 15550002222"),
+            "download failed for [number]"
+        );
+        assert_eq!(
+            sanitize_error_detail("tried https://media.example.test/a?token=SECRET now"),
+            "tried [url] now"
+        );
+        assert_eq!(
+            sanitize_error_detail("chat 120363000000000001@g.us failed"),
+            "chat [jid] failed"
+        );
+        assert_eq!(sanitize_error_detail(" \r\n\t "), "");
+    }
+
+    #[test]
+    fn error_details_are_bounded_on_a_character_boundary() {
+        let long = "word ".repeat(100);
+        let safe = sanitize_error_detail(&long);
+        assert!(safe.len() <= MAX_ERROR_DETAIL, "{safe}");
+        assert!(safe.chars().count() <= MAX_ERROR_DETAIL);
+        assert!(safe.ends_with("..."));
+        let wide = "é".repeat(200);
+        let safe = sanitize_error_detail(&wide);
+        assert!(safe.len() <= MAX_ERROR_DETAIL);
+        assert!(safe.ends_with("..."));
+        assert_eq!(sanitize_error_detail(&"a".repeat(MAX_ERROR_DETAIL)).len(), MAX_ERROR_DETAIL);
+    }
+
+    #[test]
+    fn error_details_redact_format_characters() {
+        let safe = sanitize_error_detail("left\u{202e}right\u{2028}next");
+        assert!(!safe.contains('\u{202e}'));
+        assert!(!safe.contains('\u{2028}'));
+        assert_eq!(safe, "left right next");
     }
 }

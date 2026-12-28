@@ -328,7 +328,7 @@ export type LiveEvent =
   | { event: 'connection'; state: ConnectionState; qr?: string; user?: { id: string; name?: string; username?: string }; detail?: string }
   | { event: 'linkPreviewsDisabled'; disabled: boolean }
   | { event: 'favoriteChatsAvailable'; account: string; available: boolean }
-  | { event: 'history'; progress: number }
+  | { event: 'history'; progress: number | null }
   /** Phone supplied an on-demand batch with this session id (which it may omit). */
   | { event: 'historyPage'; requestId: string }
   /** Someone in the chat is online, typing, or both, plus when they were last seen (Unix seconds). Live only; reset on reconnect. */

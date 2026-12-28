@@ -1,6 +1,8 @@
 # Assembles the complete license/notice bundle for the staged desktop sources
-# and the files the root notices link to. Standalone: current packaging does not
-# call this yet. Relative links resolve because files keep repository paths.
+# and the files the root notices link to (used by packaging/package-desktop.ps1).
+# Root README.md is included for the unofficial-client/WhatsApp trademark
+# disclaimer; links to packaged notice files stay relative and repository-only
+# links in that README are rewritten to public GitHub URLs.
 #
 # Usage:
 #   pwsh -NoProfile -File packaging\desktop-notices.ps1 [-OutputDirectory <dir>]
@@ -49,6 +51,7 @@ if (-not (Test-Path -LiteralPath $RepositoryRoot -PathType Container)) {
 
 $required = @(
     'LICENSE',
+    'README.md',
     'THIRD_PARTY_NOTICES.md',
     'UPSTREAM.md',
     'crates/dak/assets/fonts/OFL.txt',
@@ -102,6 +105,76 @@ foreach ($relative in $files) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
     Copy-Item -LiteralPath $source -Destination $destination
+}
+
+# Packaged Markdown files can carry repository-wide links that are not part of
+# the notice bundle (root README.md documents the whole project). Keep links to
+# packaged files (including all notice/license files) relative, and rewrite
+# links whose target exists only in the repository to public GitHub URLs so the
+# packaged documents have no dangling relative paths. Missing targets in both
+# bundle and repository are rejected; every remaining relative link is then
+# validated by the link checker below.
+$repositoryUrl = 'https://github.com/parthkhxndelwal/whats-rs'
+$repoRootTrimmed = $RepositoryRoot.TrimEnd([char[]]@('\', '/'))
+$linkPattern = [regex]'\]\(([^)\r\n]+)\)'
+foreach ($markdown in Get-ChildItem -LiteralPath $OutputDirectory -File -Recurse -Filter *.md) {
+    $markdownRelative = Get-RepoRelativePath -Root $OutputDirectory -Path $markdown.FullName
+    $markdownDirectoryRelative = [System.IO.Path]::GetRelativePath($OutputDirectory, $markdown.DirectoryName)
+    $repoBase = if ($markdownDirectoryRelative -eq '.') {
+        $RepositoryRoot
+    } else {
+        Join-Path $RepositoryRoot $markdownDirectoryRelative
+    }
+    $linkText = [System.IO.File]::ReadAllText($markdown.FullName)
+    $builder = [System.Text.StringBuilder]::new()
+    $lastIndex = 0
+    $changed = $false
+    foreach ($match in $linkPattern.Matches($linkText)) {
+        [void]$builder.Append($linkText.Substring($lastIndex, $match.Index - $lastIndex))
+        $inside = $match.Groups[1].Value.Trim()
+        $target = $inside
+        $title = ''
+        if ($inside -match '^(\S+)(\s+.*)$') {
+            $target = $Matches[1]
+            $title = $Matches[2]
+        }
+        if ($target -match '^(https?://|mailto:|#)') {
+            [void]$builder.Append($match.Value)
+            $lastIndex = $match.Index + $match.Length
+            continue
+        }
+        $pathPart = ($target -split '#', 2)[0]
+        if (-not $pathPart) {
+            [void]$builder.Append($match.Value)
+            $lastIndex = $match.Index + $match.Length
+            continue
+        }
+        $unescaped = [System.Uri]::UnescapeDataString($pathPart)
+        $bundleCandidate = [System.IO.Path]::GetFullPath((Join-Path $markdown.DirectoryName $unescaped))
+        if (Test-Path -LiteralPath $bundleCandidate) {
+            [void]$builder.Append($match.Value)
+            $lastIndex = $match.Index + $match.Length
+            continue
+        }
+        $repoCandidate = [System.IO.Path]::GetFullPath((Join-Path $repoBase $unescaped))
+        if (-not $repoCandidate.StartsWith($repoRootTrimmed + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "${markdownRelative}: relative link escapes repository root: $target"
+        }
+        if (-not (Test-Path -LiteralPath $repoCandidate)) {
+            throw "${markdownRelative}: relative link target not found in bundle or repository: $target"
+        }
+        $repoRelative = ([System.IO.Path]::GetRelativePath($RepositoryRoot, $repoCandidate)) -replace '\\', '/'
+        $kind = if (Test-Path -LiteralPath $repoCandidate -PathType Container) { 'tree' } else { 'blob' }
+        $anchor = if ($target.Contains('#')) { $target.Substring($target.IndexOf('#')) } else { '' }
+        $rewrittenTarget = "$repositoryUrl/$kind/main/$repoRelative$anchor"
+        [void]$builder.Append("]($rewrittenTarget$title)")
+        $changed = $true
+        $lastIndex = $match.Index + $match.Length
+    }
+    [void]$builder.Append($linkText.Substring($lastIndex))
+    if ($changed) {
+        [System.IO.File]::WriteAllText($markdown.FullName, $builder.ToString(), [System.Text.UTF8Encoding]::new($false))
+    }
 }
 
 # Check every relative Markdown link in the bundled documents resolves inside

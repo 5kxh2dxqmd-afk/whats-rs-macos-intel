@@ -139,17 +139,62 @@ pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Resul
             });
         }
         Command::CheckForUpdates => {
-            w.ui.emit(Event::UpdateChecked(Err(crate::updates::DISABLED.into())))
+            let ui = clone_ui(w);
+            tokio::task::spawn_blocking(move || {
+                let result = crate::updates::updater()
+                    .and_then(|updater| updater.check())
+                    .map_err(|error| format!("{error:#}"));
+                match &result {
+                    Ok(Some(_)) => {}
+                    Ok(None) => log::debug!("this is the newest release"),
+                    Err(error) => {
+                        log::debug!("could not check for a newer release: {error}")
+                    }
+                }
+                ui.emit(Event::UpdateChecked(result));
+            });
         }
         Command::InspectUpdate => {
-            w.ui.emit(Event::UpdateSupport(Err(crate::updates::DISABLED.into())))
+            let ui = clone_ui(w);
+            tokio::task::spawn_blocking(move || {
+                let result = crate::updates::updater()
+                    .map_err(|error| format!("{error:#}"))
+                    .and_then(|updater| {
+                        updater
+                            .installation()
+                            .map_err(|reason| reason.to_string())
+                    });
+                ui.emit(Event::UpdateSupport(result));
+            });
         }
-        Command::DownloadUpdate { .. } => w.ui.emit(Event::UpdateDownloaded(Err(
-            crate::updates::DISABLED.into(),
-        ))),
-        Command::InstallUpdate { .. } => w.ui.emit(Event::UpdateInstalling(Err(
-            crate::updates::DISABLED.into(),
-        ))),
+        Command::DownloadUpdate { release, source } => {
+            let ui = clone_ui(w);
+            tokio::task::spawn_blocking(move || {
+                let result = crate::updates::updater()
+                    .and_then(|updater| {
+                        updater
+                            .with_source(source)
+                            .download(&release, |received, total| {
+                                ui.emit(Event::UpdateProgress { received, total });
+                            })
+                    })
+                    .map(Box::new)
+                    .map_err(|error| format!("{error:#}"));
+                ui.emit(Event::UpdateDownloaded(result));
+            });
+        }
+        Command::InstallUpdate {
+            prepared,
+            arguments,
+        } => {
+            let ui = clone_ui(w);
+            tokio::task::spawn_blocking(move || {
+                let result = crate::updates::updater()
+                    .and_then(|updater| updater.handoff(*prepared, arguments))
+                    .map_err(|error| format!("{error:#}"));
+                ui.emit(Event::UpdateInstalling(result));
+            });
+        }
         cmd => {
             let Some(cmd) = files::command(w, cmd)? else {
                 return Ok(None);
@@ -160,11 +205,15 @@ pub(super) fn command(w: &mut Worker<'_>, cmd: Command) -> crate::archive::Resul
     Ok(None)
 }
 
-fn background(w: &Worker<'_>, job: impl FnOnce(Locale) -> Option<Event> + Send + 'static) {
-    let ui = Ui {
+fn clone_ui(w: &Worker<'_>) -> Ui {
+    Ui {
         events: w.ui.events.clone(),
         waker: w.ui.waker.clone(),
-    };
+    }
+}
+
+fn background(w: &Worker<'_>, job: impl FnOnce(Locale) -> Option<Event> + Send + 'static) {
+    let ui = clone_ui(w);
     let locale = w.locale;
     tokio::task::spawn_blocking(move || {
         if let Some(event) = job(locale) {

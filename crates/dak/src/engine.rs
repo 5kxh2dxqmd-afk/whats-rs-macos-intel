@@ -485,7 +485,8 @@ impl Engine {
                     self.send_receipts();
                 }
             }
-            Event::History { progress } => self.tell(Update::History(progress)),
+            Event::History { progress: Some(progress) } => self.tell(Update::History(progress)),
+            Event::History { progress: None } => {}
             Event::Presence { chat, online, typing, last_seen, recording, participant } => {
                 self.tell(Update::Presence { chat: chat.clone(), online, typing, last_seen });
                 if typing && (recording || participant.is_some()) {

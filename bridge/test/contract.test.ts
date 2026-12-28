@@ -139,6 +139,42 @@ test('history gives chats, names and old messages', () => {
   assert.deepEqual(live, [{ event: 'history', progress: 40 }]);
 });
 
+test('initial history without progress still announces syncing until completion', () => {
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: false,
+    syncType: proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: false,
+    syncType: proto.HistorySync.HistorySyncType.RECENT,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: true,
+    syncType: proto.HistorySync.HistorySyncType.RECENT, progress: 100,
+  });
+  assert.deepEqual(live, [
+    { event: 'history', progress: null },
+    { event: 'history', progress: null },
+    { event: 'history', progress: 100 },
+  ]);
+});
+
+test('non-history chunks and on-demand pages do not emit history progress', () => {
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [],
+    syncType: proto.HistorySync.HistorySyncType.PUSH_NAME,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [], isLatest: false,
+  });
+  sock.ev.emit('messaging-history.set', {
+    chats: [], contacts: [], messages: [],
+    syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    peerDataRequestSessionId: 'request-H1', progress: 50,
+  });
+  assert.deepEqual(live, [{ event: 'historyPage', requestId: 'request-H1' }]);
+});
+
 test('chat updates pass on "read" but not running counts', () => {
   sock.ev.emit('chats.update', [{ id: PN, unreadCount: 1 }]);
   assert.equal(out().length, 0);

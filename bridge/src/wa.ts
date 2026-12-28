@@ -1180,6 +1180,16 @@ export class WhatsApp {
 
     on('messaging-history.set', h => {
       const onDemand = h.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND;
+      // Only the bootstrap, recent and full chunks carry the initial chat
+      // history. Status, push-name and non-blocking chunks arrive on ordinary
+      // reconnects without progress and must not restart the sync banner.
+      const chatHistory = h.syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP
+        || h.syncType === proto.HistorySync.HistorySyncType.RECENT
+        || h.syncType === proto.HistorySync.HistorySyncType.FULL;
+      if (!onDemand) {
+        if (h.progress != null) this.#emit({ event: 'history', progress: h.progress });
+        else if (chatHistory) this.#emit({ event: 'history', progress: null });
+      }
       this.#commit(() => {
         for (const m of h.lidPnMappings ?? []) this.#learn(m.lid, m.pn);
         // File lock evidence before chat/contact rows that can make a chat visible.
@@ -1198,9 +1208,9 @@ export class WhatsApp {
         this.#embeddedReactions(h.messages, sock, true);
         this.#publishPolls(h.messages);
       });
-      if (onDemand) {
-        if (h.peerDataRequestSessionId) this.#emit({ event: 'historyPage', requestId: h.peerDataRequestSessionId });
-      } else if (h.progress != null) this.#emit({ event: 'history', progress: h.progress });
+      if (onDemand && h.peerDataRequestSessionId) {
+        this.#emit({ event: 'historyPage', requestId: h.peerDataRequestSessionId });
+      }
     });
 
     on('lid-mapping.update', m => this.#commit(() => this.#learn(m.lid, m.pn)));

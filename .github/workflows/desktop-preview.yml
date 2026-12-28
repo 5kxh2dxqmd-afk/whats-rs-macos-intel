@@ -1,26 +1,94 @@
-name: Desktop preview offline checks
+name: Desktop preview CI
+
 on:
+  push:
+    branches: [main, ui]
   pull_request:
     paths:
       - 'desktop/**'
       - 'bridge/**'
-      - 'packaging/desktop-preview-fixtures/**'
-      - 'packaging/soak-desktop-preview.ps1'
+      - 'packaging/**'
+      - 'docs/desktop-licenses/**'
       - '.github/workflows/desktop-preview.yml'
   workflow_dispatch:
+
 permissions:
   contents: read
+
+concurrency:
+  group: desktop-preview-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  replay:
+  checks:
+    name: Windows desktop checks
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    env:
+      DAK_DATA: ${{ runner.temp }}/desktop-ci-profile
+      FASTFRAME_EGUI_BIDI: '1'
+      CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+
+      - name: Set up Node 26.3.1 x64
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 26.3.1
-      - name: Check account proof, replay and reconnect fixtures
+          node-version: '26.3.1'
+          architecture: 'x64'
+          package-manager-cache: false
+
+      - name: Install Rust toolchain from desktop/rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $toolchainToml = Get-Content -LiteralPath 'desktop/rust-toolchain.toml' -Raw
+          $channelMatch = [regex]::Match($toolchainToml, '(?m)^channel\s*=\s*"([^"]+)"')
+          if (!$channelMatch.Success) { throw 'desktop/rust-toolchain.toml has no channel.' }
+          $channel = $channelMatch.Groups[1].Value
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy
+          rustup default $channel
+          Push-Location -LiteralPath 'desktop'
+          try {
+            $active = (& rustup show active-toolchain | Out-String).Trim()
+          } finally {
+            Pop-Location
+          }
+          if (-not $active.StartsWith($channel, [System.StringComparison]::Ordinal)) {
+            throw "Rust toolchain mismatch: expected $channel from desktop/rust-toolchain.toml, got '$active'."
+          }
+
+      - name: Check, build and test baseline bridge
+        working-directory: bridge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm.cmd ci --no-audit --no-fund
+          npm.cmd run check
+          npm.cmd run build
+          npm.cmd test
+
+      - name: Check and test desktop with isolated synthetic profile
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path $env:DAK_DATA | Out-Null
+          cargo check --locked
+          cargo test --locked --lib
+
+      - name: Run offline fixture replay and reconnect checks
         shell: pwsh
         run: ./packaging/soak-desktop-preview.ps1 -FixtureOnly
+
+      - name: Run packaging gate and notice/disclosure tests
+        shell: pwsh
+        run: ./packaging/package-desktop-test.ps1

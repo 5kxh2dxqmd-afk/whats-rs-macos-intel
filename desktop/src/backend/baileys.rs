@@ -51,6 +51,10 @@ fn request_timeout(method: &str) -> Duration {
 }
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 const PAGE_SIZE: usize = 100;
+/// Delay after the last history activity before syncing ends without an
+/// explicit completion. A fresh link to an account with no chats receives no
+/// history chunks, so this is what clears the empty-state banner there.
+const SYNC_QUIET: Duration = Duration::from_secs(20);
 const STORE_KEY: &str = "baileys_store";
 const SEQUENCE_KEY: &str = "baileys_sequence";
 const ACCOUNT_KEY: &str = "baileys_account";
@@ -98,6 +102,30 @@ fn confirmed_send_timestamp(value: &Value) -> Option<i64> {
         .filter(|ts| *ts > 0)
 }
 
+/// Formats an RPC error for the desktop log using only the request method and
+/// a sanitized reason; response payloads and request params stay out of it.
+fn rpc_error_line(method: &str, value: &Value) -> Option<String> {
+    let error = value.get("error").filter(|error| !error.is_null())?;
+    let reason = error.as_str().unwrap_or("operation failed");
+    let sanitized = crate::diagnostics::sanitize_bridge_error(reason);
+    let detail = if sanitized.is_empty() {
+        "operation failed"
+    } else {
+        sanitized.as_str()
+    };
+    Some(format!("bridge RPC {method} failed: {detail}"))
+}
+
+/// Records only the line's byte length and serde error category, never its
+/// content, so malformed bridge output cannot leak payloads into logs.
+fn malformed_json_line(line: &str, error: &serde_json::Error) -> String {
+    format!(
+        "malformed bridge JSON line (length {} bytes, category {:?})",
+        line.len(),
+        error.classify()
+    )
+}
+
 struct Config {
     node: PathBuf,
     script: PathBuf,
@@ -138,8 +166,12 @@ struct Bridge {
     lines: Lines<BufReader<ChildStdout>>,
     writer: mpsc::UnboundedSender<String>,
     writer_task: tokio::task::JoinHandle<()>,
+    stderr_task: tokio::task::JoinHandle<()>,
     next: u64,
     pending: HashMap<u64, (Request, Instant)>,
+    /// Request method by RPC id, kept beside `pending` so RPC error logs can
+    /// name the operation without changing the request payload shape.
+    methods: HashMap<u64, String>,
     account_ids: Vec<String>,
 }
 
@@ -184,6 +216,8 @@ impl Bridge {
                 Request::Hello | Request::Ack | Request::Connect | Request::Logout { .. }
             )
         });
+        let pending = &self.pending;
+        self.methods.retain(|id, _| pending.contains_key(id));
     }
 
     fn spawn(config: &Config) -> io::Result<Self> {
@@ -206,14 +240,21 @@ impl Bridge {
             .arg(&config.data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // Bridge diagnostics may include protocol payloads and identifiers.
-            .stderr(Stdio::null())
+            // Bridge diagnostics are already fixed/sanitized by bridge/src/log.ts.
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
         process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = process.spawn()?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                log::warn!(target: "zapfast::bridge", "bridge: {line}");
+            }
+        });
         // Reading must continue while a write is waiting for pipe capacity.
         let (writer, mut requests) = mpsc::unbounded_channel::<String>();
         let writer_task = tokio::spawn(async move {
@@ -228,8 +269,10 @@ impl Bridge {
             lines: BufReader::new(stdout).lines(),
             writer,
             writer_task,
+            stderr_task,
             next: 1,
             pending: HashMap::new(),
+            methods: HashMap::new(),
             account_ids: Vec::new(),
         })
     }
@@ -240,6 +283,7 @@ impl Bridge {
         self.next += 1;
         self.pending
             .insert(id, (request, Instant::now() + request_timeout(method)));
+        self.methods.insert(id, method.to_owned());
         let _ = self.writer.send(format!(
             "{}\n",
             json!({ "id": id, "method": method, "params": params })
@@ -265,6 +309,8 @@ impl Bridge {
             let _ = self.child.kill().await;
         }
         self.writer_task.abort();
+        self.stderr_task.abort();
+        let _ = self.stderr_task.await;
     }
 }
 
@@ -404,6 +450,9 @@ struct Worker<'a> {
     online: bool,
     watched_chat: Option<String>,
     sequence: u64,
+    syncing: bool,
+    sync_deadline: Option<Instant>,
+    sync_progress_reported: bool,
 }
 
 impl<'a> Worker<'a> {
@@ -428,6 +477,77 @@ impl<'a> Worker<'a> {
             online: false,
             watched_chat: None,
             sequence: 0,
+            syncing: false,
+            sync_deadline: None,
+            sync_progress_reported: false,
+        }
+    }
+
+    fn clear_sync(&mut self) {
+        self.syncing = false;
+        self.sync_deadline = None;
+        self.sync_progress_reported = false;
+    }
+
+    fn begin_syncing(&mut self) {
+        self.sync_deadline = Some(Instant::now() + SYNC_QUIET);
+        if !self.syncing {
+            self.syncing = true;
+            self.sync_progress_reported = false;
+            self.ui.emit(Event::Syncing(true));
+        }
+    }
+
+    fn stop_syncing(&mut self) {
+        self.clear_sync();
+        self.ui.emit(Event::Syncing(false));
+    }
+
+    fn history_progress(&mut self, value: &Value) {
+        match value.get("progress") {
+            Some(Value::Null) | None => self.begin_syncing(),
+            Some(Value::Number(number)) => {
+                let Some(progress) = number.as_f64() else {
+                    return;
+                };
+                let percent = progress.clamp(0.0, 100.0) as u32;
+                if percent >= 100 {
+                    self.ui.emit(Event::SyncProgress(100));
+                    self.stop_syncing();
+                } else {
+                    self.begin_syncing();
+                    self.sync_progress_reported = true;
+                    self.ui.emit(Event::SyncProgress(percent));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn chats_snapshot(&mut self, value: &Value) {
+        let non_empty = value["event"].as_str() == Some("chats")
+            && value["chats"]
+                .as_array()
+                .is_some_and(|chats| !chats.is_empty());
+        if !non_empty || !self.syncing {
+            return;
+        }
+        self.sync_deadline = Some(Instant::now() + SYNC_QUIET);
+        // Some history chunks carry no progress at all. Once their chats have
+        // arrived, waiting for a 100% update that may never come would leave
+        // the banner up until the quiet deadline.
+        if !self.sync_progress_reported {
+            self.stop_syncing();
+        }
+    }
+
+    fn sync_tick(&mut self) {
+        if self.syncing
+            && self
+                .sync_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.stop_syncing();
         }
     }
 
@@ -455,7 +575,13 @@ impl<'a> Worker<'a> {
             ) {
                 calling::reset(self);
                 extended::reset(self);
-                self.ui.emit(Event::Syncing(false));
+                self.stop_syncing();
+            } else if !link.is_connected() {
+                if self.syncing {
+                    self.stop_syncing();
+                } else {
+                    self.clear_sync();
+                }
             }
             self.ui.link(link.clone());
             self.link = link;
@@ -615,11 +741,35 @@ impl<'a> Worker<'a> {
         loop {
             let action = tokio::select! {
                 line = bridge.lines.next_line() => {
-                    let Ok(Some(line)) = line else { return Ok(Action::Retry) };
-                    let Ok(value) = serde_json::from_str::<Value>(&line) else { return Ok(Action::Retry) };
+                    let line = match line {
+                        Ok(Some(line)) => line,
+                        Ok(None) => {
+                            log::warn!("bridge stdout closed");
+                            return Ok(Action::Retry);
+                        }
+                        Err(error) => {
+                            log::warn!("bridge stdout read failed: {}", error.kind());
+                            return Ok(Action::Retry);
+                        }
+                    };
+                    let value = match serde_json::from_str::<Value>(&line) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            log::warn!("{}", malformed_json_line(&line, &error));
+                            return Ok(Action::Retry);
+                        }
+                    };
                     if let Some(id) = value["id"].as_u64() {
-                        match bridge.pending.remove(&id).map(|(request, _)| request) {
-                            Some(Request::Hello) => {
+                        let method = bridge
+                            .methods
+                            .remove(&id)
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        let pending_request = bridge.pending.remove(&id);
+                        if let Some(line) = rpc_error_line(&method, &value) {
+                            log::warn!("{line}");
+                        }
+                        match pending_request {
+                            Some((Request::Hello, _)) => {
                                 if !hello_proxy_matches(&value, proxy.as_ref()) {
                                     return Ok(self.proxy_not_confirmed(proxy.is_some()));
                                 }
@@ -664,7 +814,7 @@ impl<'a> Worker<'a> {
                                 bridge.ask("connect", json!({}), Request::Connect);
                                 Action::Continue
                             }
-                            Some(Request::Chats(pending)) => {
+                            Some((Request::Chats(pending), _)) => {
                                 let next = pending.follow_up(&value);
                                 chats::response(self, *pending, &value)?;
                                 if let Some(command) = next {
@@ -673,7 +823,7 @@ impl<'a> Worker<'a> {
                                     Action::Continue
                                 }
                             }
-                            Some(Request::Profile(mut pending)) => {
+                            Some((Request::Profile(mut pending), _)) => {
                                 let next = profile::group_picture(&mut pending, &value);
                                 profile::response(self, *pending, &value)?;
                                 if let Some(command) = next {
@@ -682,16 +832,16 @@ impl<'a> Worker<'a> {
                                     Action::Continue
                                 }
                             }
-                            Some(Request::Statuses(p)) => {
+                            Some((Request::Statuses(p), _)) => {
                                 statuses::response(self, *p, &value)?;
                                 statuses::pump(self, bridge)?;
                                 Action::Continue
                             }
-                            Some(Request::MigrationSeed(pending)) => {
+                            Some((Request::MigrationSeed(pending), _)) => {
                                 migration::seed_response(self, bridge, *pending, &value)?;
                                 Action::Continue
                             }
-                            Some(request) => self.response(request, &value)?,
+                            Some((request, _)) => self.response(request, &value)?,
                             None => Action::Continue,
                         }
                     } else if let Some(deferred) = &mut before_hello {
@@ -778,11 +928,16 @@ impl<'a> Worker<'a> {
                 },
                 _ = tick.tick() => {
                     extended::tick(self);
+                    self.sync_tick();
                     if before_hello.is_none() && self.link.is_connected() {
                         extended::pump_prefetch(self, bridge)?;
                     }
                     let now = Instant::now();
                     bridge.pending.retain(|_, (request, deadline)| request.keep_pending(*deadline, now));
+                    {
+                        let pending = &bridge.pending;
+                        bridge.methods.retain(|id, _| pending.contains_key(id));
+                    }
                     if bridge.writer_task.is_finished() || bridge.pending.values().any(|(_, deadline)| *deadline <= now) {
                         Action::Retry
                     } else {
@@ -883,6 +1038,7 @@ impl<'a> Worker<'a> {
                 for event in events {
                     self.ui.emit(event);
                 }
+                self.chats_snapshot(&value);
             }
             bridge.ask("ack", json!({ "seq": seq }), Request::Ack);
             return Ok(Action::Continue);
@@ -944,6 +1100,9 @@ impl<'a> Worker<'a> {
                     }
                     profile::connected(self, bridge, value["user"]["name"].as_str())?;
                     self.link(LinkStatus::Connected);
+                    if self.archive.chats()?.is_empty() {
+                        self.begin_syncing();
+                    }
                     statuses::pump(self, bridge)?;
                     groups::refresh_communities(self, bridge, false)?;
                     bridge.ask("presence", json!({ "online": self.online }), Request::Quiet);
@@ -972,11 +1131,12 @@ impl<'a> Worker<'a> {
             Some("presence")
                 if self.watched_chat.is_none()
                     || value["chat"].as_str() != self.watched_chat.as_deref() => {}
-            Some("presence" | "history") => {
+            Some("presence") => {
                 for event in self.mapping.events(&value) {
                     self.ui.emit(event);
                 }
             }
+            Some("history") => self.history_progress(&value),
             _ => {}
         }
         Ok(Action::Continue)
@@ -1119,6 +1279,7 @@ impl<'a> Worker<'a> {
                     _ => {}
                 }
             }
+            bridge.methods.clear();
         }
         Ok(())
     }
@@ -1836,10 +1997,16 @@ fn reject_command(
                 result: Err(unavailable()),
             });
         }
-        CheckForUpdates => ui.emit(Event::UpdateChecked(Err(unavailable()))),
-        InspectUpdate => ui.emit(Event::UpdateSupport(Err(unavailable()))),
-        DownloadUpdate { .. } => ui.emit(Event::UpdateDownloaded(Err(unavailable()))),
-        InstallUpdate { .. } => ui.emit(Event::UpdateInstalling(Err(unavailable()))),
+        // utilities::command answers these before the reject path; keep the
+        // fallback consistent with the same disabled wording if it is reached.
+        CheckForUpdates => ui.emit(Event::UpdateChecked(Err(crate::updates::DISABLED.into()))),
+        InspectUpdate => ui.emit(Event::UpdateSupport(Err(crate::updates::DISABLED.into()))),
+        DownloadUpdate { .. } => {
+            ui.emit(Event::UpdateDownloaded(Err(crate::updates::DISABLED.into())))
+        }
+        InstallUpdate { .. } => {
+            ui.emit(Event::UpdateInstalling(Err(crate::updates::DISABLED.into())))
+        }
         ClearMediaCache { token } => ui.emit(Event::StorageClearFailed {
             token,
             error: unavailable(),
@@ -2526,6 +2693,69 @@ mod tests {
         }
         for method in ["hello", "ack", "connect", "send", "shutdown"] {
             assert_eq!(request_timeout(method), REQUEST_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn rpc_error_log_lines_name_method_and_sanitize_reason_without_payloads() {
+        let reply = json!({
+            "id": 7,
+            "error": "download failed for 15550002222@s.whatsapp.net at https://mmg.whatsapp.net/v/t62?token=SECRET",
+            "params": { "chat": "10000001@s.whatsapp.net", "text": "private message" },
+            "ok": { "secret": "PRIVATE" },
+        });
+        let line = rpc_error_line("download", &reply).unwrap();
+        assert_eq!(
+            line,
+            "bridge RPC download failed: download failed for [jid] at [url]"
+        );
+        for leaked in [
+            "15550002222",
+            "s.whatsapp.net",
+            "https://",
+            "SECRET",
+            "10000001",
+            "private message",
+            "PRIVATE",
+        ] {
+            assert!(!line.contains(leaked), "{line}");
+        }
+        assert_eq!(rpc_error_line("send", &json!({ "ok": { "ts": 1 } })), None);
+        assert_eq!(rpc_error_line("send", &json!({ "error": null })), None);
+        assert_eq!(
+            rpc_error_line("send", &json!({ "error": "" })).unwrap(),
+            "bridge RPC send failed: operation failed"
+        );
+        assert_eq!(
+            rpc_error_line("hello", &json!({ "error": "protocol 1 required" })).unwrap(),
+            "bridge RPC hello failed: protocol 1 required"
+        );
+        assert_eq!(
+            rpc_error_line("connect", &json!({ "error": "offline" })).unwrap(),
+            "bridge RPC connect failed: offline"
+        );
+        assert_eq!(
+            rpc_error_line("send", &json!({ "error": 12345 })).unwrap(),
+            "bridge RPC send failed: operation failed"
+        );
+    }
+
+    #[test]
+    fn malformed_bridge_json_logs_only_length_and_category() {
+        let line = "not json 15550002222@s.whatsapp.net SECRET";
+        let error = serde_json::from_str::<Value>(line).unwrap_err();
+        let logged = malformed_json_line(line, &error);
+        assert_eq!(
+            logged,
+            format!(
+                "malformed bridge JSON line (length {} bytes, category {:?})",
+                line.len(),
+                error.classify()
+            )
+        );
+        assert!(logged.contains("Syntax"));
+        for leaked in ["15550002222", "s.whatsapp.net", "SECRET", "not json"] {
+            assert!(!logged.contains(leaked), "{logged}");
         }
     }
 
@@ -3584,5 +3814,84 @@ createInterface({ input: process.stdin }).on('line', line => {
         std::fs::write(dirs.session_db(), b"linked").unwrap();
         worker.fresh_call_log_reset().unwrap();
         assert!(worker.archive.call_log(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_progress_clamps_and_finishes_syncing() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.begin_syncing();
+        assert!(worker.syncing);
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(true))));
+
+        worker.history_progress(&json!({"event": "history", "progress": 42.9}));
+        assert!(matches!(received.try_recv(), Ok(Event::SyncProgress(42))));
+        assert!(worker.syncing);
+
+        // A null progress frame shows the indeterminate state without a stale percent.
+        worker.history_progress(&json!({"event": "history", "progress": null}));
+        assert!(matches!(received.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        assert!(worker.syncing);
+
+        worker.history_progress(&json!({"event": "history", "progress": 150}));
+        assert!(matches!(received.try_recv(), Ok(Event::SyncProgress(100))));
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(false))));
+        assert!(!worker.syncing);
+        assert!(worker.sync_deadline.is_none());
+
+        worker.history_progress(&json!({"event": "history", "progress": -4}));
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(true))));
+        assert!(matches!(received.try_recv(), Ok(Event::SyncProgress(0))));
+        assert!(worker.syncing);
+    }
+
+    #[test]
+    fn chats_snapshot_ends_indeterminate_sync_and_deadline_ends_empty_accounts() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.begin_syncing();
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(true))));
+        worker.history_progress(&json!({"event": "history", "progress": null}));
+        worker.chats_snapshot(&json!({"event": "chats", "chats": []}));
+        assert!(worker.syncing);
+        worker.chats_snapshot(&json!({"event": "chats", "chats": [{"id": CHAT, "name": "Fixture"}]}));
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(false))));
+        assert!(!worker.syncing);
+
+        // With numeric progress, a chats snapshot does not claim completion;
+        // the quiet deadline still ends a sync whose 100% frame never arrives.
+        worker.begin_syncing();
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(true))));
+        worker.history_progress(&json!({"event": "history", "progress": 40}));
+        assert!(matches!(received.try_recv(), Ok(Event::SyncProgress(40))));
+        worker.chats_snapshot(&json!({"event": "chats", "chats": [{"id": CHAT}]}));
+        assert!(worker.syncing);
+        assert!(worker.sync_deadline.is_some());
+        worker.sync_deadline = Some(Instant::now());
+        worker.sync_tick();
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(false))));
+        assert!(!worker.syncing);
+        assert!(worker.sync_deadline.is_none());
+    }
+
+    #[test]
+    fn disconnecting_clears_history_sync() {
+        let (events, received) = std::sync::mpsc::channel();
+        let ui = Ui { events, waker: Waker::default() };
+        let mut worker = Worker::new(&ui, Archive::in_memory().unwrap(), Locale::English);
+        worker.begin_syncing();
+        assert!(matches!(received.try_recv(), Ok(Event::Syncing(true))));
+        worker.link(LinkStatus::Disconnected { reason: "fixture".into() });
+        let mut cleared = false;
+        while let Ok(event) = received.try_recv() {
+            if matches!(event, Event::Syncing(false)) {
+                cleared = true;
+            }
+        }
+        assert!(cleared);
+        assert!(!worker.syncing);
+        assert!(worker.sync_deadline.is_none());
     }
 }

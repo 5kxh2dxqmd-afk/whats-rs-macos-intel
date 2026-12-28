@@ -8543,7 +8543,12 @@ impl App {
                     Ok(path)
                 }
                 Err(error) => {
-                    log::warn!("attachment download failed; details are shown in the bubble");
+                    let detail = crate::diagnostics::sanitize_attachment_error(&error);
+                    if detail.is_empty() {
+                        log::warn!("attachment download failed; details are shown in the bubble");
+                    } else {
+                        log::warn!("attachment download failed: {detail}");
+                    }
                     media.state = MediaState::Failed(download_notice(locale, error));
                     Err(())
                 }
@@ -13879,7 +13884,12 @@ impl App {
         let message = message.into();
         let said = self.toast_said(&message);
         self.announcer.say(crate::announcer::Category::Error, said);
-        log::warn!("an operation failed; details are shown in the window");
+        let detail = crate::diagnostics::sanitize_operation_error(&message);
+        if detail.is_empty() {
+            log::warn!("an operation failed; details are shown in the window");
+        } else {
+            log::warn!("an operation failed: {detail}");
+        }
         // Errors stay until dismissed: a repeat moves to the end instead of
         // stacking, and only the newest few are kept.
         self.toasts
@@ -26116,9 +26126,10 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_ignores_automatic_settings_and_manual_update_actions() {
+    fn updater_actions_issue_bridge_commands() {
         use crate::updates::{CheckState, DownloadState, Installation, Kind, Prepared, Release};
 
+        assert!(crate::updates::ENABLED);
         let mut app = app();
         let (backend, mut commands, _events) = Backend::recording_with_events();
         app.backend = backend;
@@ -26135,30 +26146,33 @@ mod tests {
             kind: Kind::Portable,
         };
         app.apply(Action::ShowUpdate, &ctx);
-        assert!(!app.update_inspecting);
+        assert!(app.show_update);
+        assert!(app.update_inspecting);
+        assert!(matches!(commands.try_recv(), Ok(Command::InspectUpdate)));
         app.update_support = Some(Ok(installation.clone()));
-        app.tick(&ctx);
         app.apply(Action::CheckForUpdates, &ctx);
+        assert!(matches!(commands.try_recv(), Ok(Command::CheckForUpdates)));
+        assert_eq!(app.update_check, CheckState::Checking);
         app.apply(Action::DownloadUpdate, &ctx);
-        assert_eq!(app.update_check, CheckState::Unchecked);
-        assert!(app.last_update_check.is_none());
-        assert!(!app.show_update);
-        assert!(matches!(app.update_download, DownloadState::Idle));
-
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::DownloadUpdate { source: _, .. })
+        ));
+        assert!(matches!(
+            app.update_download,
+            DownloadState::Downloading { .. }
+        ));
         app.update_download =
             DownloadState::Ready(Box::new(Prepared::sample(installation, "99.0.0")));
         app.apply(Action::InstallUpdate, &ctx);
-        assert!(matches!(app.update_download, DownloadState::Ready(_)));
-        assert!(!app.quit_requested);
-        assert!(
-            !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-                command,
-                Command::CheckForUpdates
-                    | Command::InspectUpdate
-                    | Command::DownloadUpdate { .. }
-                    | Command::InstallUpdate { .. }
-            ))
-        );
+        assert!(matches!(
+            app.update_download,
+            DownloadState::Installing
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::InstallUpdate { arguments, .. }) if arguments.is_empty()
+        ));
     }
 
     #[test]

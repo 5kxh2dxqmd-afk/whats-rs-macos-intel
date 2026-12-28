@@ -375,16 +375,20 @@ impl Mapping {
 }
 
 fn history(value: &Value) -> Vec<Event> {
-    let Some(progress) = value["progress"]
-        .as_f64()
-        .filter(|n| (0.0..=100.0).contains(n))
-    else {
-        return Vec::new();
-    };
-    if progress == 100.0 {
-        vec![Event::SyncProgress(100), Event::Syncing(false)]
-    } else {
-        vec![Event::Syncing(true), Event::SyncProgress(progress as u32)]
+    match value.get("progress") {
+        Some(Value::Null) | None => vec![Event::Syncing(true)],
+        Some(Value::Number(number)) => {
+            let Some(progress) = number.as_f64() else {
+                return Vec::new();
+            };
+            let percent = progress.clamp(0.0, 100.0) as u32;
+            if percent >= 100 {
+                vec![Event::SyncProgress(100), Event::Syncing(false)]
+            } else {
+                vec![Event::Syncing(true), Event::SyncProgress(percent)]
+            }
+        }
+        Some(_) => Vec::new(),
     }
 }
 
@@ -963,6 +967,14 @@ mod tests {
         ));
         assert!(matches!(
             &events(&json!({"event": "history", "progress": 100}))[..],
+            [Event::SyncProgress(100), Event::Syncing(false)]
+        ));
+        assert!(matches!(
+            &events(&json!({"event": "history", "progress": null}))[..],
+            [Event::Syncing(true)]
+        ));
+        assert!(matches!(
+            &events(&json!({"event": "history", "progress": 150}))[..],
             [Event::SyncProgress(100), Event::Syncing(false)]
         ));
         assert!(events(&json!({"event": "history", "progress": "unknown"})).is_empty());
