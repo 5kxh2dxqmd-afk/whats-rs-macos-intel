@@ -105,7 +105,6 @@ jobs:
     permissions:
       contents: read
     env:
-      DAK_DATA: ${{ runner.temp }}/desktop-release-ci-data
       FASTFRAME_EGUI_BIDI: '1'
       CARGO_TERM_COLOR: always
     steps:
@@ -173,6 +172,8 @@ jobs:
       - name: Test and build desktop
         working-directory: desktop
         shell: pwsh
+        env:
+          DAK_DATA: ${{ runner.temp }}/desktop-release-ci-data
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true

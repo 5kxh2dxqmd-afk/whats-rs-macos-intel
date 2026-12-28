@@ -27,7 +27,6 @@ jobs:
     permissions:
       contents: read
     env:
-      DAK_DATA: ${{ runner.temp }}/desktop-ci-profile
       FASTFRAME_EGUI_BIDI: '1'
       CARGO_TERM_COLOR: always
     steps:
@@ -78,6 +77,8 @@ jobs:
       - name: Check and test desktop with isolated synthetic profile
         working-directory: desktop
         shell: pwsh
+        env:
+          DAK_DATA: ${{ runner.temp }}/desktop-ci-profile
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
