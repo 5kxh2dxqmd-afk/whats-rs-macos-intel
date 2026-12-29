@@ -25,7 +25,19 @@ fn plaintext(path: &Path) -> Result<bool> {
     Ok(&header == HEADER)
 }
 
+/// Runs keyring work on a plain thread with no async runtime context. The
+/// Linux secret-service store blocks by driving its own future, which
+/// panics ("Cannot start a runtime from within a runtime") when called
+/// from a Tokio thread, such as the archive opening in the backend loop.
+fn on_plain_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| scope.spawn(work).join()).unwrap_or_else(|error| std::panic::resume_unwind(error))
+}
+
 pub(super) fn key_for(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    on_plain_thread(|| key_for_inner(path))
+}
+
+fn key_for_inner(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     let parent = path.parent().context("Archive has no parent directory")?;
     fs::create_dir_all(parent)?;
     let store = platform_store()?;
@@ -38,6 +50,10 @@ pub(super) fn key_for(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
 
 /// Copies the keyring entry when an archive moves to another folder.
 pub fn copy_archive_key(old_archive: &Path, new_archive: &Path) -> Result<()> {
+    on_plain_thread(|| copy_archive_key_inner(old_archive, new_archive))
+}
+
+fn copy_archive_key_inner(old_archive: &Path, new_archive: &Path) -> Result<()> {
     if plaintext(old_archive)? {
         return Ok(());
     }
@@ -112,6 +128,10 @@ fn copy_archive_key_in(
 /// Deletes the keyring entry of an archive folder that is gone for good,
 /// such as a removed account's. Never call it while the archive exists.
 pub fn forget_archive_key(identity: &str) -> Result<()> {
+    on_plain_thread(|| forget_archive_key_inner(identity))
+}
+
+fn forget_archive_key_inner(identity: &str) -> Result<()> {
     let entry = platform_store()?
         .build(KEYRING_SERVICE, identity, None)
         .map_err(keyring_error)?;
@@ -155,6 +175,12 @@ fn platform_store() -> Result<std::sync::Arc<dyn CredentialStoreApi>> {
 /// A distinct credential for each verified Dak backup, independent of the
 /// preview profile so unlinking the preview does not remove its recovery key.
 pub(crate) fn history_backup_key(
+    directory: &Path,
+) -> Result<(keyring_core::Entry, Zeroizing<[u8; 32]>)> {
+    on_plain_thread(|| history_backup_key_inner(directory))
+}
+
+fn history_backup_key_inner(
     directory: &Path,
 ) -> Result<(keyring_core::Entry, Zeroizing<[u8; 32]>)> {
     let name = directory
@@ -410,6 +436,21 @@ mod tests {
             archive_key_identity(&upstream.archive_db()).unwrap(),
             archive_key_identity(&preview.archive_db()).unwrap()
         );
+    }
+
+    #[test]
+    fn keyring_work_runs_off_the_runtime_thread() {
+        let dir = directory();
+        let path = dir.path().join("archive.db");
+        let store = keyring_core::mock::Store::new().unwrap();
+        let entry = store.build("whats-rs-test", "archive", None).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = runtime.block_on(async { on_plain_thread(|| key_from_entry(&path, &entry)) }).unwrap();
+        assert_eq!(key.len(), 32);
     }
 
     #[test]
