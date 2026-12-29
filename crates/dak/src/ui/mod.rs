@@ -2167,6 +2167,19 @@ impl App {
         Task::none()
     }
 
+    // Check again when a photo arrives: the chat may now be open or banners off.
+    fn message_banner(&self, chat: &str) -> Option<bool> {
+        let watching = self.focused && self.thread.as_ref().is_some_and(|t| t.chat == chat);
+        match self.side.message_alert(chat, watching) {
+            panels::MessageAlert::Off => None,
+            panels::MessageAlert::SoundOnly => {
+                if !cfg!(test) { platform::message_sound::play(); }
+                None
+            }
+            panels::MessageAlert::Banner { sound } => Some(sound),
+        }
+    }
+
     /// Shows waiting notifications for this chat (or whose sender is `target`),
     /// with the sender's photo if we have it.
     fn announce(&mut self, target: &str, deadline: Option<&str>) {
@@ -2179,10 +2192,11 @@ impl App {
         });
         self.notes = rest;
         for (chat, title, words, face, _) in due {
+            let Some(sound) = self.message_banner(&chat) else { continue; };
             let photo = self.avatars.known.get(&face).or_else(|| self.avatars.known.get(&chat)).map(PathBuf::from);
             // The lock may have closed since.
             let (title, words, photo) = if self.side.locked { ("whats-rs".into(), "New message".into(), None) } else { (title, words, photo) };
-            if !cfg!(test) { platform::notify(title, words, self.side.on("notify_sound"), photo); }
+            if !cfg!(test) { platform::notify(title, words, sound, photo); }
         }
     }
 
@@ -2263,13 +2277,12 @@ impl App {
                 return Task::batch([load, self.pump_avatars(), media]);
             }
             Update::Notify { chat, id } => {
-                let watching = self.focused && self.thread.as_ref().is_some_and(|t| t.chat == chat);
-                let wanted = self.side.on(if chat.ends_with("@g.us") { "notify_groups" } else { "notify_people" });
-                if !watching && wanted && let Ok(Some((kind, text, name))) = self.store.message_text(&chat, &id) {
+                let Some(sound) = self.message_banner(&chat) else { return Task::none(); };
+                if let Ok(Some((kind, text, name))) = self.store.message_text(&chat, &id) {
                     let name = if name.is_empty() { crate::store::number(&chat) } else { name };
                     let words = if !self.side.on("notify_words") || self.side.locked { "New message".into() } else if text.is_empty() { crate::store::label(&kind).into() } else { format::plain(&text).into_owned() };
                     if self.side.locked {
-                        platform::notify("whats-rs".into(), words, self.side.on("notify_sound"), None);
+                        if !cfg!(test) { platform::notify("whats-rs".into(), words, sound, None); }
                         return Task::none();
                     }
                     // In a group, who said it; their photo is the notification picture.

@@ -1032,6 +1032,7 @@ pub struct AccountSettings {
     pub auto_download: bool,
     pub last_chat: Option<String>,
     pub notifications: bool,
+    pub message_banners: bool,
     /// Which chats notify once, then stay quiet for ten minutes.
     pub limit_notifications: NotificationLimit,
     pub save_contacts_to_phone: bool,
@@ -1112,6 +1113,7 @@ impl Default for AccountSettings {
             auto_download: true,
             last_chat: None,
             notifications: true,
+            message_banners: true,
             limit_notifications: NotificationLimit::Off,
             save_contacts_to_phone: true,
             wallpaper_image: None,
@@ -1131,6 +1133,7 @@ impl AccountSettings {
             auto_download: settings.auto_download,
             last_chat: settings.last_chat.clone(),
             notifications: settings.notifications,
+            message_banners: true,
             limit_notifications: NotificationLimit::Off,
             save_contacts_to_phone: settings.save_contacts_to_phone,
             wallpaper_image: settings.wallpaper_image.clone(),
@@ -2070,10 +2073,12 @@ mod giphy_tests {
     }
 
     #[test]
-    fn notification_limits_are_off_unless_saved() {
+    fn notification_defaults_survive_an_upgrade() {
         let settings: AccountSettings = serde_json::from_str(r#"{"notifications":true}"#).unwrap();
         assert_eq!(settings.limit_notifications, NotificationLimit::Off);
+        assert!(settings.message_banners);
         let saved = AccountSettings {
+            message_banners: false,
             limit_notifications: NotificationLimit::Group,
             ..AccountSettings::default()
         };
