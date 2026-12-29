@@ -1,0 +1,52 @@
+name: macOS Intel build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.3.1'
+          architecture: x64
+      - name: Verify architecture and install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' desktop/rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+      - name: Build bridge
+        working-directory: bridge
+        run: |
+          npm ci
+          npm run build
+      - name: Build desktop
+        working-directory: desktop
+        run: cargo build --release --locked --bin whats-rs
+      - name: Package and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)"
+          mkdir -p dist "$RUNNER_TEMP/notices"
+          cp THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/notices/"
+          cp -R licenses "$RUNNER_TEMP/notices/"
+          BRIDGE_DIST=bridge/dist NODE_BINARY="$(node -p process.execPath)" NOTICES="$RUNNER_TEMP/notices" desktop/packaging/macos/bundle.sh desktop/target/release/whats-rs dist/whats-rs.app "$version"
+          lipo -archs dist/whats-rs.app/Contents/MacOS/whats-rs | grep -x x86_64
+          codesign --verify --strict --deep dist/whats-rs.app
+          packaging/smoke-unix.sh dist/whats-rs.app/Contents/MacOS/whats-rs dist/whats-rs.app/Contents/Resources
+          ditto -c -k --sequesterRsrc --keepParent dist/whats-rs.app dist/whats-rs-macos-intel.zip
+          shasum -a 256 dist/whats-rs-macos-intel.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whats-rs-macos-intel
+          path: dist/whats-rs-macos-intel.zip
+          if-no-files-found: error
