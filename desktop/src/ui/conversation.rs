@@ -376,7 +376,7 @@ const BUTTON_GLASS: f32 = 36.0;
 /// reaches past the end of a vibrant header's name.
 fn controls_width(buttons: f32, vibrant: bool) -> f32 {
     if vibrant {
-        buttons * 36.0 + (buttons - 0.5) * BUTTON_GAP + (BUTTON_GLASS - 30.0) + NAME_GLASS_PADDING.x
+        buttons * 36.0 + (buttons - 0.5) * BUTTON_GAP + (BUTTON_GLASS - 26.0) + NAME_GLASS_PADDING.x
     } else {
         // Each button and the spacing beside it.
         buttons * 44.0
@@ -440,7 +440,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 } else {
                     palette.panel
                 })
-                .inner_margin(Margin::symmetric(14, 8)),
+                .inner_margin(Margin::symmetric(
+                    14,
+                    HEADER_PAD,
+                )),
         )
         .show(ui, |ui| {
             // The chat list, expanded or collapsed, clears the traffic lights.
@@ -808,6 +811,9 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 app.actions
                                     .push(Action::SetArchived(chat.id.clone(), !chat.archived));
                             }
+                            super::chats::mute_item(app, ui, chat);
+                            super::chats::favorite_item(app, ui, chat);
+                            super::info::timer_menu(app, ui, chat);
                             if super::menu::item_enabled(
                                 ui,
                                 Some(Icon::Download),
@@ -832,6 +838,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                         chat.id.clone(),
                                     )));
                             }
+                            super::chats::delete_item(app, ui, chat);
                             ui.separator();
                             if chat.can_leave(&app.our_ids())
                                 && super::menu::item(ui, Some(Icon::LogOut), leave_label.as_ref())
@@ -1490,7 +1497,7 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
                         Icon::Users,
                         avatar,
                         avatar.width() * 0.5,
-                        Color32::WHITE,
+                        palette.avatar_ink(crate::util::hue(id)),
                     );
                 } else {
                     let picture = app.avatar(id);
@@ -1693,12 +1700,14 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             {
                 unsent_voice_strip(app, ui, samples);
             }
+            let mut reply_quote = None;
             if app.editing.is_some() {
                 edit_strip(app, ui);
             } else if let Some(reply_id) = app.reply_to.clone() {
                 let quoted = app.reply_preview(&reply_id, &chat.id).cloned();
                 match quoted {
-                    Some(quoted) => reply_strip(app, ui, &quoted),
+                    // Drawn inside the pill, over the message.
+                    Some(quoted) => reply_quote = Some(quoted),
                     None if reply_id.chat.is_some() => {
                         // Losing the source page must never silently turn a
                         // private reply into an unquoted send. The worker
@@ -1751,6 +1760,9 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             });
             if app.recording.is_some() {
                 widgets::raised(ui, &palette, composer_pill(&palette), |ui| {
+                    if let Some(quoted) = &reply_quote {
+                        reply_strip(app, ui, quoted);
+                    }
                     recording_strip(app, ui)
                 });
                 return;
@@ -1831,6 +1843,9 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 .clamp(min_text_height, min_text_height * 6.0);
             let row_height = (text_height + 2.0 * field_margin).max(line);
             let pill = widgets::raised(ui, &palette, composer_pill(&palette), |ui| {
+            if let Some(quoted) = &reply_quote {
+                reply_strip(app, ui, quoted);
+            }
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), row_height),
                 // Mirrored, the plus starts on the right and Send ends on
@@ -2270,7 +2285,8 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             },
                     );
                 });
-            theme::focus_outline(ui, id, pill.response.rect, f32::from(COMPOSER_RADIUS));
+            // The field looks the same while typing: its caret shows the focus.
+            theme::focus_outline(ui, id, Rect::NOTHING, 0.0);
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
             if (send_key || send_click)
@@ -2794,6 +2810,55 @@ fn paint_reply_picture(ui: &egui::Ui, palette: &Palette, message: &Message, rect
     }
 }
 
+/// Room above and below the reply box's lines.
+const REPLY_PAD: i8 = 7;
+/// The reply box's corners: at the top concentric with the composer's.
+const REPLY_CORNER: u8 = 18;
+
+/// The box of the message being answered, sunk into the composer above the
+/// text as a quote is into its bubble.
+fn reply_frame(palette: &Palette) -> Frame {
+    Frame::new()
+        .fill(palette.inset(palette.bubble_in))
+        .corner_radius(CornerRadius {
+            nw: REPLY_CORNER,
+            ne: REPLY_CORNER,
+            sw: QUOTE_RADIUS,
+            se: QUOTE_RADIUS,
+        })
+        .outer_margin(Margin {
+            left: 4,
+            right: 4,
+            top: 4,
+            bottom: 0,
+        })
+        .inner_margin(Margin {
+            left: 0,
+            right: 8,
+            top: REPLY_PAD,
+            bottom: REPLY_PAD,
+        })
+}
+
+/// The bar follows the box's corners on the side it stands on.
+fn reply_bar_corners(rtl: bool) -> CornerRadius {
+    if rtl {
+        CornerRadius {
+            ne: REPLY_CORNER,
+            se: QUOTE_RADIUS,
+            nw: 0,
+            sw: 0,
+        }
+    } else {
+        CornerRadius {
+            nw: REPLY_CORNER,
+            sw: QUOTE_RADIUS,
+            ne: 0,
+            se: 0,
+        }
+    }
+}
+
 fn reply_strip(app: &mut App, ui: &mut egui::Ui, quoted: &Message) {
     let palette = app.palette;
     let who = if quoted.from_me {
@@ -2801,10 +2866,20 @@ fn reply_strip(app: &mut App, ui: &mut egui::Ui, quoted: &Message) {
     } else {
         app.display_name_or(&quoted.sender, quoted.sender_name.as_deref())
     };
-    let heading = crate::i18n::gettext(app.locale, "Replying to {who}").replace("{who}", &who);
+    // The quoted sender's colour, as the quote in the sent message has it.
+    let tint = theme::readable_on(
+        palette.inset(palette.bubble_in),
+        if quoted.from_me {
+            palette.accent
+        } else {
+            palette.sender(crate::util::hue(&quoted.sender))
+        },
+        palette.text,
+        4.5,
+    );
     let summary = markup::plain(&quoted.summary_in(app.locale), &app.mention_list(quoted));
     let rtl = app.locale.rtl();
-    let strip = widgets::raised(ui, &palette, strip_frame(&palette), |ui| {
+    let strip = reply_frame(&palette).show(ui, |ui| {
         let (row, _) = ui.allocate_exact_size(
             vec2(ui.available_width().max(0.0), REPLY_PICTURE),
             Sense::hover(),
@@ -2818,8 +2893,8 @@ fn reply_strip(app: &mut App, ui: &mut egui::Ui, quoted: &Message) {
             };
             Rect::from_center_size(pos2(x + width / 2.0, row.center().y), vec2(width, height))
         };
-        ui.painter()
-            .rect_filled(place(0.0, 3.0, row.height()), 2.0, palette.accent);
+        let bar = place(0.0, QUOTE_BAR, row.height() + 2.0 * f32::from(REPLY_PAD));
+        ui.painter().rect_filled(bar, reply_bar_corners(rtl), tint);
         let button = place(row.width() - row.height(), row.height(), row.height());
         let mut end = row.width() - row.height() - 6.0;
         if has_reply_picture(quoted) {
@@ -2831,11 +2906,11 @@ fn reply_strip(app: &mut App, ui: &mut egui::Ui, quoted: &Message) {
                 .data_mut(|data| data.insert_temp(reply_strip_id().with("picture"), picture));
             end -= 8.0;
         }
-        let start = 3.0 + ui.spacing().item_spacing.x;
+        let start = QUOTE_BAR + 9.0;
         let width = (end - start).max(1.0);
         let lines = [
-            (heading, theme::semibold(12.5), palette.accent),
-            (summary, theme::regular(12.5), palette.secondary),
+            (who, theme::semibold(13.0), tint),
+            (summary, theme::regular(13.0), palette.secondary),
         ]
         .map(|(text, font, colour)| (widgets::line(ui, &text, font, colour, width, 1), colour));
         let height: f32 = lines.iter().map(|(line, _)| line.size().y).sum::<f32>() + 1.0;
@@ -2874,8 +2949,8 @@ fn reply_strip(app: &mut App, ui: &mut egui::Ui, quoted: &Message) {
         );
     });
     ui.ctx()
-        .data_mut(|data| data.insert_temp(reply_strip_id(), strip.response.rect));
-    strip_gap(ui);
+        .data_mut(|data| data.insert_temp(reply_strip_id(), strip.response.rect - reply_frame(&palette).outer_margin));
+    ui.add_space(-ui.spacing().item_spacing.y);
 }
 
 /// The link preview that goes with the message being written: "Loading
@@ -5427,8 +5502,9 @@ pub(crate) fn open_reaction_picker_action(chat: &str, message: &str, from_list: 
     }
 }
 
-/// Draws the Smile, Reply and Forward controls beside a hovered message; the
-/// Smile opens the existing picker.
+/// Draws the Smile beside a hovered message, which opens the existing picker,
+/// and Forward past it for what people pass on: links, photos, videos and
+/// files. Replying is a double-click beside the message, or its menu.
 /// These hover controls are for the pointer only. They use `Sense::CLICK`, which
 /// is not focusable and adds no accessibility node; the message menu and the
 /// message keys give keyboard and screen-reader users the same actions.
@@ -5474,24 +5550,13 @@ fn reaction_affordance(
 
     // Acquire under the same layer as the bubble so the row strip keeps clicks.
     let response = ui.interact(rect, bubble.id.with("react"), Sense::CLICK);
-    // Reply sits one step further out, where the chat accepts messages.
-    let can_reply = view.chat.can_send()
-        && !matches!(
-            message.content,
-            Content::Revoked | Content::PhoneOnly { .. }
-        );
     let step = REACTION_AFFORDANCE_SIZE + 4.0;
     let outward = if rect.center().x < bubble.rect.center().x {
         -step
     } else {
         step
     };
-    let reply_rect = rect.translate(vec2(outward, 0.0));
-    let reply_fits = can_reply && bounds.contains_rect(reply_rect);
-    // Forward takes the next free slot outwards: past reply where the chat can
-    // reply, and reply's own place where it cannot, so every message the
-    // forward dialog accepts offers the control.
-    let forward_rect = rect.translate(vec2(outward * if reply_fits { 2.0 } else { 1.0 }, 0.0));
+    let forward_rect = rect.translate(vec2(outward, 0.0));
     // In an album Forward acts on the member last hovered (kept below), so
     // that member decides whether it is offered.
     let album_target = bubble.id.with("album-hover-target");
@@ -5499,11 +5564,11 @@ fn reaction_affordance(
     let target = hovered
         .and_then(|id| album?.iter().find(|member| member.id == id))
         .unwrap_or(message);
-    let forward_fits = crate::app::can_forward(target) && bounds.contains_rect(forward_rect);
+    let forward_fits = worth_forwarding(&target.content)
+        && crate::app::can_forward(target)
+        && bounds.contains_rect(forward_rect);
     let reach = if forward_fits {
         rect.union(forward_rect)
-    } else if reply_fits {
-        rect.union(reply_rect)
     } else {
         rect
     };
@@ -5554,30 +5619,6 @@ fn reaction_affordance(
             false,
         ));
     }
-    if reply_fits {
-        let reply = ui.interact(reply_rect, bubble.id.with("reply"), Sense::CLICK);
-        if ui.is_rect_visible(reply_rect) && uncovered && revealed {
-            floating_circle(ui, &view.palette, reply_rect, reply.hovered());
-            theme::paint_icon(
-                ui,
-                Icon::Reply,
-                reply_rect.shrink(5.0),
-                15.0,
-                if reply.hovered() {
-                    view.palette.text
-                } else {
-                    view.palette.secondary
-                },
-            );
-        }
-        if reply
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .bidi_hover_text(crate::i18n::gettext(view.locale, "Reply"))
-            .clicked()
-        {
-            actions.push(Action::Reply(message.id.clone()));
-        }
-    }
     if forward_fits {
         let forward = ui.interact(forward_rect, bubble.id.with("forward"), Sense::CLICK);
         if ui.is_rect_visible(forward_rect) && uncovered && revealed {
@@ -5611,6 +5652,67 @@ fn reaction_affordance(
             }));
         }
     }
+}
+
+/// Whether a message offers Forward beside it: a link, or anything with a
+/// file.
+fn worth_forwarding(content: &Content) -> bool {
+    match content {
+        Content::Text { text, .. } => text.contains("://") || text.contains("www."),
+        Content::Image { .. }
+        | Content::Video { .. }
+        | Content::Audio { .. }
+        | Content::Document { .. } => true,
+        _ => false,
+    }
+}
+
+/// Side of the arrow over a hovered message, and its distance from the
+/// bubble's top corner.
+const MENU_ARROW: f32 = 24.0;
+const MENU_ARROW_INSET: f32 = 3.0;
+
+/// The arrow at a hovered bubble's top corner, which opens the message's
+/// menu. Pointer only, as the controls beside the bubble: the message keys
+/// open the same menu. Returns whether it was clicked.
+fn menu_arrow(ui: &mut egui::Ui, palette: &Palette, bubble: &egui::Response, fill: Color32) -> bool {
+    let rect = Rect::from_min_size(
+        pos2(
+            bubble.rect.right() - MENU_ARROW - MENU_ARROW_INSET,
+            bubble.rect.top() + MENU_ARROW_INSET,
+        ),
+        Vec2::splat(MENU_ARROW),
+    );
+    let over = ui.input(|input| input.pointer.latest_pos()).filter(|pos| {
+        bubble.rect.contains(*pos)
+            && ui.clip_rect().contains(*pos)
+            && ui
+                .ctx()
+                .layer_id_at(*pos)
+                .is_none_or(|layer| layer == bubble.layer_id)
+    });
+    if over.is_none() || !ui.clip_rect().contains_rect(rect) {
+        return false;
+    }
+    let arrow = ui
+        .interact(rect, bubble.id.with("menu-arrow"), Sense::CLICK)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // On the bubble's own colour, so words under it do not run through.
+    let ground = if fill.is_opaque() { fill } else { palette.overlay };
+    ui.painter()
+        .circle_filled(rect.center(), MENU_ARROW / 2.0, ground);
+    theme::paint_icon(
+        ui,
+        Icon::ChevronDown,
+        rect,
+        20.0,
+        if arrow.hovered() {
+            palette.text
+        } else {
+            palette.secondary
+        },
+    );
+    arrow.clicked()
 }
 
 /// Where a message sits in its sender's run: whether it names the sender,
@@ -6709,6 +6811,7 @@ fn bubble_frame(
         ..*view
     };
     reaction_affordance(ui, beside, message, album, &bubble, &tiles, actions);
+    let arrow_clicked = menu_arrow(ui, &palette, &bubble, fill);
     // Read right-click from input because inner widgets own their responses.
     // The whole row counts, the empty strip beside the bubble included, as in
     // other messaging apps (#240). Count only the part inside the transcript's
@@ -6735,6 +6838,7 @@ fn bubble_frame(
                 .layer_id_at(pos)
                 .is_none_or(|layer| layer == bubble.layer_id)
         });
+    let right_clicked = right_clicked || arrow_clicked;
     // In an album the menu belongs to the member under the pointer, so a
     // reply, reaction, forward or deletion reaches that item, not the first.
     let target_id = bubble_id.with("album-target");
@@ -6933,7 +7037,7 @@ fn bubble_frame(
             egui::PopupCloseBehavior::CloseOnClickOutside
         })
         .width(width)
-        .frame(widgets::menu_frame(&palette));
+        .frame(message_menu_frame());
     let popup = if reacting {
         // Keep the menu next to the picker, anchored to this message rather
         // than whichever pointer position happened to open the emoji grid.
@@ -7284,7 +7388,7 @@ struct QuoteColours {
 /// its text at Apple's secondary 60% white
 /// (`CKUITheme.blue_balloonTranslationSecondaryTextColor`), the bar at 60%
 /// and the fill a 15% white wash over the bubble. Elsewhere the bar and name
-/// take `tint`, the quoted sender's colour, over the window's.
+/// take `tint`, the quoted sender's colour, over the bubble's own, sunk.
 fn quote_colours(palette: &Palette, own: bool, tint: impl FnOnce() -> Color32) -> QuoteColours {
     if own && palette.bubbles == theme::BubbleStyle::Messages {
         return QuoteColours {
@@ -7296,7 +7400,11 @@ fn quote_colours(palette: &Palette, own: bool, tint: impl FnOnce() -> Color32) -
     }
     let tint = tint();
     QuoteColours {
-        fill: palette.window.gamma_multiply(0.35),
+        fill: palette.inset(if own {
+            palette.bubble_out
+        } else {
+            palette.bubble_in
+        }),
         bar: tint,
         name: tint,
         text: palette.secondary,
@@ -8666,6 +8774,12 @@ fn selection_delete_items(
     }
 }
 
+/// The frame of a message menu's popup: nothing, since the menu draws its
+/// reaction bar and its list as two surfaces.
+pub(crate) fn message_menu_frame() -> Frame {
+    Frame::NONE
+}
+
 /// Offers actions supported by the selected message, including private replies for eligible group senders.
 fn context_menu(
     ui: &mut egui::Ui,
@@ -8675,11 +8789,47 @@ fn context_menu(
     actions: &mut Vec<Action>,
 ) {
     let palette = view.palette;
-    let chat = &view.chat.id;
     if let Content::Call { group, .. } = message.content {
-        call_menu(ui, view, &message.id, group, actions);
+        widgets::menu_frame(&palette).show(ui, |ui| {
+            call_menu(ui, view, &message.id, group, actions);
+        });
         return;
     }
+    reaction_bar(ui, view, message, actions);
+    ui.add_space(REACTION_BAR_GAP - ui.spacing().item_spacing.y);
+    widgets::menu_frame(&palette).show(ui, |ui| {
+        message_actions(ui, view, message, origin, actions);
+    });
+}
+
+/// Space between a message menu's reaction bar and its list.
+const REACTION_BAR_GAP: f32 = 8.0;
+
+/// The quick reactions, on a pill of their own above the menu's list.
+fn reaction_bar(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    super::opening::pop(ui, |ui| {
+        widgets::menu_frame(&palette)
+            .corner_radius(CornerRadius::same(24))
+            .show(ui, |ui| reaction_choices(ui, view, message, actions))
+            .response
+            .rect
+    });
+}
+
+fn reaction_choices(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    let chat = &view.chat.id;
     let mine = own_reaction(message);
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 34.0),
@@ -8762,7 +8912,18 @@ fn context_menu(
             }
         },
     );
-    widgets::menu_separator(ui, &palette);
+}
+
+/// The menu's list: everything but the reactions.
+fn message_actions(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    origin: MenuOrigin,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    let chat = &view.chat.id;
     // The first item below the reactions, which a menu opened from the
     // keyboard focuses: Reply, or whichever comes first. A deleted message
     // has none of the rows down to Select: its first entry, or Delete for
@@ -12318,6 +12479,9 @@ const STICKER_SIDE: f32 = 180.0;
 /// Height of a header row, the chat list's and the conversation's alike, so
 /// their titles share a centre line.
 pub(crate) const HEADER_ROW: f32 = 44.0;
+
+/// The room above and below that row in a header [`theme::TOP_BAR_HEIGHT`] tall.
+pub(crate) const HEADER_PAD: i8 = ((theme::TOP_BAR_HEIGHT - HEADER_ROW) / 2.0) as i8;
 
 /// Fits an image within bounds without upscaling and with a readable minimum.
 fn fit_picture(width: f32, height: f32, max_width: f32, max_height: f32) -> Vec2 {
@@ -15998,7 +16162,8 @@ END:VCARD"
         let body = ctx
             .data(|data| data.get_temp::<Rect>(bubble_id("1@s.whatsapp.net", &msg.id).with("body")))
             .expect("body rect");
-        let word = pos2(body.right() - 12.0, body.center().y);
+        // Clear of the menu arrow at the bubble's far corner.
+        let word = pos2(body.left() + 12.0, body.center().y);
         let copies = || {
             run_bubble(
                 &ctx,
@@ -16031,7 +16196,7 @@ END:VCARD"
         for _ in 0..3 {
             run_bubble(&ctx, &msg, Vec::new());
         }
-        assert_eq!(copies().as_deref(), Some("today"));
+        assert_eq!(copies().as_deref(), Some("Meet"));
         assert_eq!(copies().as_deref(), Some(text), "the selection is over");
     }
 
@@ -16042,7 +16207,7 @@ END:VCARD"
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         crate::theme::install(&ctx);
-        let texts = ["Meet me at noon today", "Lunch is on me today"];
+        let texts = ["today we meet at noon", "today lunch is on me"];
         ctx.add_plugin(crate::transcript::CopyAnnotator {
             rows: std::sync::Arc::new(std::sync::Mutex::new(
                 texts
@@ -16065,7 +16230,7 @@ END:VCARD"
                     data.get_temp::<Rect>(bubble_id("1@s.whatsapp.net", &msg.id).with("body"))
                 })
                 .expect("body rect");
-            pos2(body.right() - 12.0, body.center().y)
+            pos2(body.left() + 12.0, body.center().y)
         };
         let select = |msg: &Message| {
             // Let an earlier click grow old, or this would be a triple click.
@@ -17208,7 +17373,7 @@ mod reaction_tests {
         for palette in [Palette::dark(), Palette::light()] {
             let own = quote_colours(&palette.on_bubble(true), true, || tint);
             assert_eq!((own.name, own.bar), (tint, tint));
-            assert_eq!(own.fill, palette.window.gamma_multiply(0.35));
+            assert_eq!(own.fill, palette.inset(palette.bubble_out));
         }
     }
 

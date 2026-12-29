@@ -26,7 +26,10 @@ use fastframe_ui::{
 use crate::theme::{self, Icon, Palette};
 
 /// The height of a menu row, as whats-rs's menus have always drawn them.
-pub const MENU_ROW: f32 = 28.0;
+pub const MENU_ROW: f32 = 34.0;
+/// The size of a menu row's label, and of its icon.
+pub const MENU_TEXT: f32 = 14.0;
+pub const MENU_ICON: f32 = 18.0;
 
 /// Draws fastframe-ui's components in `palette`, keeping the egui style
 /// `theme::apply` set.
@@ -100,18 +103,17 @@ fn shape(palette: &Palette) -> Shape {
         },
         ..Shape::default()
     };
-    // Menus and egui's labels read 13.5-point regular text.
-    shape.type_scale.body = TypeStyle::new(13.5, Weight::Regular);
+    // Menus and egui's labels read 14-point regular text.
+    shape.type_scale.body = TypeStyle::new(MENU_TEXT, Weight::Regular);
     shape.metrics.menu = MenuMetrics {
         row_height: MENU_ROW,
         small_row_height: 24.0,
         label_height: MENU_ROW,
-        // egui's item spacing, which whats-rs's menu rows always had.
-        row_gap: 6.0,
+        row_gap: 2.0,
         padding: 6.0,
         inset: 10.0,
-        icon: 16.0,
-        icon_gap: 10.0,
+        icon: MENU_ICON,
+        icon_gap: 12.0,
         separator: 9.0,
     };
     shape.metrics.popover.radius = Corner::LargeRadius(1.0);

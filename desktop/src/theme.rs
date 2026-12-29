@@ -1,6 +1,6 @@
 //! Colors, typography, icons, and base widgets.
 //!
-//! The UI uses Inter's font weights and Lucide icons. [`Palette`] holds all
+//! The UI uses Roboto and Google's Material Symbols. [`Palette`] holds all
 //! light and dark theme colors.
 
 use crate::bidi::{PainterExt as _, ResponseExt as _};
@@ -63,6 +63,10 @@ pub struct Palette {
     /// Unset, it follows `accent`; read it through [`Palette::focus`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<Color32>,
+    /// The navigation rail beside the chat list. Unset, it is the list's
+    /// colour one shade darker; read it through [`Palette::rail`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail: Option<Color32>,
     /// How message bubbles are shaped. Neither palette files nor the copy
     /// of a palette cached in settings can set it, so custom themes keep
     /// WhatsApp's: only the built-in Messages palettes choose another.
@@ -83,6 +87,70 @@ pub enum BubbleStyle {
 }
 
 impl Palette {
+    /// The default theme, dark: whats-rs's own neutral greys with a teal bubble
+    /// for your messages and one green accent.
+    pub fn whats_rs() -> Self {
+        Self {
+            dark: true,
+            window: Color32::from_rgb(0x16, 0x17, 0x17),
+            panel: Color32::from_rgb(0x16, 0x17, 0x17),
+            surface: Color32::from_rgb(0x24, 0x26, 0x26),
+            surface_hover: Color32::from_rgb(0x2a, 0x2c, 0x2c),
+            surface_active: Color32::from_rgb(0x32, 0x34, 0x34),
+            outline: Color32::from_rgb(0x31, 0x33, 0x33),
+            text: Color32::from_rgb(0xfa, 0xfa, 0xfa),
+            secondary: Color32::from_rgb(0xa9, 0xad, 0xad),
+            dim: Color32::from_rgb(0x9d, 0xa2, 0xa2),
+            accent: Color32::from_rgb(0x21, 0xc0, 0x63),
+            accent_hover: Color32::from_rgb(0x2f, 0xd6, 0x73),
+            on_accent: Color32::from_rgb(0x0a, 0x0a, 0x0a),
+            danger: Color32::from_rgb(0xff, 0x9b, 0x8f),
+            warning: Color32::from_rgb(0xff, 0xd2, 0x79),
+            overlay: Color32::from_rgb(0x1d, 0x1f, 0x1f),
+            shadow: Color32::from_black_alpha(140),
+            chat: Color32::from_rgb(0x0a, 0x0a, 0x0a),
+            bubble_in: Color32::from_rgb(0x24, 0x26, 0x26),
+            bubble_out: Color32::from_rgb(0x0a, 0x3e, 0x3e),
+            link: Color32::from_rgb(0x2c, 0xc3, 0xb5),
+            read: Color32::from_rgb(0x53, 0xa6, 0xfd),
+            focus: None,
+            rail: Some(Color32::from_rgb(0x1d, 0x1f, 0x1f)),
+            bubbles: BubbleStyle::WhatsApp,
+        }
+    }
+
+    /// The default theme, light.
+    pub fn whats_rs_light() -> Self {
+        Self {
+            dark: false,
+            window: Color32::from_rgb(0xf6, 0xf7, 0xf6),
+            panel: Color32::from_rgb(0xff, 0xff, 0xff),
+            surface: Color32::from_rgb(0xf1, 0xf3, 0xf2),
+            surface_hover: Color32::from_rgb(0xec, 0xee, 0xed),
+            surface_active: Color32::from_rgb(0xe4, 0xe8, 0xe6),
+            outline: Color32::from_rgb(0xd9, 0xde, 0xdb),
+            text: Color32::from_rgb(0x0f, 0x16, 0x13),
+            secondary: Color32::from_rgb(0x4d, 0x57, 0x53),
+            dim: Color32::from_rgb(0x59, 0x63, 0x5f),
+            accent: Color32::from_rgb(0x10, 0x73, 0x3f),
+            accent_hover: Color32::from_rgb(0x0b, 0x5c, 0x32),
+            on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
+            danger: Color32::from_rgb(0xa8, 0x26, 0x1a),
+            warning: Color32::from_rgb(0x8a, 0x5a, 0x00),
+            overlay: Color32::from_rgb(0xff, 0xff, 0xff),
+            shadow: Color32::from_black_alpha(LIGHT_SHADOW_ALPHA),
+            chat: Color32::from_rgb(0xf1, 0xf3, 0xf1),
+            bubble_in: Color32::from_rgb(0xff, 0xff, 0xff),
+            bubble_out: Color32::from_rgb(0xd5, 0xf5, 0xdf),
+            link: Color32::from_rgb(0x00, 0x6b, 0x62),
+            read: Color32::from_rgb(0x0b, 0x62, 0xa8),
+            focus: None,
+            rail: Some(Color32::from_rgb(0xf6, 0xf7, 0xf6)),
+            bubbles: BubbleStyle::WhatsApp,
+        }
+    }
+
+    /// WhatsApp's long-standing dark colours.
     pub fn dark() -> Self {
         Self {
             dark: true,
@@ -110,6 +178,7 @@ impl Palette {
             link: Color32::from_rgb(0x53, 0xbd, 0xeb),
             read: Color32::from_rgb(0x53, 0xbd, 0xeb),
             focus: None,
+            rail: None,
             bubbles: BubbleStyle::WhatsApp,
         }
     }
@@ -145,6 +214,7 @@ impl Palette {
             link: Color32::from_rgb(0x64, 0xd2, 0xff),
             read: Color32::from_rgb(0x64, 0xd2, 0xff),
             focus: None,
+            rail: None,
             bubbles: BubbleStyle::Messages,
         }
     }
@@ -178,6 +248,7 @@ impl Palette {
             link: Color32::from_rgb(0x00, 0x66, 0xcc),
             read: Color32::from_rgb(0x00, 0x66, 0xcc),
             focus: None,
+            rail: None,
             bubbles: BubbleStyle::Messages,
         }
     }
@@ -212,6 +283,7 @@ impl Palette {
             // The lighter blue vanished on the green outgoing bubble.
             read: Color32::from_rgb(0x02, 0x7e, 0xb5),
             focus: None,
+            rail: None,
             bubbles: BubbleStyle::WhatsApp,
         }
     }
@@ -254,6 +326,9 @@ impl Palette {
     /// translucent sidebar darkens the same way, with a little more of it
     /// opaque.
     pub fn rail(&self) -> Color32 {
+        if let Some(rail) = self.rail {
+            return rail;
+        }
         let sidebar = self.sidebar();
         let shade = if self.dark {
             DARK_RAIL_SHADE
@@ -459,11 +534,30 @@ impl Palette {
     /// Avatar background derived from the chat hue.
     pub fn avatar(&self, hue: f32) -> Color32 {
         let (saturation, lightness) = if self.dark {
-            (0.38, 0.42)
+            (0.5, 0.18)
         } else {
-            (0.45, 0.62)
+            (0.75, 0.91)
         };
         hsl(hue, saturation, lightness)
+    }
+
+    /// The initials or icon on [`Palette::avatar`].
+    pub fn avatar_ink(&self, hue: f32) -> Color32 {
+        if self.dark {
+            hsl(hue, 0.85, 0.74)
+        } else {
+            hsl(hue, 0.75, 0.28)
+        }
+    }
+
+    /// The colour behind a quote or another inset in a message: the bubble's
+    /// own, sunk a little.
+    pub fn inset(&self, bubble: Color32) -> Color32 {
+        if self.dark {
+            bubble.lerp_to_gamma(Color32::BLACK, 0.2)
+        } else {
+            bubble.lerp_to_gamma(self.text, 0.05)
+        }
     }
 }
 
@@ -499,6 +593,7 @@ impl fastframe_theme::Palette for Palette {
             "link" => self.link = color,
             "read" => self.read = color,
             "focus" => self.focus = Some(color),
+            "rail" => self.rail = Some(color),
             _ => return false,
         }
         true
@@ -629,9 +724,11 @@ fn hsl(hue: f32, saturation: f32, lightness: f32) -> Color32 {
 
 pub const RADIUS: u8 = 8;
 pub const RADIUS_SMALL: u8 = 4;
+/// Corner radius of menus and other floating lists.
+pub const RADIUS_MENU: u8 = 14;
 pub const FOCUS_STROKE_WIDTH: f32 = 1.0;
-pub const ROW_HEIGHT: f32 = 68.0;
-pub const TOP_BAR_HEIGHT: f32 = 60.0;
+pub const ROW_HEIGHT: f32 = 74.0;
+pub const TOP_BAR_HEIGHT: f32 = 64.0;
 
 pub fn regular(size: f32) -> egui::FontId {
     fastframe_fonts::Weight::Regular.font_id(size)
@@ -778,48 +875,92 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     crate::ui::look::install(ctx, palette);
 }
 
-/// Whether the interface is drawn in the bundled Inter instead of the
-/// platform's font (Settings, Appearance, Font).
-static INTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The chosen typeface, as its [`FontChoice`](crate::settings::FontChoice)
+/// number.
+static FONT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(crate::settings::FontChoice::Roboto as u8);
 
 /// Chooses the interface's typeface and installs it. Call it before
 /// [`install`] with the saved choice, and again when the choice changes.
 pub fn set_font(ctx: &egui::Context, font: crate::settings::FontChoice) {
-    let inter = font == crate::settings::FontChoice::Inter;
-    if INTER.swap(inter, std::sync::atomic::Ordering::AcqRel) != inter {
+    let font = font as u8;
+    if FONT.swap(font, std::sync::atomic::Ordering::AcqRel) != font {
         install_fonts(ctx);
     }
+}
+
+/// Whether `font` is the chosen typeface.
+fn font_chosen(font: crate::settings::FontChoice) -> bool {
+    FONT.load(std::sync::atomic::Ordering::Acquire) == font as u8
 }
 
 /// Whether Inter is the chosen typeface.
 #[cfg(test)]
 pub fn inter_chosen() -> bool {
-    INTER.load(std::sync::atomic::Ordering::Acquire)
+    font_chosen(crate::settings::FontChoice::Inter)
 }
 
 /// The typeface the interface is asked to draw with: the setting's, and
 /// always Inter in tests, so layouts do not depend on the machine.
 fn primary_font() -> fastframe_fonts::Primary {
-    if cfg!(test) || INTER.load(std::sync::atomic::Ordering::Acquire) {
+    if cfg!(test) || !font_chosen(crate::settings::FontChoice::System) {
         fastframe_fonts::Primary::Inter
     } else {
         fastframe_fonts::Primary::System
     }
 }
 
-/// The chosen interface font at four weights (the platform's, or Inter
-/// where there is none), egui's own fonts behind it, and installed fonts
-/// for the scripts it lacks, hinted as the desktop asks. Inter also draws
-/// the [`tabular`] timers.
+/// The chosen interface font at four weights (Roboto, the platform's, or
+/// Inter), egui's own fonts behind it, and installed fonts for the scripts
+/// it lacks, hinted as the desktop asks. Inter also draws the [`tabular`]
+/// timers.
 fn install_fonts(ctx: &egui::Context) {
     let primary = primary_font();
     let mut fonts = fastframe_fonts::FontSetup::default()
         .primary(primary)
         .definitions();
     add_tabular(&mut fonts);
+    if !cfg!(test) && font_chosen(crate::settings::FontChoice::Roboto) {
+        add_roboto(&mut fonts);
+    }
     text_rendering().apply_to(&mut fonts);
     ctx.set_fonts(fonts);
     crate::markup::fonts_changed(ctx);
+}
+
+/// Puts Roboto in front of every interface weight, with that weight's own
+/// family behind it for the characters Roboto lacks. Headings use Medium,
+/// as whats-rs's design does; only bold text is bold.
+fn add_roboto(fonts: &mut egui::FontDefinitions) {
+    use fastframe_fonts::Weight;
+    const REGULAR: &[u8] = include_bytes!("../../crates/dak/assets/fonts/Roboto-Regular.ttf");
+    const MEDIUM: &[u8] = include_bytes!("../../crates/dak/assets/fonts/Roboto-Medium.ttf");
+    const BOLD: &[u8] = include_bytes!("../../crates/dak/assets/fonts/Roboto-Bold.ttf");
+    for weight in Weight::ALL {
+        let (name, bytes) = match weight {
+            Weight::Regular => ("whats-rs-roboto-regular", REGULAR),
+            Weight::Medium | Weight::SemiBold => ("whats-rs-roboto-medium", MEDIUM),
+            Weight::Bold => ("whats-rs-roboto-bold", BOLD),
+        };
+        fonts.font_data.insert(
+            name.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+                // The bold file has deeper line metrics than the others:
+                // without this, bold words sit above the rest of their line.
+                y_offset_factor: if weight == Weight::Bold {
+                    55.0 / 2048.0
+                } else {
+                    0.0
+                },
+                ..Default::default()
+            })),
+        );
+        fonts
+            .families
+            .entry(weight.family())
+            .or_default()
+            .insert(0, name.to_owned());
+    }
 }
 
 /// Registers Inter at each weight as the [`tabular`] families, each falling
@@ -896,14 +1037,14 @@ pub fn apply_text_rendering_change(ctx: &egui::Context) -> bool {
 }
 
 fastframe_icons::icons! {
-    /// Every icon the interface draws. Icons Spotifast ships too come from
-    /// fastframe-icons (`lucide`); the rest are whats-rs's own files.
+    /// Every icon the interface draws: Google's Material Symbols, each under
+    /// the name whats-rs knows it by (`assets/icons/README.md`).
     pub enum Icon {
         prefix: "whats-rs-icon-",
         directory: "../assets/icons/",
         Archive => "archive",
         ArrowDown => "arrow-down",
-        ArrowLeft => lucide "arrow-left",
+        ArrowLeft => "arrow-left",
         ArrowRight => "arrow-right",
         ArrowUpRight => "arrow-up-right",
         Ban => "ban",
@@ -911,31 +1052,31 @@ fastframe_icons::icons! {
         BellOff => "bell-off",
         Calendar => "calendar",
         Camera => "camera",
-        Check => lucide "check",
+        Check => "check",
         CheckCheck => "check-check",
-        ChevronDown => lucide "chevron-down",
-        ChevronLeft => lucide "chevron-left",
-        ChevronRight => lucide "chevron-right",
-        ChevronUp => lucide "chevron-up",
+        ChevronDown => "chevron-down",
+        ChevronLeft => "chevron-left",
+        ChevronRight => "chevron-right",
+        ChevronUp => "chevron-up",
         ListChecks => "list-checks",
-        CircleAlert => lucide "circle-alert",
-        CircleCheck => lucide "circle-check",
+        CircleAlert => "circle-alert",
+        CircleCheck => "circle-check",
         CircleDashed => "circle-dashed",
-        CircleX => lucide "circle-x",
-        Clock => lucide "clock",
+        CircleX => "circle-x",
+        Clock => "clock",
         Contact => "contact",
-        Copy => lucide "copy",
+        Copy => "copy",
         Crop => "crop",
         Download => "download",
         Timer => "timer",
-        Ellipsis => lucide "ellipsis",
+        Ellipsis => "ellipsis",
         Eraser => "eraser",
-        ExternalLink => lucide "external-link",
-        Eye => lucide "eye",
-        EyeOff => lucide "eye-off",
+        ExternalLink => "external-link",
+        Eye => "eye",
+        EyeOff => "eye-off",
         FileText => "file-text",
         Forward => "forward",
-        /// Lucide's `reply-all`, mirrored: the action, told apart from Reply.
+        /// Forwarding as an action, beside a message or over a selection.
         ForwardAll => "forward-all",
         Gif => "gif",
         Grid => "grid-3x3",
@@ -943,70 +1084,70 @@ fastframe_icons::icons! {
         Highlighter => "highlighter",
         Image => "image",
         Inbox => "inbox",
-        Info => lucide "info",
+        Info => "info",
         Keyboard => "keyboard",
         Link => "link",
-        Lock => lucide "lock",
+        Lock => "lock",
         LockOpen => "lock-open",
-        LogOut => lucide "log-out",
+        LogOut => "log-out",
         MapPin => "map-pin",
-        Maximize => lucide "maximize-2",
+        Maximize => "maximize-2",
         MessageCircle => "message-circle",
-        Mic => lucide "mic",
+        Mic => "mic",
         MicOff => "mic-off",
-        Minimize => lucide "minimize-2",
-        Minus => lucide "minus",
-        Monitor => lucide "monitor",
-        Moon => lucide "moon",
+        Minimize => "minimize-2",
+        Minus => "minus",
+        Monitor => "monitor",
+        Moon => "moon",
         Music => "music",
-        PanelLeft => lucide "panel-left",
+        PanelLeft => "panel-left",
         Paperclip => "paperclip",
-        Pause => lucide "pause",
-        Pencil => lucide "pencil",
+        Pause => "pause",
+        Pencil => "pencil",
         Phone => "phone",
         PhoneIncoming => "phone-incoming",
         PhoneMissed => "phone-missed",
         PhoneOff => "phone-off",
         PhoneOutgoing => "phone-outgoing",
         PhonePlus => "phone-plus",
-        Pin => lucide "pin",
-        PinOff => lucide "pin-off",
-        Play => lucide "play",
-        Plus => lucide "plus",
+        Pin => "pin",
+        PinOff => "pin-off",
+        Play => "play",
+        Plus => "plus",
         QrCode => "qr-code",
         Redo => "redo-2",
-        Refresh => lucide "refresh-cw",
+        Refresh => "refresh-cw",
         RotateLeft => "rotate-ccw",
         RotateRight => "rotate-cw",
         Reply => "reply",
-        Search => lucide "search",
+        Search => "search",
         Send => "send",
-        Settings => lucide "settings",
+        Settings => "settings",
         Shield => "shield",
         ShieldOff => "shield-off",
-        Smartphone => lucide "smartphone",
+        Smartphone => "smartphone",
         Smile => "smile",
-        Square => lucide "square",
-        SquarePen => lucide "square-pen",
+        Square => "square",
+        SquarePen => "square-pen",
         Star => "star",
         StarFill => "star-fill",
         StarOff => "star-off",
         Sticker => "sticker",
-        Sun => lucide "sun",
+        Sun => "sun",
         Tag => "tag",
-        Trash => lucide "trash-2",
+        Trash => "trash-2",
         Undo => "undo-2",
-        User => lucide "user",
+        User => "user",
         UserMinus => "user-minus",
         UserPlus => "user-plus",
-        Users => lucide "users",
+        Users => "users",
         Video => "video",
         VideoOff => "video-off",
         ViewOnce => "view-once",
-        Volume2 => lucide "volume-2",
-        VolumeX => lucide "volume-x",
+        Volume2 => "volume-2",
+        VolumeX => "volume-x",
         WifiOff => "wifi-off",
-        X => lucide "x",
+        X => "x",
     }
 }
 
@@ -1510,6 +1651,33 @@ pub fn drawn_titlebar(ctx: &egui::Context) -> bool {
     fastframe_titlebar::enabled()
 }
 
+/// Height of the bar whats-rs draws across the top of its window on Windows,
+/// above every header: the logo, room to drag the window by, and the window's
+/// buttons, on the colours of the columns under it. Elsewhere the buttons
+/// whats-rs draws share the headers' row.
+pub const WINDOW_BAR_HEIGHT: f32 = 32.0;
+/// How wide each of the bar's window buttons is, as Windows' own are.
+pub const WINDOW_BUTTON: f32 = 46.0;
+
+/// The height [`WINDOW_BAR_HEIGHT`] takes now: none without the custom title
+/// bar, in full screen, or on another platform.
+pub fn window_bar(ctx: &egui::Context) -> f32 {
+    #[cfg(test)]
+    if let Some(preview) = ctx.data(|data| data.get_temp::<bool>(window_bar_preview_id())) {
+        return if preview { WINDOW_BAR_HEIGHT } else { 0.0 };
+    }
+    if cfg!(windows) && fastframe_titlebar::visible(ctx) {
+        WINDOW_BAR_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn window_bar_preview_id() -> egui::Id {
+    egui::Id::unique("window-bar-preview")
+}
+
 /// Whether the headers run to the window's top edge and share it with the
 /// window's buttons: macOS's hidden title bar, or the one whats-rs draws.
 /// Status banners then go under the open chat's header, not across the top.
@@ -1524,6 +1692,13 @@ pub fn chrome_in_headers(ctx: &egui::Context) -> bool {
 /// the chat list moves to the right, so the open chat or page reaches the
 /// lights' corner and makes room for them as for caption buttons.
 pub fn caption_footprint(ctx: &egui::Context) -> fastframe_titlebar::Footprint {
+    if window_bar(ctx) > 0.0 {
+        return fastframe_titlebar::Footprint {
+            left: 0.0,
+            right: 3.0 * WINDOW_BUTTON,
+            height: WINDOW_BAR_HEIGHT,
+        };
+    }
     #[cfg(any(test, feature = "demo"))]
     if let Some(preview) =
         ctx.data(|data| data.get_temp::<fastframe_titlebar::Footprint>(titlebar_preview_id()))

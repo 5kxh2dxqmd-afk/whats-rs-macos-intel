@@ -43,6 +43,11 @@ pub(crate) fn area_id() -> egui::Id {
     egui::Id::unique("picker")
 }
 
+/// Whether `id` is a picker's floating panel, which opens as menus do.
+pub(super) fn is_area(id: egui::Id) -> bool {
+    id == area_id() || id == reaction_area_id()
+}
+
 /// The reaction picker's `Area`, the layer it is drawn on.
 pub(crate) fn reaction_area_id() -> egui::Id {
     egui::Id::unique("reaction-picker")

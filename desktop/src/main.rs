@@ -535,6 +535,8 @@ fn run() -> eframe::Result<()> {
                         #[cfg(all(unix, not(target_os = "macos")))]
                         links,
                         stalls: Default::default(),
+                        #[cfg(windows)]
+                        touchpad: Default::default(),
                         transparent,
                         update_receipt: receipt,
                         #[cfg(target_os = "windows")]
@@ -760,6 +762,8 @@ struct Shell {
     links: whats_rs::opener::Links,
     /// Logs an update that froze the window for a moment.
     stalls: fastframe_shell::StallWatch,
+    #[cfg(windows)]
+    touchpad: whats_rs::touchpad::Touchpad,
     /// Whether this window was made transparent, for the Messages theme.
     transparent: bool,
     /// Proof for the update helper that the relaunched app drew its first
@@ -854,6 +858,8 @@ impl eframe::App for Shell {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _input: &mut egui::RawInput) {
         #[cfg(windows)]
         windows_input::restore_at(_input);
+        #[cfg(windows)]
+        self.touchpad.apply(_input);
 
         #[cfg(feature = "demo")]
         self.demo_input(_ctx, _input);

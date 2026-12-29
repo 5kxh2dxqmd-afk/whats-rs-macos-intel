@@ -46,7 +46,9 @@ it.
 | ZapFast sources (partial upstream import) | `desktop/` | MIT, Copyright (c) 2026 Carmine Paolino | [`desktop/LICENSE`](desktop/LICENSE) |
 | Notification sounds (`receive.wav`, `alert.wav`) and generator (`generate.py`) | `desktop/assets/sounds/` | MIT, Copyright (c) 2026 Parth Khandelwal — original whats-rs effects, not upstream ZapFast or Pidgin | [`LICENSE`](LICENSE) (root MIT) and [`desktop/assets/sounds/README.md`](desktop/assets/sounds/README.md) |
 | Unicode CLDR 49 emoji keywords (`keywords-en.tsv`) | `desktop/assets/emoji/` | Unicode License, version 3 | [`desktop/THIRD-PARTY-NOTICES.md`](desktop/THIRD-PARTY-NOTICES.md) (full text) |
-| Lucide icons and Feather-derived icons | `desktop/assets/icons/` | ISC (Lucide) and MIT (Feather-derived icons) | [`desktop/assets/icons/LICENSE.txt`](desktop/assets/icons/LICENSE.txt) |
+| Material Symbols, Copyright Google LLC | `desktop/assets/icons/` (which symbol each file is: [`README.md`](desktop/assets/icons/README.md)) | Apache License 2.0 | [`desktop/assets/icons/APACHE-2.0.txt`](desktop/assets/icons/APACHE-2.0.txt) |
+| Lucide icons and Feather-derived icons, in the chat wallpaper (`wallpaper.svg`) | `desktop/assets/` | ISC (Lucide) and MIT (Feather-derived icons) | [`desktop/assets/icons/LICENSE.txt`](desktop/assets/icons/LICENSE.txt) |
+| Roboto (Regular, Medium and Bold) | `crates/dak/assets/fonts/`, compiled into the desktop app too | SIL Open Font License 1.1 | [`crates/dak/assets/fonts/OFL.txt`](crates/dak/assets/fonts/OFL.txt) |
 | Inter license notice | `desktop/assets/fonts/Inter-LICENSE.txt` | SIL Open Font License 1.1 | [`desktop/assets/fonts/Inter-LICENSE.txt`](desktop/assets/fonts/Inter-LICENSE.txt) |
 | Noto Color Emoji (`NotoColorEmoji.ttf`) | `desktop/assets/fonts/` | SIL Open Font License 1.1 | [`desktop/assets/fonts/NotoColorEmoji-LICENSE.txt`](desktop/assets/fonts/NotoColorEmoji-LICENSE.txt) |
 | Demo media and fixtures | `desktop/assets/demo/` | CC0 1.0 / public domain; Spotifast logo MIT | [`desktop/assets/demo/SOURCES.md`](desktop/assets/demo/SOURCES.md) (per-file sources and changes) |

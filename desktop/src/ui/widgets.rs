@@ -462,11 +462,12 @@ pub fn paint_avatar(
         }
     }
     if !painted {
-        let fill = palette.avatar(crate::util::hue(id));
+        let hue = crate::util::hue(id);
+        let (fill, ink) = (palette.avatar(hue), palette.avatar_ink(hue));
         ui.painter().circle_filled(rect.center(), size / 2.0, fill);
         match placeholder(name, id) {
             Placeholder::Icon(icon) => {
-                theme::paint_icon(ui, icon, rect, size * 0.5, Color32::WHITE);
+                theme::paint_icon(ui, icon, rect, size * 0.5, ink);
             }
             Placeholder::Initials(initials) => {
                 ui.painter().bidi_text(
@@ -474,7 +475,7 @@ pub fn paint_avatar(
                     egui::Align2::CENTER_CENTER,
                     initials,
                     theme::semibold(size * 0.38),
-                    Color32::WHITE,
+                    ink,
                 );
             }
         }
@@ -735,15 +736,22 @@ pub fn menu_width(ui: &Ui, labels: &[&str], icons: bool) -> f32 {
         .iter()
         .map(|label| {
             ui.painter()
-                .bidi_layout_no_wrap(label.to_string(), theme::regular(13.5), Color32::WHITE)
+                .bidi_layout_no_wrap(
+                    label.to_string(),
+                    theme::regular(super::look::MENU_TEXT),
+                    Color32::WHITE,
+                )
                 .size()
                 .x
         })
         .fold(0.0, f32::max);
     // Text padding, then `menu_frame`'s margin and its 1-point stroke on each
     // side: without the stroke the widest label lost its last letters.
-    widest + if icons { 26.0 } else { 0.0 } + 20.0 + MENU_FRAME_EXTRA
+    widest + if icons { MENU_ICON_ROOM } else { 0.0 } + 20.0 + MENU_FRAME_EXTRA
 }
+
+/// A menu row's icon and the gap after it.
+const MENU_ICON_ROOM: f32 = super::look::MENU_ICON + 12.0;
 
 /// What `menu_frame` adds to a menu's width: its 6-point margin and its
 /// 1-point stroke, on each side.
@@ -776,7 +784,7 @@ pub fn submenu<R>(
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<egui::InnerResponse<R>> {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, super::look::MENU_ROW), Sense::click());
     theme::reveal_focus(&response);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     note_menu_row(ui, response.id, label);
@@ -791,11 +799,14 @@ pub fn submenu<R>(
         }
         if response.hovered() || open {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
+                .rect_filled(rect, CornerRadius::same(8), palette.surface_hover);
         }
         let icon_rect =
-            Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
-        icon.image(palette.secondary, 16.0).paint_at(ui, icon_rect);
+            Rect::from_center_size(
+                pos2(rect.left() + 10.0 + super::look::MENU_ICON / 2.0, rect.center().y),
+                Vec2::splat(super::look::MENU_ICON),
+            );
+        icon.image(palette.secondary, super::look::MENU_ICON).paint_at(ui, icon_rect);
         let chevron = Rect::from_center_size(
             pos2(rect.right() - 16.0, rect.center().y),
             Vec2::splat(14.0),
@@ -803,10 +814,10 @@ pub fn submenu<R>(
         super::mirror::icon(Icon::ChevronRight, rtl)
             .image(palette.secondary, 14.0)
             .paint_at(ui, chevron);
-        let x = rect.left() + 36.0;
+        let x = rect.left() + 10.0 + MENU_ICON_ROOM;
         let mut job = egui::text::LayoutJob::simple_singleline(
             label.to_string(),
-            theme::regular(13.5),
+            theme::regular(super::look::MENU_TEXT),
             palette.text,
         );
         job.wrap = egui::text::TextWrapping {
@@ -906,7 +917,7 @@ pub fn menu_item_focusable(
     // A disabled row still takes the click, so it does not reach a widget
     // under the menu; `Sense::CLICK` is not focusable, so Tab skips it.
     let (rect, response) = ui.allocate_exact_size(
-        vec2(width, 28.0),
+        vec2(width, super::look::MENU_ROW),
         if focusable {
             Sense::click()
         } else {
@@ -927,13 +938,16 @@ pub fn menu_item_focusable(
         }
         if response.hovered() && enabled {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
+                .rect_filled(rect, CornerRadius::same(8), palette.surface_hover);
         }
         let color = if enabled { palette.text } else { palette.dim };
         let mut x = rect.left() + 10.0;
         if let Some(icon) = icon {
             let icon_rect =
-                Rect::from_center_size(pos2(x + 8.0, rect.center().y), Vec2::splat(16.0));
+                Rect::from_center_size(
+                pos2(x + super::look::MENU_ICON / 2.0, rect.center().y),
+                Vec2::splat(super::look::MENU_ICON),
+            );
             super::mirror::icon(icon, rtl)
                 .image(
                     if enabled {
@@ -941,14 +955,14 @@ pub fn menu_item_focusable(
                     } else {
                         palette.dim
                     },
-                    16.0,
+                    super::look::MENU_ICON,
                 )
                 .paint_at(ui, icon_rect);
-            x += 26.0;
+            x += MENU_ICON_ROOM;
         }
         let mut job = egui::text::LayoutJob::simple_singleline(
             label.to_string(),
-            theme::regular(13.5),
+            theme::regular(super::look::MENU_TEXT),
             color,
         );
         job.wrap = egui::text::TextWrapping {
@@ -1183,7 +1197,7 @@ pub fn menu_frame(palette: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MENU))
         .inner_margin(egui::Margin::same(6))
         .shadow(palette.float_shadow())
 }
@@ -1244,7 +1258,23 @@ pub fn search_field(
     hint: &str,
     width: f32,
 ) -> egui::Response {
-    let height = 34.0;
+    search_field_inset(ui, locale, palette, id, text, hint, width, 10.0)
+}
+
+/// [`search_field`] whose magnifier starts `inset` points in, to stand on the
+/// edge of the text below it.
+#[expect(clippy::too_many_arguments)]
+pub fn search_field_inset(
+    ui: &mut Ui,
+    locale: crate::i18n::Locale,
+    palette: &Palette,
+    id: egui::Id,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    inset: f32,
+) -> egui::Response {
+    let height = 38.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let has_focus = ui.memory(|memory| memory.has_focus(id));
     // Over a vibrant window's material, a tint that lets it show through.
@@ -1272,7 +1302,7 @@ pub fn search_field(
             rect.right() - inset
         }
     };
-    let icon_rect = Rect::from_center_size(pos2(start_x(18.0), rect.center().y), Vec2::splat(16.0));
+    let icon_rect = Rect::from_center_size(pos2(start_x(inset + 8.0), rect.center().y), Vec2::splat(16.0));
     Icon::Search
         .image(palette.secondary, 16.0)
         .paint_at(ui, icon_rect);
@@ -1288,8 +1318,8 @@ pub fn search_field(
     let middle = paint::cap_middle(ui.ctx(), &probe);
     let top = fastframe_text::snap_to_pixels(rect.center().y - middle, ui.ctx().pixels_per_point());
     let field_rect = Rect::from_min_max(
-        pos2(start_x(34.0).min(end_x(30.0)), top),
-        pos2(start_x(34.0).max(end_x(30.0)), top + line_height),
+        pos2(start_x(inset + 24.0).min(end_x(30.0)), top),
+        pos2(start_x(inset + 24.0).max(end_x(30.0)), top + line_height),
     );
     // The editor is one line tall now; the rest of the pill still focuses
     // it, as it did when the editor filled the pill. Registered first, so
@@ -1469,9 +1499,46 @@ pub fn setting_row(
     description: &str,
     control: impl FnOnce(&mut Ui),
 ) {
+    // Every control starts on one edge, a column's width from the end.
+    setting_columns(ui, palette, label, description, |ui| {
+        let layout = super::mirror::from_start(ui, Align::Center).with_main_wrap(true);
+        ui.with_layout(layout, control);
+    });
+}
+
+/// [`setting_row`] for a switch, which stands at the row's end, where the
+/// other rows' controls end.
+pub fn setting_switch(
+    ui: &mut Ui,
+    palette: &Palette,
+    label: &str,
+    description: &str,
+    control: impl FnOnce(&mut Ui),
+) {
+    setting_columns(ui, palette, label, description, |ui| {
+        ui.with_layout(super::mirror::from_end(ui, Align::Center), control);
+    });
+}
+
+/// Width of the settings' column of controls, and the space before it.
+pub const SETTING_CONTROL: f32 = 240.0;
+const SETTING_GAP: f32 = 20.0;
+/// From a settings control's edge to the words in it, the same for menus,
+/// fields and buttons.
+pub const SETTING_TEXT_INSET: f32 = 12.0;
+
+fn setting_columns(
+    ui: &mut Ui,
+    palette: &Palette,
+    label: &str,
+    description: &str,
+    control: impl FnOnce(&mut Ui),
+) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SETTING_GAP;
+        let words = (ui.available_width() - SETTING_CONTROL - SETTING_GAP).max(120.0);
         super::mirror::vertical(ui, |ui| {
-            ui.set_width((ui.available_width() - 260.0).max(120.0));
+            ui.set_width(words);
             rich_text(ui, label, theme::medium(14.0), palette.text);
             if !description.is_empty() {
                 let description = line(
@@ -1488,9 +1555,10 @@ pub fn setting_row(
                 }
             }
         });
-        ui.with_layout(super::mirror::from_end(ui, Align::Center), control);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        control(ui);
     });
-    ui.add_space(10.0);
+    ui.add_space(14.0);
 }
 
 pub fn paint_vertical_gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {
@@ -1515,8 +1583,7 @@ pub fn row_card(row: Rect) -> Rect {
     row.shrink2(vec2(8.0, 2.0))
 }
 
-/// The card `row_highlight` paints, over `card` itself: the rail's lit and
-/// hovered plates look as the selected and hovered chat rows do.
+/// The card `row_highlight` paints, over `card` itself.
 pub fn highlight_card(ui: &Ui, palette: &Palette, card: Rect, color: Color32) {
     let radius = CornerRadius::same(theme::RADIUS + 2);
     // Over a vibrant window's material, a flat tint: the selected row
@@ -1531,12 +1598,21 @@ pub fn highlight_card(ui: &Ui, palette: &Palette, card: Rect, color: Color32) {
             .rect_filled(card, radius, palette.tint(strength));
         return;
     }
-    // Raised like a message bubble, only more gently: the list sits on a
-    // flat panel, and a hovered row should not jump out.
-    let mut shadow = palette.bubble_shadow();
-    shadow.color = shadow.color.gamma_multiply(0.6);
-    let edge = palette.raised_edge(color);
-    paint::raised_rect(ui.painter(), card, radius, color, shadow, edge);
+    // Flat: the list is a plain panel, and only the colour marks the row.
+    ui.painter().rect_filled(card, radius, color);
+}
+
+/// The rail's lit and hovered plates: [`highlight_card`]'s colours on a disc.
+pub fn highlight_plate(ui: &Ui, palette: &Palette, plate: Rect, color: Color32) {
+    let fill = if !palette.vibrant() {
+        color
+    } else if color == palette.surface_active {
+        palette.tint(theme::TINT_SELECTED)
+    } else {
+        palette.tint(theme::TINT_HOVER)
+    };
+    ui.painter()
+        .circle_filled(plate.center(), plate.width() / 2.0, fill);
 }
 
 /// A round check box for a picking list, as WhatsApp draws one: an outlined
@@ -1814,7 +1890,7 @@ pub use fastframe_ui::paint::Side;
 pub const BUBBLE_RADIUS: u8 = 10;
 /// How far a bubble's tail reaches out from its side, and down from its top.
 pub const TAIL_WIDTH: f32 = 8.0;
-const TAIL_HEIGHT: f32 = 11.0;
+const TAIL_HEIGHT: f32 = 12.0;
 
 /// The corners of a message bubble: the one its tail leaves is square.
 pub fn bubble_corners(tail: Option<Side>) -> CornerRadius {
@@ -1871,10 +1947,14 @@ pub fn bubble_shape(
         };
         let top = rect.top();
         let reach = TAIL_HEIGHT * (TAIL_WIDTH + into.abs()) / TAIL_WIDTH;
+        // Its tip is rounded, not a needle.
         let mut points = vec![
             pos2(edge + into, top),
             pos2(edge + into, top + reach),
-            pos2(edge + out, top),
+            pos2(edge + out * 0.95, top + 2.1),
+            pos2(edge + out, top + 1.1),
+            pos2(edge + out * 0.93, top + 0.3),
+            pos2(edge + out * 0.8, top),
         ];
         // Clockwise winding either way.
         if side == Side::Right {
@@ -2066,14 +2146,14 @@ fn dotted_chip(
         palette.secondary
     };
     let painter = ui.painter();
-    let text = painter.bidi_layout_no_wrap(label.to_owned(), theme::medium(12.5), color);
+    let text = painter.bidi_layout_no_wrap(label.to_owned(), theme::medium(13.0), color);
     let number = (count > 0)
         .then(|| painter.bidi_layout_no_wrap(count.to_string(), theme::regular(11.5), color));
     let gap = 5.0;
     let dot_width = if dot.is_some() { 8.0 + gap } else { 0.0 };
     let width =
         dot_width + text.size().x + number.as_ref().map_or(0.0, |number| gap + number.size().x);
-    let (rect, response) = ui.allocate_exact_size(vec2(width + 18.0, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width + 24.0, 30.0), Sense::click());
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
     if ui.is_rect_visible(rect) {
@@ -2102,11 +2182,11 @@ fn dotted_chip(
         }
         if let Some(dot) = dot {
             ui.painter()
-                .circle_filled(pos2(rect.left() + 13.0, rect.center().y), 4.0, dot);
+                .circle_filled(pos2(rect.left() + 16.0, rect.center().y), 4.0, dot);
         }
         let mut pos = pos2(
-            rect.left() + 9.0 + dot_width,
-            optical_top(&text, rect.center().y, 12.5),
+            rect.left() + 12.0 + dot_width,
+            optical_top(&text, rect.center().y, 13.0),
         );
         let advance = text.size().x + gap;
         ui.painter().galley(pos, text, color);
@@ -2872,7 +2952,12 @@ mod tests {
                 .into_iter()
                 .flat_map(|path| path.points.iter())
                 .find(|point| !rect.contains(**point));
-            assert_eq!(tip.copied(), Some(pos2(outside, rect.top())));
+            // Its point is rounded, so it stops just short of the corner.
+            let tip = *tip.expect("a tail reaches out of the bubble");
+            assert!(
+                (tip.x - outside).abs() < 2.0 && (0.0..3.0).contains(&(tip.y - rect.top())),
+                "{side:?}: {tip:?}"
+            );
         }
         // Later messages of a run draw no tail.
         let egui::Shape::Vec(shapes) =
@@ -2910,7 +2995,7 @@ mod tests {
     }
 
     /// The fingerprint [`whatsapp_bubbles_are_unchanged`] recorded.
-    const WHATSAPP_BUBBLES: u64 = 0x179b_3424_7615_2b9a;
+    const WHATSAPP_BUBBLES: u64 = 0x3503_4d2a_3806_0488;
 
     /// Every shape-checking test below draws into this view.
     const SCREEN: egui::Rangef = egui::Rangef {

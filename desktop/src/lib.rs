@@ -1,6 +1,8 @@
 //! Desktop internals exposed for diagnostics and tests.
 
 /// The name displayed by the preview, independent of the Cargo package.
+/// The name the interface shows over the chat list.
+pub const BRAND: &str = "whats-rs";
 pub const APP_NAME: &str = "whats-rs Preview";
 pub const SOURCE_URL: &str = "https://github.com/parthkhxndelwal/whats-rs";
 
@@ -66,6 +68,7 @@ pub mod target;
 pub mod theme;
 pub mod timestretch;
 pub mod tls;
+pub mod touchpad;
 pub mod transcript;
 pub mod transport;
 pub mod ui;

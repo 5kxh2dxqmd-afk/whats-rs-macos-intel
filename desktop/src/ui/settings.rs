@@ -123,6 +123,8 @@ type Draw = Box<dyn FnOnce(&mut egui::Ui, &mut App)>;
 enum Control {
     /// The control beside a titled row.
     Row(Draw),
+    /// A switch that is more than a stored setting.
+    Switch(Draw),
     /// A switch bound to a setting.
     Toggle(fn(&mut Settings) -> &mut bool),
     /// A switch bound to the active WhatsApp account.
@@ -157,6 +159,20 @@ impl Section {
             keywords: Vec::new(),
         };
         self.entries.push((row, Control::Row(Box::new(control))));
+    }
+
+    fn switch(
+        &mut self,
+        title: impl Into<Text>,
+        description: impl Into<Text>,
+        control: impl FnOnce(&mut egui::Ui, &mut App) + 'static,
+    ) {
+        let row = Row {
+            title: title.into(),
+            description: description.into(),
+            keywords: Vec::new(),
+        };
+        self.entries.push((row, Control::Switch(Box::new(control))));
     }
 
     fn toggle(
@@ -216,6 +232,13 @@ impl Section {
             for (row, control) in entries {
                 match control {
                     Control::Row(control) => widgets::setting_row(
+                        ui,
+                        &palette,
+                        &row.title.shown,
+                        &row.description.shown,
+                        |ui| control(ui, app),
+                    ),
+                    Control::Switch(control) => widgets::setting_switch(
                         ui,
                         &palette,
                         &row.title.shown,
@@ -282,10 +305,42 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.set_width(width);
                     ui.add_space(room.top);
                     ui.horizontal(|ui| {
-                        ui.add_space(if rtl { room.right } else { room.left });
-                        if theme::icon_button(
+                        // Back hangs in the page's margin, so the title
+                        // starts where all the text below it does.
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        const BACK: f32 = 20.0 + theme::ICON_BUTTON_PAD;
+                        const BACK_GAP: f32 = 6.0;
+                        let taken = if rtl { room.right } else { room.left };
+                        ui.add_space(if taken > 0.0 {
+                            // Beside the window's own buttons, Back starts
+                            // after them.
+                            taken + BACK + BACK_GAP
+                        } else {
+                            TEXT_EDGE
+                        });
+                        let title = theme::text(
                             ui,
-                            super::mirror::icon(Icon::ArrowLeft, super::mirror::rtl(ui.ctx())),
+                            crate::i18n::gettext(locale, "Settings"),
+                            theme::bold(24.0),
+                            palette.text,
+                        )
+                        .rect;
+                        let middle = BACK_GAP + BACK / 2.0;
+                        let back = Rect::from_center_size(
+                            pos2(
+                                if rtl {
+                                    title.right() + middle
+                                } else {
+                                    title.left() - middle
+                                },
+                                title.center().y,
+                            ),
+                            Vec2::splat(BACK),
+                        );
+                        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(back));
+                        if theme::icon_button(
+                            &mut ui,
+                            super::mirror::icon(Icon::ArrowLeft, rtl),
                             20.0,
                             palette.secondary,
                             palette.text,
@@ -295,12 +350,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         {
                             app.actions.push(Action::Open(Page::Chats));
                         }
-                        theme::text(
-                            ui,
-                            crate::i18n::gettext(locale, "Settings"),
-                            theme::bold(24.0),
-                            palette.text,
-                        );
                     });
                     ui.add_space(14.0);
                     search(app, ui);
@@ -328,6 +377,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
 /// Widest the settings column grows.
 const COLUMN_WIDTH: f32 = 640.0;
+/// Where the page's text starts, in from the column's edge: the title, the
+/// search, the headings and every row's words stand on this one line. A
+/// card's padding and its outline.
+const TEXT_EDGE: f32 = 21.0;
 /// Least space beside the settings column.
 const SIDE_MARGIN: f32 = 32.0;
 /// Space above and below the settings column.
@@ -345,7 +398,7 @@ pub fn column_id() -> egui::Id {
 fn search(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let mut text = app.settings_search.clone();
-    let response = widgets::search_field(
+    let response = widgets::search_field_inset(
         ui,
         app.locale,
         &palette,
@@ -353,6 +406,7 @@ fn search(app: &mut App, ui: &mut egui::Ui) {
         &mut text,
         &crate::i18n::gettext(app.locale, "Search settings"),
         ui.available_width(),
+        TEXT_EDGE,
     );
     if text != app.settings_search {
         app.actions.push(Action::SearchSettings(text));
@@ -490,24 +544,6 @@ fn sections(app: &App) -> Vec<Section> {
         move |ui, app| {
             if theme::icon_button(
                 ui,
-                Icon::Plus,
-                16.0,
-                palette.secondary,
-                palette.text,
-                &crate::i18n::gettext(app.locale, "Larger"),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::ZoomBy(0.1));
-            }
-            theme::text(
-                ui,
-                format!("{:.0}%", app.settings.zoom * 100.0),
-                theme::medium(13.5),
-                palette.text,
-            );
-            if theme::icon_button(
-                ui,
                 Icon::Minus,
                 16.0,
                 palette.secondary,
@@ -518,12 +554,30 @@ fn sections(app: &App) -> Vec<Section> {
             {
                 app.actions.push(Action::ZoomBy(-0.1));
             }
+            theme::text(
+                ui,
+                format!("{:.0}%", app.settings.zoom * 100.0),
+                theme::medium(13.5),
+                palette.text,
+            );
+            if theme::icon_button(
+                ui,
+                Icon::Plus,
+                16.0,
+                palette.secondary,
+                palette.text,
+                &crate::i18n::gettext(app.locale, "Larger"),
+            )
+            .clicked()
+            {
+                app.actions.push(Action::ZoomBy(0.1));
+            }
         },
     );
     appearance.row(translated(locale, "Language"), "", language_picker);
     // macOS keeps its own traffic lights over whats-rs's headers.
     if cfg!(any(windows, target_os = "linux")) {
-        appearance.row(
+        appearance.switch(
             translated(locale, "Custom title bar"),
             translated(
                 locale,
@@ -563,7 +617,7 @@ fn sections(app: &App) -> Vec<Section> {
             |settings| &mut settings.pause_other_media,
         );
     }
-    chats.row(
+    chats.switch(
         translated(locale, "Keep chats archived"),
         translated(
             locale,
@@ -600,13 +654,14 @@ fn sections(app: &App) -> Vec<Section> {
                     widgets::one_line(value)
                         .font(theme::regular(13.0))
                         .text_color(palette.text)
-                        .desired_width(220.0)
+                        .margin(field_margin())
+                    .desired_width(field_width(ui))
                         .bidi_hint_text(ui, label, theme::regular(13.0))
                         .password(true),
                 )
                 .bidi_hint(label);
             };
-            ui.vertical(|ui| {
+            super::mirror::vertical(ui, |ui| {
                 if has_code {
                     let label = crate::i18n::gettext(app.locale, "Current code");
                     code_field(ui, &mut app.chat_lock_entry, &label);
@@ -684,8 +739,8 @@ fn sections(app: &App) -> Vec<Section> {
                 let selected = app.account().settings.limit_notifications;
                 let shown = selected.label(locale);
                 let response = super::mirror::combo(ui, egui::ComboBox::from_id_salt("limit_notifications")
-                    .selected_text(crate::bidi::atom(&*shown))
-                    .width(200.0_f32.min(ui.available_width())), |ui| {
+                    .selected_text(" ")
+                    .width(control_width(ui)), |ui| {
                         for limit in crate::settings::NotificationLimit::ALL {
                             if theme_option(
                                 ui,
@@ -698,7 +753,7 @@ fn sections(app: &App) -> Vec<Section> {
                             }
                         }
                     });
-                let response = response.bidi_selected(&shown);
+                let response = paint_choice(ui, &palette, response, &shown);
                 theme::reveal_focus(&response);
             },
         );
@@ -759,12 +814,7 @@ fn sections(app: &App) -> Vec<Section> {
             translated(locale, "Blocked contacts"),
             "",
             move |ui, app| {
-                if theme::pill_button(
-                    ui,
-                    &app.palette,
-                    &crate::i18n::gettext(locale, "Manage"),
-                    false,
-                )
+                if theme::soft_button(ui, &app.palette, None, &crate::i18n::gettext(locale, "Manage"), false)
                 .clicked()
                 {
                     app.actions
@@ -860,7 +910,7 @@ fn sections(app: &App) -> Vec<Section> {
         );
     }
     if app.start_with_system.is_some() {
-        system.row(
+        system.switch(
             translated(locale, "Start at login"),
             translated(locale, "Starts in the tray, without a window."),
             move |ui, app| {
@@ -901,7 +951,7 @@ fn sections(app: &App) -> Vec<Section> {
                 let label = crate::i18n::gettext(locale, "Check now");
                 let clicked = ui
                     .add_enabled_ui(!checking, |ui| {
-                        theme::pill_button(ui, &app.palette, &label, false).clicked()
+                        theme::soft_button(ui, &app.palette, None, &label, false).clicked()
                     })
                     .inner;
                 if clicked {
@@ -942,13 +992,14 @@ fn sections(app: &App) -> Vec<Section> {
             .unwrap_or_else(|| app.settings.proxy.clone());
         let has_saved = !app.settings.proxy.is_empty();
         let mut commit = None;
-        ui.horizontal(|ui| {
+        super::mirror::vertical(ui, |ui| {
             let response = ui.add(
                 widgets::one_line(&mut draft)
                     .bidi_hint_text(ui, "http://127.0.0.1:8080", theme::regular(13.0))
                     .font(theme::regular(13.0))
                     .text_color(palette.text)
-                    .desired_width(220.0),
+                    .margin(field_margin())
+                    .desired_width(field_width(ui)),
             );
             if response.lost_focus() {
                 commit = Some(draft.clone());
@@ -958,7 +1009,7 @@ fn sections(app: &App) -> Vec<Section> {
             }
             if has_saved {
                 let label = crate::i18n::gettext(locale, "Clear saved proxy");
-                if theme::pill_button(ui, &app.palette, &label, false).clicked() {
+                if theme::soft_button(ui, &app.palette, None, &label, false).clicked() {
                     ui.data_mut(|data| data.remove::<String>(id));
                     commit = Some(String::new());
                 }
@@ -986,7 +1037,8 @@ fn sections(app: &App) -> Vec<Section> {
                 widgets::one_line(&mut app.settings.giphy_key)
                     .font(theme::regular(13.0))
                     .text_color(palette.text)
-                    .desired_width(220.0),
+                    .margin(field_margin())
+                    .desired_width(field_width(ui)),
             );
             if response.changed() {
                 app.actions.push(Action::SettingsChanged);
@@ -1029,7 +1081,7 @@ fn sections(app: &App) -> Vec<Section> {
             let label = crate::i18n::gettext(locale, "Choose folders…");
             if ui
                 .add_enabled_ui(app.can_import_dak_history(), |ui| {
-                    theme::pill_button(ui, &palette, &label, false).clicked()
+                    theme::soft_button(ui, &palette, None, &label, false).clicked()
                 })
                 .inner
             {
@@ -1162,11 +1214,10 @@ fn app_lock_rows(app: &App, privacy: &mut Section) {
         ),
         move |ui, app| {
             use crate::i18n::gettext;
-            // The row lays its controls out from the right.
             let modes = if enabled {
                 vec![
-                    (FormMode::TurnOff, gettext(app.locale, "Turn off…")),
                     (FormMode::Change, gettext(app.locale, "Change password…")),
+                    (FormMode::TurnOff, gettext(app.locale, "Turn off…")),
                 ]
             } else {
                 vec![(FormMode::Set, gettext(app.locale, "Set password…"))]
@@ -1199,8 +1250,8 @@ fn app_lock_rows(app: &App, privacy: &mut Section) {
                 let selected = app.settings.app_lock_after;
                 let shown = selected.label(app.locale);
                 let response = super::mirror::combo(ui, egui::ComboBox::from_id_salt("app_lock_after")
-                    .selected_text(crate::bidi::atom(&*shown))
-                    .width(200.0_f32.min(ui.available_width())), |ui| {
+                    .selected_text(" ")
+                    .width(control_width(ui)), |ui| {
                         for after in crate::settings::AutoLock::ALL {
                             if theme_option(
                                 ui,
@@ -1212,7 +1263,7 @@ fn app_lock_rows(app: &App, privacy: &mut Section) {
                             }
                         }
                     });
-                let response = response.bidi_selected(&shown);
+                let response = paint_choice(ui, &palette, response, &shown);
                 theme::reveal_focus(&response);
             },
         );
@@ -1328,7 +1379,7 @@ fn keyed(text: Text) -> Text {
 /// The theme menu and the button that opens the themes folder.
 fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
     let palette = app.palette;
-    ui.with_layout(super::mirror::down_to_end(ui), |ui| {
+    super::mirror::vertical(ui, |ui| {
         let selected = app
             .settings
             .custom_theme
@@ -1339,7 +1390,7 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
             ui,
             egui::ComboBox::from_id_salt("appearance_theme")
                 .selected_text(" ")
-                .width(200.0_f32.min(ui.available_width()))
+                .width(control_width(ui))
                 .height(320.0),
             |ui| {
                 for &choice in ThemeChoice::ALL {
@@ -1375,7 +1426,7 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
             &selected,
             theme::regular(14.0),
             palette.text,
-            rect.width() - 36.0,
+            rect.width() - 28.0 - widgets::SETTING_TEXT_INSET,
             1,
         );
         text.paint(ui, combo_text_pos(ui, rect, text.size()), palette.text);
@@ -1421,17 +1472,17 @@ fn font_picker(ui: &mut egui::Ui, app: &mut App) {
     use crate::settings::FontChoice;
     let palette = app.palette;
     let selected = app.settings.font;
-    // "Inter" is a name; "System" is a word.
+    // "Roboto" and "Inter" are names; "System" is a word.
     let label = |choice: FontChoice| match choice {
         FontChoice::System => crate::i18n::gettext(app.locale, "System").into_owned(),
-        FontChoice::Inter => choice.label().to_owned(),
+        FontChoice::Roboto | FontChoice::Inter => choice.label().to_owned(),
     };
     let shown = label(selected);
     let response = super::mirror::combo(
         ui,
         egui::ComboBox::from_id_salt("interface_font")
-            .selected_text(crate::bidi::atom(shown.as_str()))
-            .width(200.0_f32.min(ui.available_width())),
+            .selected_text(" ")
+            .width(control_width(ui)),
         |ui| {
             for choice in FontChoice::ALL {
                 if theme_option(ui, &palette, &label(choice), selected == choice) {
@@ -1440,7 +1491,7 @@ fn font_picker(ui: &mut egui::Ui, app: &mut App) {
             }
         },
     );
-    let response = response.bidi_selected(&shown);
+    let response = paint_choice(ui, &palette, response, &shown);
     theme::reveal_focus(&response);
 }
 
@@ -1454,8 +1505,8 @@ fn language_picker(ui: &mut egui::Ui, app: &mut App) {
     let response = super::mirror::combo(
         ui,
         egui::ComboBox::from_id_salt("interface_language")
-            .selected_text(crate::bidi::atom(label.as_str()))
-            .width(200.0_f32.min(ui.available_width())),
+            .selected_text(" ")
+            .width(control_width(ui)),
         |ui| {
             if theme_option(
                 ui,
@@ -1472,7 +1523,7 @@ fn language_picker(ui: &mut egui::Ui, app: &mut App) {
             }
         },
     );
-    let response = response.bidi_selected(&label);
+    let response = paint_choice(ui, &palette, response, &label);
     theme::reveal_focus(&response);
 }
 
@@ -1863,7 +1914,11 @@ fn section(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     ui.add_space(12.0);
-    theme::text(ui, title, theme::bold(18.0), palette.text);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(TEXT_EDGE);
+        theme::text(ui, title, theme::semibold(17.0), palette.text);
+    });
     ui.add_space(8.0);
     Frame::new()
         .fill(theme::blend(palette.panel, palette.surface, 0.5))
@@ -1871,10 +1926,10 @@ fn section(
         .corner_radius(CornerRadius::same(theme::RADIUS + 2))
         // Every row ends with its own gap, so the bottom margin is smaller.
         .inner_margin(Margin {
-            left: 20,
-            right: 20,
+            left: TEXT_EDGE as i8 - 1,
+            right: TEXT_EDGE as i8 - 1,
             top: 16,
-            bottom: 6,
+            bottom: 2,
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1895,7 +1950,7 @@ const ACCOUNT_PENCIL: f32 = 15.0;
 const ACCOUNT_PENCIL_GAP: f32 = 6.0;
 /// What the pencil takes from the name's row: its button and the gap.
 pub(crate) const ACCOUNT_PENCIL_ROOM: f32 =
-    ACCOUNT_PENCIL + theme::ICON_BUTTON_PAD + ACCOUNT_PENCIL_GAP;
+    2.0 * (ACCOUNT_PENCIL + theme::ICON_BUTTON_PAD + ACCOUNT_PENCIL_GAP);
 
 /// The buttons under our profile, left to right, each with what it does.
 /// With other numbers here, unlinking this one also takes it off the
@@ -1962,6 +2017,13 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = ACCOUNT_GAP;
         let picture = app.avatar_full(&me).or_else(|| app.avatar(&me));
         let change_picture = crate::i18n::gettext(app.locale, "Change profile picture");
+        // The picture opens large, as anyone else's does; the button beside
+        // the name changes it.
+        let picture_label = if picture.is_some() {
+            crate::i18n::gettext(app.locale, "View photo")
+        } else {
+            change_picture.clone()
+        };
         if widgets::clickable_avatar(
             ui,
             &palette,
@@ -1969,13 +2031,16 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
             &me,
             ACCOUNT_AVATAR,
             picture.as_deref(),
-            &change_picture,
+            &picture_label,
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .bidi_hover_text(change_picture.as_ref())
+        .bidi_hover_text(picture_label.as_ref())
         .clicked()
         {
-            app.actions.push(Action::PickProfilePicture);
+            app.actions.push(match picture.as_deref() {
+                Some(picture) => super::info::view_photo(picture),
+                None => Action::PickProfilePicture,
+            });
         }
         super::mirror::vertical(ui, |ui| {
             ui.set_width(name_width);
@@ -2021,6 +2086,18 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
                 .clicked()
                 {
                     draft = Some((name.clone(), app.me_about.clone().unwrap_or_default()));
+                }
+                if theme::icon_button(
+                    ui,
+                    Icon::Camera,
+                    ACCOUNT_PENCIL,
+                    palette.secondary,
+                    palette.text,
+                    &change_picture,
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::PickProfilePicture);
                 }
             });
             theme::text(ui, &phone, theme::regular(13.0), palette.secondary);
@@ -2244,12 +2321,11 @@ fn tray_icon_choice(ui: &mut egui::Ui, app: &mut App) {
     };
     if ui.available_width() >= width {
         ui.spacing_mut().item_spacing.x = GAP;
-        // The row is laid out right to left, so the last choice goes first.
-        for (icon, label) in choices.iter().rev() {
+        for (icon, label) in &choices {
             choose(ui, *icon, label);
         }
     } else {
-        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+        super::mirror::vertical(ui, |ui| {
             ui.spacing_mut().item_spacing.y = GAP;
             for (icon, label) in &choices {
                 choose(ui, *icon, label);
@@ -2268,7 +2344,7 @@ fn toggle(
     let palette = app.palette;
     let mut value = *field(&mut app.settings);
     let mut changed = false;
-    widgets::setting_row(ui, &palette, label, description, |ui| {
+    widgets::setting_switch(ui, &palette, label, description, |ui| {
         let response = widgets::switch(ui, &mut value);
         theme::reveal_focus(&response);
         response.widget_info(|| {
@@ -2292,7 +2368,7 @@ fn account_toggle(
     let palette = app.palette;
     let mut value = *field(&mut app.account_mut().settings);
     let mut changed = false;
-    widgets::setting_row(ui, &palette, label, description, |ui| {
+    widgets::setting_switch(ui, &palette, label, description, |ui| {
         let response = widgets::switch(ui, &mut value);
         theme::reveal_focus(&response);
         response.widget_info(|| {
@@ -2349,24 +2425,13 @@ fn sound_control(ui: &mut egui::Ui, app: &mut App, mention: bool) {
             .map(|(_, name)| name.to_string())
             .unwrap_or_default(),
     };
-    if !matches!(current, NotificationSound::System | NotificationSound::None)
-        && theme::icon_button(
-            ui,
-            Icon::Play,
-            16.0,
-            palette.secondary,
-            palette.text,
-            &gettext(locale, "Play"),
-        )
-        .clicked()
-    {
-        app.actions.push(Action::PreviewSound(current.clone()));
-    }
+    // The menu, then Play beside it.
+    const PLAY: f32 = 16.0 + theme::ICON_BUTTON_PAD + 8.0;
     let response = super::mirror::combo(
         ui,
         egui::ComboBox::from_id_salt(("notification-sound", mention))
-            .selected_text(crate::bidi::atom(selected.as_str()))
-            .width(170.0_f32.min(ui.available_width())),
+            .selected_text(" ")
+            .width((control_width(ui) - PLAY).max(0.0)),
         |ui| {
             for (sound, name) in choices {
                 if ui
@@ -2388,8 +2453,21 @@ fn sound_control(ui: &mut egui::Ui, app: &mut App, mention: bool) {
             }
         },
     );
-    let response = response.bidi_selected(&selected);
+    let response = paint_choice(ui, &palette, response, &selected);
     theme::reveal_focus(&response);
+    if !matches!(current, NotificationSound::System | NotificationSound::None)
+        && theme::icon_button(
+            ui,
+            Icon::Play,
+            16.0,
+            palette.secondary,
+            palette.text,
+            &gettext(locale, "Play"),
+        )
+        .clicked()
+    {
+        app.actions.push(Action::PreviewSound(current.clone()));
+    }
 }
 
 /// One account privacy category's picker: what the phone holds, and the
@@ -2402,13 +2480,13 @@ fn privacy_control(ui: &mut egui::Ui, app: &mut App, kind: PrivacyKind) {
     let selected = current.map_or(Cow::Borrowed("\u{2014}"), |choice| choice.label(locale));
     let pending = app.account_privacy.pending(kind);
     ui.add_enabled_ui(!pending, |ui| {
-        ui.with_layout(super::mirror::down_to_end(ui), |ui| {
+        super::mirror::vertical(ui, |ui| {
             let salt = format!("privacy_{}", kind.wire_name());
             let response = super::mirror::combo(
                 ui,
                 egui::ComboBox::from_id_salt(salt)
                     .selected_text(" ")
-                    .width(220.0_f32.min(ui.available_width())),
+                    .width(control_width(ui)),
                 |ui| {
                     for choice in kind.choices() {
                         if theme_option(
@@ -2432,7 +2510,7 @@ fn privacy_control(ui: &mut egui::Ui, app: &mut App, kind: PrivacyKind) {
                 &selected,
                 theme::regular(14.0),
                 palette.text,
-                rect.width() - 36.0,
+                rect.width() - 28.0 - widgets::SETTING_TEXT_INSET,
                 1,
             );
             text.paint(ui, combo_text_pos(ui, rect, text.size()), palette.text);
@@ -2525,8 +2603,8 @@ fn device_picker(ui: &mut egui::Ui, app: &mut App, kind: DeviceKind) {
     let response = super::mirror::combo(
         ui,
         egui::ComboBox::from_id_salt(salt)
-            .selected_text(crate::bidi::atom(shown.as_str()))
-            .width(240.0_f32.min(ui.available_width()))
+            .selected_text(" ")
+            .width(control_width(ui))
             .truncate(),
         |ui| {
             let default = default_device_label(app.locale, kind);
@@ -2541,17 +2619,62 @@ fn device_picker(ui: &mut egui::Ui, app: &mut App, kind: DeviceKind) {
             }
         },
     );
-    let response = response.bidi_selected(&shown);
+    let response = paint_choice(ui, &palette, response, &shown);
     theme::reveal_focus(&response);
+}
+
+/// How wide a settings control is drawn: its whole column, so controls start
+/// and end on the same lines.
+fn control_width(ui: &egui::Ui) -> f32 {
+    ui.available_width().min(widgets::SETTING_CONTROL)
+}
+
+/// A settings text field's padding, which puts its text on the line the
+/// menus' choices and the buttons' labels start at.
+fn field_margin() -> Margin {
+    Margin::symmetric(widgets::SETTING_TEXT_INSET as i8, 6)
+}
+
+fn field_width(ui: &egui::Ui) -> f32 {
+    (control_width(ui) - 2.0 * widgets::SETTING_TEXT_INSET).max(0.0)
+}
+
+/// Paints a combo box's choice over its blank text, so every menu's words
+/// start at one inset, in any script, and says it to screen readers.
+fn paint_choice(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    response: egui::Response,
+    shown: &str,
+) -> egui::Response {
+    let rect = response.rect;
+    if ui.is_rect_visible(rect) {
+        let text = widgets::line(
+            ui,
+            shown,
+            theme::regular(14.0),
+            palette.text,
+            rect.width() - 28.0 - widgets::SETTING_TEXT_INSET,
+            1,
+        );
+        text.paint(ui, combo_text_pos(ui, rect, text.size()), palette.text);
+    }
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::ComboBox);
+        info.enabled = ui.is_enabled();
+        info.current_text_value = Some(shown.to_owned());
+        info
+    });
+    response
 }
 
 /// Where a combo box's own-painted choice goes: at the reading start of
 /// `rect`, clear of the arrow at the end.
 fn combo_text_pos(ui: &egui::Ui, rect: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
     let x = if super::mirror::rtl(ui.ctx()) {
-        rect.right() - 8.0 - size.x
+        rect.right() - widgets::SETTING_TEXT_INSET - size.x
     } else {
-        rect.left() + 8.0
+        rect.left() + widgets::SETTING_TEXT_INSET
     };
     egui::pos2(x, rect.center().y - size.y / 2.0)
 }

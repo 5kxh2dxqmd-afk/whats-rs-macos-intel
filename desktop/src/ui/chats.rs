@@ -161,7 +161,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
         .inner_margin(Margin {
             left: 14,
             right: 14,
-            top: 8,
+            top: super::conversation::HEADER_PAD,
             bottom: HEADER_BOTTOM as i8,
         })
         .show(ui, |ui| {
@@ -173,10 +173,10 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             super::caption_drag(
                 ui,
                 Rect::from_min_size(
-                    top.min - vec2(14.0, 8.0),
+                    top.min - vec2(14.0, f32::from(super::conversation::HEADER_PAD)),
                     vec2(
                         top.width() + 28.0,
-                        8.0 + room.top + super::conversation::HEADER_ROW,
+                        f32::from(super::conversation::HEADER_PAD) + room.top + super::conversation::HEADER_ROW,
                     ),
                 ),
             );
@@ -276,8 +276,8 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                         header_title(
                             ui,
                             &tab_title(app, &app.page),
-                            theme::bold(20.0),
-                            palette.text,
+                            theme::semibold(21.0),
+                            title_color(app),
                             buttons_width,
                         );
                     }
@@ -316,7 +316,16 @@ fn tab_title(app: &App, page: &Page) -> std::borrow::Cow<'static, str> {
         Page::Calls => crate::i18n::gettext(app.locale, "Calls"),
         Page::Updates => crate::i18n::gettext(app.locale, "Updates"),
         Page::Communities => crate::i18n::gettext(app.locale, "Communities"),
-        _ => crate::i18n::gettext(app.locale, "Chats"),
+        // Home carries the app's own name.
+        _ => crate::BRAND.into(),
+    }
+}
+
+/// The app's name takes the accent; every other title the text colour.
+fn title_color(app: &App) -> egui::Color32 {
+    match app.page {
+        Page::Calls | Page::Updates | Page::Communities => app.palette.text,
+        _ => app.palette.accent,
     }
 }
 
@@ -431,7 +440,9 @@ enum HeaderButton {
 }
 
 /// The size of the header buttons' icons.
-const HEADER_ICON: f32 = 18.0;
+const HEADER_ICON: f32 = 20.0;
+/// The round New chat button's side.
+const NEW_CHAT: f32 = 38.0;
 
 /// What the list header's first row needs beside the caption buttons
 /// whats-rs draws: the title and its buttons.
@@ -491,12 +502,14 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 } else {
                     name.into_owned()
                 };
-                if theme::icon_button(
+                // The list's one main action, on the accent.
+                if theme::circle_button(
                     ui,
                     Icon::SquarePen,
-                    HEADER_ICON,
-                    palette.secondary,
-                    palette.text,
+                    NEW_CHAT,
+                    palette.accent,
+                    palette.accent_hover,
+                    palette.on_accent,
                     tooltip.as_ref(),
                 )
                 .tab_stop(Stop::NewChat)
@@ -598,7 +611,11 @@ fn header_buttons_width(ui: &egui::Ui, buttons: &[HeaderButton]) -> f32 {
         buttons.len(),
         HEADER_ICON + theme::ICON_BUTTON_PAD,
         ui.spacing().item_spacing.x,
-    )
+    ) + if buttons.contains(&HeaderButton::NewChat) {
+        NEW_CHAT - HEADER_ICON - theme::ICON_BUTTON_PAD
+    } else {
+        0.0
+    }
 }
 
 /// How wide `count` items `edge` points wide are with `spacing` between them.
@@ -649,7 +666,7 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
     drag.max.y = drag.min.y + 60.0;
     super::titlebar_drag(ui, drag);
     Frame::new()
-        .inner_margin(Margin::symmetric(14, 8))
+        .inner_margin(Margin::symmetric(14, super::conversation::HEADER_PAD))
         .show(ui, |ui| {
             // Mirrored, the title starts on the right and the buttons end on
             // the left, and the list is away from the traffic lights.
@@ -1273,7 +1290,7 @@ fn starred_row_ltr(
             &app.settings.reaction_emoji,
             message,
         ))
-        .frame(widgets::menu_frame(palette));
+        .frame(conversation::message_menu_frame());
     let popup = if force_menu {
         popup.at_position(bubble.left_top() + vec2(12.0, 8.0))
     } else {
@@ -1809,7 +1826,7 @@ fn hit_row_ltr(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
         );
         let name_top = rect.top() + 14.0;
         ui.painter().galley(
-            pos2(right - stamp_galley.size().x, name_top + 1.0),
+            pos2(right - stamp_galley.size().x, name_top + 2.0),
             stamp_galley.clone(),
             palette.dim,
         );
@@ -2400,14 +2417,14 @@ fn paint_row_head(
     );
     let name_top = rect.top() + row_layout::NAME_TOP;
     ui.painter().galley(
-        pos2(right - stamp_galley.size().x, name_top + 1.0),
+        pos2(right - stamp_galley.size().x, name_top + 2.0),
         stamp_galley.clone(),
         stamp_color,
     );
     let name_font = if unread {
-        theme::semibold(row_layout::NAME_SIZE)
-    } else {
         theme::medium(row_layout::NAME_SIZE)
+    } else {
+        theme::regular(row_layout::NAME_SIZE)
     };
     let mut name_right = right - stamp_galley.size().x - 8.0;
     // A community's chat says which community, or Announcements, on a small
@@ -2501,12 +2518,12 @@ pub(crate) mod row_layout {
     /// The room right of the time and the badges.
     pub const RIGHT_INSET: f32 = 14.0;
     /// The top of the name, and of the line under it.
-    pub const NAME_TOP: f32 = 14.0;
-    pub const LINE_TOP: f32 = 38.0;
+    pub const NAME_TOP: f32 = 15.0;
+    pub const LINE_TOP: f32 = 40.0;
     /// The name's and the line's sizes, and the time's.
-    pub const NAME_SIZE: f32 = 14.5;
-    pub const LINE_SIZE: f32 = 13.0;
-    pub const STAMP_SIZE: f32 = 11.5;
+    pub const NAME_SIZE: f32 = 16.0;
+    pub const LINE_SIZE: f32 = 14.0;
+    pub const STAMP_SIZE: f32 = 12.0;
 }
 
 /// The widest a chat row's full-message tooltip grows before it wraps.
@@ -2910,17 +2927,7 @@ fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
         app.actions
             .push(Action::SetArchived(chat.id.clone(), !chat.archived));
     }
-    if app.can_edit_chat_favorite(chat) {
-        let (icon, label) = if chat.favorite {
-            (Icon::StarOff, "Remove from favorites")
-        } else {
-            (Icon::Star, "Add to favorites")
-        };
-        if super::menu::item(ui, Some(icon), &crate::i18n::gettext(locale, label)) {
-            app.actions
-                .push(Action::SetFavorite(chat.id.clone(), !chat.favorite));
-        }
-    }
+    favorite_item(app, ui, chat);
     // Bound before the call so the translated text outlives the borrow.
     let leave_label = if chat.is_channel() {
         crate::i18n::gettext(locale, "Leave channel")
@@ -2935,18 +2942,7 @@ fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
                 chat.id.clone(),
             )));
     }
-    let now = crate::util::now();
-    if chat.muted(now) {
-        if super::menu::item(
-            ui,
-            Some(Icon::Bell),
-            &crate::i18n::gettext(locale, "Unmute"),
-        ) {
-            app.actions.push(Action::SetMuted(chat.id.clone(), None));
-        }
-    } else {
-        mute_menu(app, ui, chat, now);
-    }
+    mute_item(app, ui, chat);
     sound_menu(app, ui, chat);
     voice_speed_menu(app, ui, chat);
     labels::chat_menu(app, ui, chat);
@@ -2992,17 +2988,7 @@ fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
                 chat.id.clone(),
             )));
     }
-    if super::menu::item_enabled(
-        ui,
-        Some(Icon::Trash),
-        &crate::i18n::gettext(locale, "Delete chat"),
-        connected,
-    ) {
-        app.actions
-            .push(Action::ShowDialog(Dialog::ConfirmDeleteChat(
-                chat.id.clone(),
-            )));
-    }
+    delete_item(app, ui, chat);
 }
 
 /// What a screen reader reads out for a chat's unread state. A chat marked
@@ -3073,6 +3059,55 @@ fn sound_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
             ui.close();
         }
     });
+}
+
+/// Adds the chat to the favorites or takes it out, where WhatsApp allows it.
+pub(super) fn favorite_item(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
+    let locale = app.locale;
+    if app.can_edit_chat_favorite(chat) {
+        let (icon, label) = if chat.favorite {
+            (Icon::StarOff, "Remove from favorites")
+        } else {
+            (Icon::Star, "Add to favorites")
+        };
+        if super::menu::item(ui, Some(icon), &crate::i18n::gettext(locale, label)) {
+            app.actions
+                .push(Action::SetFavorite(chat.id.clone(), !chat.favorite));
+        }
+    }
+}
+
+/// Unmutes a muted chat, or offers how long to mute it.
+pub(super) fn mute_item(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
+    let locale = app.locale;
+    let now = crate::util::now();
+    if chat.muted(now) {
+        if super::menu::item(
+            ui,
+            Some(Icon::Bell),
+            &crate::i18n::gettext(locale, "Unmute"),
+        ) {
+            app.actions.push(Action::SetMuted(chat.id.clone(), None));
+        }
+    } else {
+        mute_menu(app, ui, chat, now);
+    }
+}
+
+/// Deletes the chat, after asking.
+pub(super) fn delete_item(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
+    let locale = app.locale;
+    if super::menu::item_enabled(
+        ui,
+        Some(Icon::Trash),
+        &crate::i18n::gettext(locale, "Delete chat"),
+        app.is_connected(),
+    ) {
+        app.actions
+            .push(Action::ShowDialog(Dialog::ConfirmDeleteChat(
+                chat.id.clone(),
+            )));
+    }
 }
 
 /// Mute, with WhatsApp's choices of how long, in a submenu of its own.

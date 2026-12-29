@@ -27,6 +27,7 @@ pub mod message_info;
 pub(crate) mod mirror;
 pub mod new_group;
 pub(crate) mod overlay;
+pub mod opening;
 pub mod pane;
 pub mod picker;
 pub mod polls;
@@ -47,6 +48,14 @@ use crate::model::{Action, Page, SidebarDisplayMode, ToastKind};
 use crate::theme::{self, Icon};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    draw(app, ui);
+    opening::animate(ui.ctx());
+}
+
+/// How far a page glides in from.
+const PAGE_SLIDE: f32 = 96.0;
+
+fn draw(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
     mirror::set_rtl(ctx, app.locale.rtl());
@@ -222,7 +231,9 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 egui::Rect::from_min_size(top.min, vec2(top.width(), theme::TOP_BAR_HEIGHT)),
             );
             match app.page {
-                Page::Settings => settings::show(app, ui),
+                Page::Settings => opening::slide(ui, "page", "settings", PAGE_SLIDE, |ui| {
+                    settings::show(app, ui);
+                }),
                 Page::Chats => conversation::show(app, ui),
                 // The open chat stays beside the call history.
                 Page::Calls if app.current_chat().is_some() => conversation::show(app, ui),
@@ -239,7 +250,9 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                     banner(app, ui);
                     communities::show(app, ui);
                 }
-                Page::Wallpaper => settings::wallpaper_show(app, ui),
+                Page::Wallpaper => opening::slide(ui, "page", "wallpaper", PAGE_SLIDE, |ui| {
+                    settings::wallpaper_show(app, ui);
+                }),
             }
         });
     if let Some(region) = search_overlay {
@@ -531,7 +544,7 @@ fn focus_ring(app: &App, ctx: &egui::Context) {
         return;
     };
     // Keep text fields visibly active even when reached by clicking or
-    // a shortcut. A caret alone is easy to lose in a large conversation.
+    // a shortcut. The message field opts out with an empty outline.
     let custom = ctx
         .data(|data| data.get_temp::<theme::FocusOutline>(response.id.with("focus-outline")))
         .filter(|outline| outline.frame == ctx.cumulative_frame_nr());
@@ -864,10 +877,177 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
     app.actions.extend(actions);
 }
 
+/// The bar across the top of the window on Windows: the logo at its start, and
+/// the rest of it moves the window. Each column's colour runs on up through
+/// it, so it reads as part of the app rather than a frame around it.
+/// [`window_buttons`] draws the buttons, above what covers the window.
+fn window_bar(app: &App, ui: &mut egui::Ui) {
+    const LOGO: f32 = 16.0;
+    const MARGIN: f32 = 14.0;
+    let palette = app.palette;
+    let columns = app.is_linked() && !app.app_lock.is_locked();
+    let ground = if columns || matches!(app.page, Page::Settings | Page::Wallpaper) {
+        palette.panel
+    } else {
+        palette.window
+    };
+    egui::Panel::top("window-bar")
+        .exact_size(theme::WINDOW_BAR_HEIGHT)
+        .show_separator_line(false)
+        .frame(Frame::new())
+        .show(ui, |ui| {
+            let bar = ui.max_rect();
+            let mut rest = bar;
+            let rtl = app.locale.rtl();
+            let mut column = |width: f32, color: egui::Color32| {
+                let width = width.min(rest.width());
+                let (part, left) = if rtl {
+                    let (left, part) = rest.split_left_right_at_x(rest.right() - width);
+                    (part, left)
+                } else {
+                    rest.split_left_right_at_x(rest.left() + width)
+                };
+                ui.painter().rect_filled(part, 0.0, color);
+                rest = left;
+            };
+            if columns {
+                let (rail, list) = side_columns(app, ui.ctx());
+                if rail {
+                    column(rail::WIDTH, palette.rail());
+                }
+                if list {
+                    column(app.settings.sidebar_width, palette.sidebar());
+                }
+            }
+            column(bar.width(), ground);
+            titlebar_drag(ui, bar);
+            theme::mark(
+                ui,
+                egui::pos2(bar.left() + MARGIN + LOGO / 2.0, bar.center().y),
+                LOGO,
+            );
+        });
+}
+
+/// Which of the rail and the chat list [`main_view`] stands beside the page.
+fn side_columns(app: &App, ctx: &egui::Context) -> (bool, bool) {
+    let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
+        || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
+    if narrow(ctx) {
+        let list = list_pane_only(app);
+        return (list, list);
+    }
+    let mut width = chats::compact_width(ctx);
+    if full_list {
+        width += app.settings.sidebar_width;
+    }
+    let crowded = app.info_visible()
+        && ctx.content_rect().width() - width < pane::INFO_MIN + pane::INFO_CONVERSATION_MIN;
+    (!crowded, !crowded && full_list)
+}
+
+/// The bar's Minimize, Maximize and Close, at the window's top right corner
+/// as Windows has them.
+fn window_buttons(ui: &mut egui::Ui, palette: &theme::Palette, labels: [&str; 4]) {
+    let ctx = ui.ctx().clone();
+    let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+    let [minimize, maximize, restore, close] = labels;
+    egui::Area::new(egui::Id::unique(CAPTION_AREAS[1]))
+        .anchor(Align2::RIGHT_TOP, egui::Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(&ctx, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                for (index, label) in [
+                    minimize,
+                    if maximized { restore } else { maximize },
+                    close,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (rect, response) = ui.allocate_exact_size(
+                        vec2(theme::WINDOW_BUTTON, theme::WINDOW_BAR_HEIGHT),
+                        egui::Sense::CLICK,
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+                    });
+                    let lit = response.hovered();
+                    let mut ink = palette.text;
+                    if lit {
+                        let ground = if index == 2 {
+                            ink = egui::Color32::WHITE;
+                            egui::Color32::from_rgb(0xc4, 0x2b, 0x1c)
+                        } else {
+                            palette.surface_hover
+                        };
+                        ui.painter().rect_filled(rect, 0.0, ground);
+                    }
+                    paint_window_glyph(ui, rect.center(), index, maximized, ink);
+                    if response.clicked() {
+                        ctx.send_viewport_cmd(match index {
+                            0 => egui::ViewportCommand::Minimized(true),
+                            1 => egui::ViewportCommand::Maximized(!maximized),
+                            _ => egui::ViewportCommand::Close,
+                        });
+                    }
+                }
+            });
+        });
+}
+
+/// Windows' own thin glyphs, on whole pixels.
+fn paint_window_glyph(
+    ui: &egui::Ui,
+    center: egui::Pos2,
+    index: usize,
+    maximized: bool,
+    ink: egui::Color32,
+) {
+    let pixel = 1.0 / ui.ctx().pixels_per_point();
+    let stroke = Stroke::new(1.0_f32.max(pixel), ink);
+    let snap = |at: f32| (at / pixel).round() * pixel + pixel / 2.0;
+    let center = egui::pos2(snap(center.x), snap(center.y));
+    let glyph = egui::Rect::from_center_size(center, egui::Vec2::splat(10.0));
+    let painter = ui.painter();
+    match index {
+        0 => {
+            painter.hline(glyph.x_range(), center.y, stroke);
+        }
+        1 if maximized => {
+            let front = egui::Rect::from_min_max(
+                glyph.min + vec2(0.0, 2.0),
+                glyph.max - vec2(2.0, 0.0),
+            );
+            painter.rect_stroke(front, 1.0, stroke, egui::StrokeKind::Middle);
+            painter.line(
+                vec![
+                    glyph.min + vec2(2.0, 0.0),
+                    glyph.right_top(),
+                    glyph.max - vec2(0.0, 2.0),
+                ],
+                stroke,
+            );
+        }
+        1 => {
+            painter.rect_stroke(glyph, 1.0, stroke, egui::StrokeKind::Middle);
+        }
+        _ => {
+            painter.line_segment([glyph.min, glyph.max], stroke);
+            painter.line_segment([glyph.right_top(), glyph.left_bottom()], stroke);
+        }
+    }
+}
+
 /// Draggable space across the top of the linking and lock screens, which
 /// have no header: for the macOS traffic lights, or for the caption buttons
 /// whats-rs draws.
 fn titlebar_strip(app: &App, ui: &mut egui::Ui) {
+    if theme::window_bar(ui.ctx()) > 0.0 {
+        window_bar(app, ui);
+        return;
+    }
     let linked = app.is_linked() && !app.app_lock.is_locked();
     if linked {
         return;
@@ -1096,7 +1276,13 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
         restore: &restore,
         close: &close,
     };
-    fastframe_titlebar::controls(ui, &style, &labels);
+    if cfg!(windows) {
+        if theme::window_bar(ui.ctx()) > 0.0 {
+            window_buttons(ui, &palette, [&minimize, &maximize, &restore, &close]);
+        }
+    } else {
+        fastframe_titlebar::controls(ui, &style, &labels);
+    }
     // The buttons draw in egui's foreground layer, as the call screen, the
     // media viewer and dialogs do; a newer area there would cover them, and a
     // modal one would take their clicks.
