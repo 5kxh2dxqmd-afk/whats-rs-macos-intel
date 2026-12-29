@@ -375,9 +375,9 @@ fn header(
     let mut close = false;
     let rect = Frame::new()
         .fill(palette.panel)
-        .inner_margin(Margin::symmetric(14, 8))
+        .inner_margin(Margin::symmetric(14, super::conversation::HEADER_PAD))
         .show(ui, |ui| {
-            let room = super::pane::caption_header(ui, vec2(14.0, 8.0));
+            let room = super::pane::caption_header(ui, vec2(14.0, f32::from(super::conversation::HEADER_PAD)));
             // The window's caption buttons keep their corners, so the room
             // for them stays on its side when the row is mirrored.
             let rtl = super::mirror::rtl(ui.ctx());

@@ -56,6 +56,7 @@ $required = @(
     'UPSTREAM.md',
     'crates/dak/assets/fonts/OFL.txt',
     'desktop/LICENSE',
+    'desktop/assets/icons/APACHE-2.0.txt',
     'desktop/THIRD-PARTY-NOTICES.md',
     'desktop/Cargo.lock'
 )

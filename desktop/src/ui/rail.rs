@@ -18,13 +18,13 @@ use super::focus::{Stop, TabStop};
 use super::widgets;
 
 /// Width of the rail, on every platform.
-pub const WIDTH: f32 = 52.0;
+pub const WIDTH: f32 = 56.0;
 /// Height of the cell that holds the button bringing the chat list back.
 const CELL: f32 = 48.0;
 /// The lit square behind a destination's icon.
-const PLATE: f32 = 36.0;
+const PLATE: f32 = 40.0;
 /// A destination's icon.
-const ICON: f32 = 20.0;
+const ICON: f32 = 22.0;
 /// Our avatar at the foot of the rail.
 const AVATAR: f32 = 32.0;
 /// Room around every plate: above the first, between each and the next, below
@@ -378,7 +378,7 @@ fn show_list_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     );
 }
 
-/// One destination: its icon on a rounded plate, lit as the selected chat
+/// One destination: its icon on a round plate, lit as the selected chat
 /// row is while the window shows it, with its name and shortcut in the
 /// tooltip, in a cell `height` points tall.
 fn destination_button(
@@ -489,9 +489,9 @@ fn destination_button(
     if ui.is_rect_visible(plate) {
         let hovered = response.hovered() || response.has_focus();
         if lit {
-            widgets::highlight_card(ui, palette, plate, palette.surface_active);
+            widgets::highlight_plate(ui, palette, plate, palette.surface_active);
         } else if hovered {
-            widgets::highlight_card(ui, palette, plate, palette.surface_hover);
+            widgets::highlight_plate(ui, palette, plate, palette.surface_hover);
         }
         let tint = if lit || hovered {
             palette.text

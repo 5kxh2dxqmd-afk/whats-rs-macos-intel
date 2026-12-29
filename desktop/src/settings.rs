@@ -28,9 +28,13 @@ pub(crate) fn unhex(value: &str) -> Option<Vec<u8>> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
+    /// whats-rs's own look, light or dark as the system is.
+    #[default]
+    WhatsRs,
     Dark,
     Light,
-    #[default]
+    /// WhatsApp's older colours, light or dark as the system is, or the
+    /// desktop's own theme where it has one.
     System,
     /// macOS's greys, light or dark as the system is, with bubbles shaped as
     /// Messages draws them.
@@ -41,7 +45,13 @@ impl ThemeChoice {
     /// The choices Settings offers, on every platform. Messages shows the
     /// desktop through its window where the platform can, and is opaque in
     /// its own colours elsewhere (see [`crate::backdrop`]).
-    pub const ALL: &[ThemeChoice] = &[Self::System, Self::Light, Self::Dark, Self::Messages];
+    pub const ALL: &[ThemeChoice] = &[
+        Self::WhatsRs,
+        Self::System,
+        Self::Light,
+        Self::Dark,
+        Self::Messages,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -49,17 +59,19 @@ impl ThemeChoice {
             Self::Light => "Light",
             Self::System => "Follow system",
             Self::Messages => "Messages",
+            Self::WhatsRs => "whats-rs",
         }
     }
 
-    /// The choice's name in the interface's language. "Messages" is the
-    /// theme's own name, and stays.
+    /// The choice's name in the interface's language. "Messages" and
+    /// "whats-rs" are the themes' own names, and stay.
     pub fn said(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Dark => crate::i18n::gettext(locale, "Dark"),
             Self::Light => crate::i18n::gettext(locale, "Light"),
             Self::System => crate::i18n::gettext(locale, "Follow system"),
             Self::Messages => "Messages".into(),
+            Self::WhatsRs => "whats-rs".into(),
         }
     }
 }
@@ -80,18 +92,21 @@ pub enum TrayIcon {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FontChoice {
-    /// The platform's own interface font.
+    /// The bundled Roboto, whats-rs's own.
     #[default]
+    Roboto,
+    /// The platform's own interface font.
     System,
     /// The bundled Inter, the same on every machine.
     Inter,
 }
 
 impl FontChoice {
-    pub const ALL: [FontChoice; 2] = [Self::System, Self::Inter];
+    pub const ALL: [FontChoice; 3] = [Self::Roboto, Self::System, Self::Inter];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Roboto => "Roboto",
             Self::System => "System",
             Self::Inter => "Inter",
         }
@@ -438,11 +453,21 @@ pub struct Settings {
     /// system instead of rejecting the whole file; this marks the rest.
     #[serde(skip_serializing)]
     pub(crate) messages_theme: bool,
+    /// The same marks for the whats-rs theme and Roboto, which older releases
+    /// do not know either.
+    #[serde(default, skip_serializing)]
+    pub(crate) whats_rs_theme: bool,
+    #[serde(default, skip_serializing)]
+    pub(crate) roboto_font: bool,
+    /// Set while loading a file from before the whats-rs theme, whose
+    /// accounts move to it as the file itself does. Never stored.
+    #[serde(skip)]
+    pub(crate) adopts_whats_rs: bool,
     /// The interface's typeface.
     pub font: FontChoice,
     /// Windows and Linux: draw whats-rs's own title bar and window buttons
-    /// instead of the desktop's. Off by default: on some Intel graphics
-    /// drivers a frameless window shows a black band at the top and its
+    /// instead of the desktop's. On by default on Windows, where it is part
+    /// of whats-rs's look; off elsewhere. On some Intel graphics drivers a frameless window shows a black band at the top and its
     /// clicks land below where they are drawn (Spotifast #348, #554).
     pub custom_titlebar: bool,
     /// Interface language. `None` follows the operating system's locale.
@@ -709,10 +734,13 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
-            theme: ThemeChoice::System,
+            theme: ThemeChoice::WhatsRs,
             messages_theme: false,
-            font: FontChoice::System,
-            custom_titlebar: false,
+            whats_rs_theme: false,
+            roboto_font: false,
+            adopts_whats_rs: false,
+            font: FontChoice::Roboto,
+            custom_titlebar: cfg!(windows),
             interface_language: None,
             custom_theme: None,
             custom_theme_cache: None,
@@ -774,7 +802,9 @@ impl Default for Settings {
 ///
 /// 1. The wallpaper colours that were the defaults (Beige, and Black in dark
 ///    mode) become [`WallpaperColor::Theme`], the new default.
-pub const SETTINGS_VERSION: u32 = 1;
+/// 2. Follow system and the platform's font, the defaults until then, become
+///    the whats-rs theme and Roboto. A theme that was chosen stays.
+pub const SETTINGS_VERSION: u32 = 2;
 
 /// Optional build-time GIPHY key from `WHATS_RS_GIPHY_KEY`.
 /// The previous name remains accepted for existing build setups.
@@ -921,8 +951,9 @@ impl Settings {
         serde_json::to_string_pretty(&self.to_file()?).map_err(std::io::Error::other)
     }
 
-    /// The settings as the file stores them: Messages is written as Follow
-    /// system plus a mark, so older releases still read the file.
+    /// The settings as the file stores them: Messages and whats-rs are written
+    /// as Follow system plus a mark, and Roboto as the platform's font plus
+    /// one, so older releases still read the file.
     fn to_file(&self) -> std::io::Result<serde_json::Value> {
         let mut value = serde_json::to_value(self).map_err(std::io::Error::other)?;
         if self.theme == ThemeChoice::Messages
@@ -930,6 +961,18 @@ impl Settings {
         {
             fields.insert("theme".into(), serde_json::to_value(ThemeChoice::System)?);
             fields.insert("messages_theme".into(), true.into());
+        }
+        if self.theme == ThemeChoice::WhatsRs
+            && let Some(fields) = value.as_object_mut()
+        {
+            fields.insert("theme".into(), serde_json::to_value(ThemeChoice::System)?);
+            fields.insert("whats_rs_theme".into(), true.into());
+        }
+        if self.font == FontChoice::Roboto
+            && let Some(fields) = value.as_object_mut()
+        {
+            fields.insert("font".into(), serde_json::to_value(FontChoice::System)?);
+            fields.insert("roboto_font".into(), true.into());
         }
         if let Some(fields) = value.as_object_mut() {
             let written = WrittenTheme {
@@ -956,6 +999,28 @@ impl Settings {
             }
             if self.dark_wallpaper_color == WallpaperColor::Black {
                 self.dark_wallpaper_color = WallpaperColor::Theme;
+            }
+        }
+        if std::mem::take(&mut self.whats_rs_theme) && self.theme == ThemeChoice::System {
+            self.theme = ThemeChoice::WhatsRs;
+        }
+        if std::mem::take(&mut self.roboto_font) && self.font == FontChoice::System {
+            self.font = FontChoice::Roboto;
+        }
+        if self.version < 2 {
+            // Someone whose desktop supplies the theme keeps following it.
+            if self.system_theme_cache.is_none() {
+                self.adopts_whats_rs = true;
+                if self.theme == ThemeChoice::System && self.custom_theme.is_none() {
+                    self.theme = ThemeChoice::WhatsRs;
+                }
+            }
+            if self.font == FontChoice::System {
+                self.font = FontChoice::Roboto;
+            }
+            // On Windows, so does whats-rs's own title bar.
+            if cfg!(windows) {
+                self.custom_titlebar = true;
             }
         }
         self.version = self.version.max(SETTINGS_VERSION);
@@ -1262,30 +1327,82 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_to_follow_system_for_new_and_missing_settings() {
-        assert_eq!(ThemeChoice::default(), ThemeChoice::System);
-        assert_eq!(Settings::default().theme, ThemeChoice::System);
+    fn the_whats_rs_theme_is_the_default_for_new_and_missing_settings() {
+        assert_eq!(ThemeChoice::default(), ThemeChoice::WhatsRs);
+        assert_eq!(Settings::default().theme, ThemeChoice::WhatsRs);
 
         let dir = tempfile::tempdir().unwrap();
         let missing_path = dir.path().join("missing-settings.json");
-        assert_eq!(Settings::load(&missing_path).theme, ThemeChoice::System);
+        assert_eq!(Settings::load(&missing_path).theme, ThemeChoice::WhatsRs);
 
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{}").unwrap();
-        assert_eq!(Settings::load(&path).theme, ThemeChoice::System);
+        assert_eq!(Settings::load(&path).theme, ThemeChoice::WhatsRs);
+    }
+
+    /// A file from before the whats-rs theme that followed the system by
+    /// default moves to it once. A theme or font that was chosen stays, and
+    /// so does Follow system chosen afterwards.
+    #[test]
+    fn older_settings_move_to_the_whats_rs_theme_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let load = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            Settings::load(&path)
+        };
+        let moved = load(r#"{"version":1,"theme":"system","font":"system"}"#);
+        assert_eq!(
+            (moved.theme, moved.font),
+            (ThemeChoice::WhatsRs, FontChoice::Roboto)
+        );
+        let chosen = load(r#"{"version":1,"theme":"dark","font":"inter"}"#);
+        assert_eq!(
+            (chosen.theme, chosen.font),
+            (ThemeChoice::Dark, FontChoice::Inter)
+        );
+
+        let again = Settings {
+            theme: ThemeChoice::System,
+            font: FontChoice::System,
+            ..moved
+        };
+        again.save(&path).unwrap();
+        let again = Settings::load(&path);
+        assert_eq!(
+            (again.theme, again.font),
+            (ThemeChoice::System, FontChoice::System)
+        );
+    }
+
+    /// Releases before the whats-rs theme and Roboto still read the file.
+    #[test]
+    fn the_whats_rs_theme_is_saved_for_older_releases_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        Settings::default().save(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["theme"], "system");
+        assert_eq!(written["font"], "system");
+        let read = Settings::load(&path);
+        assert_eq!(
+            (read.theme, read.font),
+            (ThemeChoice::WhatsRs, FontChoice::Roboto)
+        );
     }
 
     /// Each theme's name goes through gettext as its own literal, so a
     /// catalog can say it. No catalog translates these yet, and the template
     /// is regenerated on main, so this file's own gettext call proves the
-    /// literal. "Messages" is the theme's own name, and stays.
+    /// literal. "Messages" and "whats-rs" are the themes' own names, and stay.
     #[test]
     fn theme_names_are_asked_for_in_the_interface_language() {
         const SOURCE: &str = include_str!("settings.rs");
         for choice in ThemeChoice::ALL {
             let shown = choice.said(crate::i18n::Locale::default());
             assert_eq!(shown, choice.label(), "{choice:?}");
-            if *choice != ThemeChoice::Messages {
+            if !matches!(choice, ThemeChoice::Messages | ThemeChoice::WhatsRs) {
                 assert!(
                     SOURCE.contains(&format!("gettext(locale, \"{}\")", choice.label())),
                     "{choice:?}: {:?} is not a gettext literal",
@@ -1305,6 +1422,7 @@ mod tests {
             ThemeChoice::Light,
             ThemeChoice::System,
             ThemeChoice::Messages,
+            ThemeChoice::WhatsRs,
         ] {
             let settings = Settings {
                 theme,
@@ -1337,9 +1455,9 @@ mod tests {
     /// Settings written before the font could be chosen draw with the
     /// platform's; the choice is saved by name.
     #[test]
-    fn the_font_defaults_to_the_platform_and_is_saved_by_name() {
+    fn the_font_defaults_to_roboto_and_is_saved_by_name() {
         let older: Settings = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
-        assert_eq!(older.font, FontChoice::System);
+        assert_eq!(older.font, FontChoice::Roboto);
         let chosen: Settings = serde_json::from_str(r#"{"font":"inter"}"#).unwrap();
         assert_eq!(chosen.font, FontChoice::Inter);
         let saved = serde_json::to_value(&chosen).unwrap();

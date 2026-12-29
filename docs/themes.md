@@ -1,4 +1,8 @@
-# Custom themes
+# Themes
+
+whats-rs starts in its own theme, **whats-rs**, which follows the system between a dark and a light side. Choose another in Settings under **Theme**.
+
+## Custom themes
 
 A theme is a small JSON file. Open the folder from Settings with **Open themes folder**, add a file ending in `.json`, and it appears in the theme list under its file name.
 
@@ -21,9 +25,9 @@ A theme is a small JSON file. Open the folder from Settings with **Open themes f
 
 | Area | Names |
 | --- | --- |
-| Window | `window`, `panel`, `surface`, `surface_hover`, `surface_active`, `outline`, `overlay`, `shadow` |
+| Window | `window`, `rail` (the strip of tabs; a shade darker than `panel` if left out), `panel`, `surface`, `surface_hover`, `surface_active`, `outline`, `overlay`, `shadow` |
 | Text | `text`, `secondary`, `dim`, `link` |
-| Accents | `accent`, `accent_hover`, `on_accent`, `danger`, `warning` |
+| Accents | `accent`, `accent_hover`, `on_accent`, `focus`, `danger`, `warning` |
 | Chat | `chat`, `bubble_in`, `bubble_out`, `read` |
 
 `whats-rs reload-themes` makes a running app read the folder again.

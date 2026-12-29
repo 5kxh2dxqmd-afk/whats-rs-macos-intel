@@ -47,7 +47,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
     }
     let wanted = app.settings.search_pane_width;
     match dock(app, ui, "chat-search-pane", wanted, |app, ui| {
-        search(app, ui, false)
+        let far = ui.max_rect().width();
+        super::opening::slide(ui, "search", (), far, |ui| search(app, ui, false));
     }) {
         Docking::Docked { width, wanted } => {
             // Only a drag moves the edge off the width asked for.
@@ -224,11 +225,11 @@ fn search(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
         .inner_margin(Margin {
             left: 14,
             right: 14,
-            top: 8,
+            top: super::conversation::HEADER_PAD,
             bottom: 10,
         })
         .show(ui, |ui| {
-            let room = caption_header(ui, vec2(14.0, 8.0));
+            let room = caption_header(ui, vec2(14.0, f32::from(super::conversation::HEADER_PAD)));
             // The title's row is the chat header's, so the two titles line up.
             let rtl = super::mirror::rtl(ui.ctx());
             super::mirror::horizontal(ui, rtl, |ui| {

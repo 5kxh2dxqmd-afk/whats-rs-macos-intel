@@ -108,7 +108,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
         wanted,
         pane::INFO_MIN,
         pane::INFO_CONVERSATION_MIN,
-        |app, ui| contents(app, ui, false),
+        |app, ui| {
+            let far = ui.max_rect().width();
+            let view = app.info.as_ref().map(|info| match info.view {
+                // The tabs change in place.
+                InfoView::Media(_) => "media",
+                InfoView::Overview => "overview",
+                InfoView::Permissions => "permissions",
+                InfoView::Members => "members",
+            });
+            super::opening::slide(ui, "info", view, far, |ui| contents(app, ui, false));
+        },
     ) {
         Docking::Docked { width, wanted } => {
             // Only a drag moves the edge off the width asked for.
@@ -192,7 +202,7 @@ fn header(
     let palette = app.palette;
     let top = ui.cursor().top();
     let frame = Frame::new()
-        .inner_margin(Margin::symmetric(14, 8))
+        .inner_margin(Margin::symmetric(14, super::conversation::HEADER_PAD))
         .show(ui, |ui| {
             let room = pane::caption_header(ui, vec2(14.0, 8.0));
             // Mirrored, Close starts on the right; the caption buttons keep
@@ -360,13 +370,53 @@ fn overview(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
 
 /// Opens a profile picture in the image viewer. It belongs to no message, so
 /// the viewer has no album of a chat to browse from it.
-fn view_photo(picture: &std::path::Path) -> Action {
+pub(super) fn view_photo(picture: &std::path::Path) -> Action {
     Action::PreviewImage {
         path: picture.to_path_buf(),
         chat: String::new(),
         message: String::new(),
         card: None,
     }
+}
+
+/// How long messages can be kept, in seconds, with WhatsApp's names.
+fn timer_choices(locale: crate::i18n::Locale) -> [(u32, std::borrow::Cow<'static, str>); 4] {
+    use crate::i18n::gettext;
+    [
+        (0, gettext(locale, "Off")),
+        (86_400, gettext(locale, "24 hours")),
+        (604_800, gettext(locale, "7 days")),
+        (7_776_000, gettext(locale, "90 days")),
+    ]
+}
+
+/// The disappearing messages choice as a submenu, for a chat whose timer we
+/// may change.
+pub(super) fn timer_menu(
+    app: &mut App,
+    ui: &mut fastframe_ui::MenuUi<'_>,
+    chat: &crate::model::Chat,
+) {
+    if chat.is_channel()
+        || chat.left
+        || (chat.is_group() && !chat.can_edit_info())
+        || app.timer_saving.contains(&chat.id)
+    {
+        return;
+    }
+    let label = crate::i18n::gettext(app.locale, "Disappearing messages");
+    super::menu::submenu(ui, Icon::Timer, &label, |ui| {
+        for (seconds, label) in &timer_choices(app.locale) {
+            let set = chat.ephemeral_expiration == Some(*seconds);
+            if super::menu::item(ui, set.then_some(Icon::Check), label) {
+                app.actions.push(Action::SetDisappearingTimer {
+                    chat: chat.id.clone(),
+                    seconds: *seconds,
+                });
+                ui.close();
+            }
+        }
+    });
 }
 
 /// The picture, name, details, actions and members, top to bottom.
@@ -679,12 +729,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
             if can_change && app.open_timer_menu.as_deref() == Some(id) {
                 egui::Popup::open_id(ui.ctx(), response.id.with("popup"));
             }
-            let choices = [
-                (0, crate::i18n::gettext(app.locale, "Off")),
-                (86_400, crate::i18n::gettext(app.locale, "24 hours")),
-                (604_800, crate::i18n::gettext(app.locale, "7 days")),
-                (7_776_000, crate::i18n::gettext(app.locale, "90 days")),
-            ];
+            let choices = timer_choices(app.locale);
             let mut selected = None;
             let menu_id = response.id.with("popup");
             if !can_change {

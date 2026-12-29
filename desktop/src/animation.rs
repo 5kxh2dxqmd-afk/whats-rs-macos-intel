@@ -491,11 +491,39 @@ pub fn can_play_video() -> bool {
     true
 }
 
+/// The `ffmpeg` that comes beside whats-rs, else the one on the PATH.
+fn ffmpeg() -> Command {
+    let bundled = std::env::current_exe().ok().and_then(|exe| {
+        let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+        let tool = exe.parent()?.join("media").join(name);
+        tool.is_file().then_some(tool)
+    });
+    #[allow(unused_mut)]
+    let mut command = Command::new(bundled.unwrap_or_else(|| "ffmpeg".into()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // CREATE_NO_WINDOW: no console flashes up over the app.
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+/// The size of a bitmap file's picture, from its header.
+fn bitmap_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let side = |at: usize| {
+        let four = bytes.get(at..at + 4)?.try_into().ok()?;
+        Some(i32::from_le_bytes(four).unsigned_abs()).filter(|&side| side > 0)
+    };
+    bytes.starts_with(b"BM").then_some(())?;
+    Some((side(18)?, side(22)?))
+}
+
 /// Whether `ffmpeg` is available for other MP4 codecs.
 fn ffmpeg_present() -> bool {
     static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KNOWN.get_or_init(|| {
-        Command::new("ffmpeg")
+        ffmpeg()
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -668,7 +696,7 @@ fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
     decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit))
 }
 
-/// The demuxer `ffmpeg` and `ffprobe` must read a file with, or `None` for
+/// The demuxer `ffmpeg` must read a file with, or `None` for
 /// a file they are not given. The extension comes from the sender, so the
 /// format is pinned rather than probed: a probed `.m3u8` playlist or `.sdp`
 /// would have ffmpeg fetch addresses from the network, past the proxy.
@@ -681,35 +709,6 @@ fn ffmpeg_format(path: &Path) -> Option<&'static str> {
         "mp4" | "m4v" | "mov" | "3gp" | "3gpp" | "quicktime" | "x-m4v" => Some("mov"),
         "webm" | "mkv" | "x-matroska" => Some("matroska"),
         _ => None,
-    }
-}
-
-/// The size a video shows at, from ffprobe's `key=value` lines: its stored
-/// width and height, swapped when it is turned a quarter turn. ffmpeg turns
-/// the frames upright before `scale`, so sizing them from the stored axes
-/// stretched a portrait video into landscape.
-fn displayed_size(probe: &str) -> Option<(u32, u32)> {
-    let (mut width, mut height, mut rotation, mut tag) = (None, None, None, None);
-    for line in probe.lines() {
-        let Some((key, value)) = line.trim().split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        match key {
-            "width" => width = value.parse::<u32>().ok(),
-            "height" => height = value.parse::<u32>().ok(),
-            // The display matrix's angle, else the older `rotate` tag.
-            "rotation" => rotation = value.parse::<f64>().ok(),
-            "TAG:rotate" => tag = value.parse::<f64>().ok(),
-            _ => {}
-        }
-    }
-    let (width, height) = (width.filter(|&w| w > 0)?, height.filter(|&h| h > 0)?);
-    let quarter_turns = (rotation.or(tag).unwrap_or(0.0) / 90.0).round();
-    if quarter_turns.is_finite() && quarter_turns % 2.0 != 0.0 {
-        Some((height, width))
-    } else {
-        Some((width, height))
     }
 }
 
@@ -1005,28 +1004,20 @@ fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
     if !ffmpeg_present() {
         return None;
     }
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            format,
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height:stream_side_data=rotation:stream_tags=rotate",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
+    // The first frame, already turned upright, says the size the video shows
+    // at. ffprobe does not come with whats-rs.
+    let first = ffmpeg()
+        .args(["-v", "error", "-protocol_whitelist", "file", "-f", format, "-i"])
         .arg(path)
+        .args(["-an", "-frames:v", "1", "-c:v", "bmp", "-f", "image2pipe", "pipe:1"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
         .ok()?;
-    let (width, height) = displayed_size(&String::from_utf8_lossy(&probe.stdout))?;
+    let (width, height) = bitmap_size(&first.stdout)?;
     let (out_width, out_height) = ffmpeg_size(width, height);
     let fps = 15u32;
-    let mut child = Command::new("ffmpeg")
+    let mut child = ffmpeg()
         .args([
             "-v",
             "error",
@@ -1216,42 +1207,46 @@ mod tests {
         }
     }
 
-    /// ffmpeg turns a rotated video upright before scaling it, so its
-    /// frames are sized from the axes it shows at, not the stored ones.
+    /// The bitmap a video's size is read from says it in its header, and
+    /// anything else says nothing.
+    #[test]
+    fn a_bitmaps_header_says_its_size() {
+        let mut bitmap = Vec::new();
+        image::RgbaImage::new(48, 64)
+            .write_to(&mut std::io::Cursor::new(&mut bitmap), image::ImageFormat::Bmp)
+            .unwrap();
+        assert_eq!(bitmap_size(&bitmap), Some((48, 64)));
+        assert_eq!(bitmap_size(&bitmap[..20]), None);
+        assert_eq!(bitmap_size(b""), None);
+        assert_eq!(bitmap_size(&[0; 64]), None);
+        // A portrait video recorded on its side fits the box upright.
+        assert_eq!(ffmpeg_size(1080, 1920), (320, 568));
+    }
+
+    /// A codec whats-rs does not decode itself plays through ffmpeg alone,
+    /// and a video recorded on its side shows upright.
     #[test]
     fn ffmpeg_sizes_rotated_videos_upright() {
-        let size = displayed_size;
-        assert_eq!(size("width=1920\nheight=1080\n"), Some((1920, 1080)));
-        assert_eq!(
-            size("width=1920\r\nheight=1080\r\nrotation=90\r\n"),
-            Some((1080, 1920))
-        );
-        assert_eq!(
-            size("width=1920\nheight=1080\nrotation=-90\n"),
-            Some((1080, 1920))
-        );
-        assert_eq!(
-            size("width=1920\nheight=1080\nrotation=180\n"),
-            Some((1920, 1080))
-        );
-        assert_eq!(
-            size("width=1920\nheight=1080\nTAG:rotate=270\n"),
-            Some((1080, 1920))
-        );
-        // The display matrix wins over a stale tag.
-        assert_eq!(
-            size("width=1920\nheight=1080\nTAG:rotate=90\nrotation=0\n"),
-            Some((1920, 1080))
-        );
-        assert_eq!(size("width=1920\n"), None);
-        assert_eq!(size("width=0\nheight=1080\n"), None);
-        assert_eq!(
-            size("width=1920\nheight=1080\nrotation=NaN\n"),
-            Some((1920, 1080))
-        );
-        // A portrait video recorded on its side fits the box upright.
-        let (width, height) = displayed_size("width=1920\nheight=1080\nrotation=-90\n").unwrap();
-        assert_eq!(ffmpeg_size(width, height), (320, 568));
+        let dir = tempfile::tempdir().unwrap();
+        let (flat, turned) = (dir.path().join("flat.mp4"), dir.path().join("turned.mp4"));
+        let made = |args: &[&str], from: Option<&Path>, to: &Path| {
+            let mut command = ffmpeg();
+            command.args(["-v", "error", "-y"]).args(args);
+            if let Some(from) = from {
+                command.arg("-i").arg(from).args(["-c", "copy"]);
+            }
+            command.arg(to).status().is_ok_and(|status| status.success())
+        };
+        let source = ["-f", "lavfi", "-i", "testsrc=duration=1:size=64x48:rate=5", "-c:v", "mpeg4"];
+        if !made(&source, None, &flat)
+            || !made(&["-display_rotation", "90"], Some(&flat), &turned)
+        {
+            // Skip where there is no ffmpeg, or one too old to turn a video.
+            return;
+        }
+        let size = |path| decode_with_ffmpeg(path, 2).expect("decodes").frames[0].0.resolution();
+        assert_eq!(size(&flat), [64, 48]);
+        assert_eq!(size(&turned), [48, 64]);
     }
 
     /// ffmpeg's frames fit the same box as WebP and GIF frames, whatever

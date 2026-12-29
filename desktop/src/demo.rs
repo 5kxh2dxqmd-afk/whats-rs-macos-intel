@@ -4343,6 +4343,15 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "messages" => {
                 app.settings.theme = ThemeChoice::Messages;
             }
+            // The default theme follows the system; this shows its light side
+            // anywhere.
+            "whats-rs-light" => {
+                app.settings.custom_theme = Some("whats-rs light.json".into());
+                app.settings.custom_theme_cache = Some(crate::theme::CustomTheme {
+                    filename: "whats-rs light.json".into(),
+                    palette: crate::theme::Palette::whats_rs_light(),
+                });
+            }
             // Messages follows the system; this shows its light side anywhere.
             "messages-light" => {
                 app.settings.custom_theme = Some("Messages light.json".into());
@@ -8826,20 +8835,13 @@ mod tests {
         render(&mut app, &ctx);
         let chat = app.open_chat.clone().unwrap();
         let list = crate::ui::conversation::messages_list_id(&chat);
-        // At rest the composer has focus, and its own ring; the list has
+        // At rest the composer has focus, without a ring; the list has
         // neither.
         assert_eq!(
             ctx.memory(|memory| memory.focused()),
             Some(egui::Id::unique("composer-text"))
         );
-        let at_rest = ring(&ctx);
-        assert!(
-            app.conversations[&chat]
-                .messages
-                .iter()
-                .all(|message| bubble_rect(&ctx, &chat, &message.id) != at_rest),
-            "no message is ringed at rest"
-        );
+        assert_eq!(ring(&ctx), None, "nothing is ringed at rest");
         // Focus without keyboard navigation draws nothing.
         ctx.memory_mut(|memory| memory.request_focus(list));
         render(&mut app, &ctx);
@@ -14701,7 +14703,7 @@ mod tests {
                 let near = starts.iter().copied().fold(f32::INFINITY, f32::min);
                 let far = starts.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 assert!(
-                    title <= near && far <= title + 40.0,
+                    title <= near && far <= title + 41.0,
                     "{locale:?} {page}: the title starts at {title}, the names at {starts:?}"
                 );
                 let button = |tip: &'static str| {
@@ -14712,6 +14714,144 @@ mod tests {
                 let order = ["Choose a microphone", "Choose a camera", "Choose a speaker"];
                 assert!(order.map(button).is_sorted(), "{locale:?} {page}");
             }
+        }
+    }
+
+    /// The chat's own menu offers what WhatsApp's does, and a message's menu
+    /// and its reactions grow into the place they end up in.
+    #[test]
+    fn menus_offer_whatsapps_choices_and_grow_into_place() {
+        let still = crate::ui::opening::still_id();
+        let shown = |page: &str, at: f64| {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            ctx.data_mut(|data| data.insert_temp(still, at));
+            app.attach(&ctx);
+            apply_flags(&mut app, Some(page));
+            let mut shapes = Vec::new();
+            for _ in 0..4 {
+                shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+            }
+            shapes
+        };
+        let moved = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .map(|shape| shape.transform_after_tessellation)
+                .filter(|transform| *transform != egui::emath::TSTransform::IDENTITY)
+                .map(|transform| transform.scaling)
+                .collect::<Vec<_>>()
+        };
+        let menu = shown("chat-header-menu", 1.0);
+        let words: Vec<String> = menu
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for item in ["Mute", "Disappearing messages", "Clear chat", "Delete chat", "Close chat"] {
+            assert!(words.iter().any(|word| word == item), "{item}: {words:?}");
+        }
+        assert!(moved(&menu).is_empty(), "an open menu stays put");
+        let opening = moved(&shown("chat-header-menu", 0.0));
+        assert!(!opening.is_empty(), "the menu grows");
+        assert!(opening.iter().all(|scale| (scale - 0.95).abs() < 1e-3), "{opening:?}");
+        // The reactions start from almost nothing inside the growing menu.
+        let reacting = moved(&shown("react-menu", 0.0));
+        assert!(reacting.iter().any(|scale| *scale < 0.02), "{reacting:?}");
+        assert!(moved(&shown("react-menu", 1.0)).is_empty());
+    }
+
+    /// The info panel, message search and Settings glide in from the end of
+    /// the window, and stay put once they are there.
+    #[test]
+    fn panels_and_pages_glide_in() {
+        let still = crate::ui::opening::still_id();
+        for page in ["info", "chat-search", "settings", "wallpaper"] {
+            let away = |at: f64| {
+                let mut app = app();
+                let ctx = egui::Context::default();
+                ctx.data_mut(|data| data.insert_temp(still, at));
+                app.attach(&ctx);
+                apply_flags(&mut app, Some(page));
+                let mut shapes = Vec::new();
+                for _ in 0..4 {
+                    shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+                }
+                shapes
+                    .iter()
+                    .map(|shape| shape.transform_after_tessellation.translation.x)
+                    .fold(0.0_f32, |far, x| if x.abs() > far.abs() { x } else { far })
+            };
+            let (first, middle) = (away(0.0), away(0.1));
+            assert!(first > 90.0, "{page}: starts {first} away");
+            assert!(middle > 0.0 && middle < first, "{page}: {middle} of {first}");
+            assert_eq!(away(1.0), 0.0, "{page}: in place");
+        }
+    }
+
+    /// On Windows whats-rs draws one bar across the top of the window, and
+    /// every page and its header start under it.
+    #[test]
+    fn the_window_bar_stands_over_every_page() {
+        for page in ["chat", "settings", "calls", "login", "nosidebar"] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            ctx.data_mut(|data| data.insert_temp(crate::theme::window_bar_preview_id(), true));
+            app.attach(&ctx);
+            apply_flags(&mut app, Some(page));
+            let mut shapes = Vec::new();
+            for _ in 0..3 {
+                shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+            }
+            let bar = crate::theme::WINDOW_BAR_HEIGHT;
+            let mut texts = Vec::new();
+            for clipped in &shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let seen = text.visual_bounding_rect().intersect(clipped.clip_rect);
+                    if seen.is_positive() {
+                        texts.push(seen);
+                    }
+                }
+            }
+            assert!(!texts.is_empty(), "{page}");
+            assert!(
+                texts.iter().all(|text| text.top() >= bar),
+                "{page}: words in the bar"
+            );
+            if let Some(header) =
+                ctx.data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::header_rect_id()))
+            {
+                assert_eq!(header.top(), bar, "{page}");
+                assert_eq!(header.height(), crate::theme::TOP_BAR_HEIGHT, "{page}");
+            }
+        }
+    }
+
+    /// The settings' title, headings and row titles start on one line, and so
+    /// do their controls' words, whichever way the interface reads.
+    #[test]
+    fn the_settings_text_shares_its_edges() {
+        use crate::i18n::{Locale, gettext};
+        for locale in [Locale::English, Locale::Arabic] {
+            let (_, drawn) = painted_texts_in(locale, "settings");
+            let start = |label: &str| {
+                let rect = painted_rect(&drawn, label);
+                if locale.rtl() {
+                    -rect.right()
+                } else {
+                    rect.left()
+                }
+            };
+            let title = start(&gettext(locale, "Settings"));
+            for label in ["Appearance", "Font", "Zoom", "Language"] {
+                let label = start(&gettext(locale, label));
+                assert!((label - title).abs() < 1.5, "{locale:?}: {label} {title}");
+            }
+            let language = start(&gettext(locale, "Auto"));
+            let font = start("Roboto");
+            assert!((language - font).abs() < 1.5, "{locale:?}: {language} {font}");
         }
     }
 
@@ -24102,7 +24242,7 @@ mod tests {
             "forward-me",
             false,
             100,
-            Content::text("Forward me"),
+            Content::text("https://example.com/forward-me"),
         )];
         let ctx = egui::Context::default();
         app.attach(&ctx);
@@ -27414,7 +27554,7 @@ mod tests {
                     });
                     let ring = ring.expect("the row is ringed");
                     let edges = [ring.left() - row.left(), row.right() - ring.right()];
-                    let inset = if page == "rail" { 2.0 } else { 8.0 };
+                    let inset = if page == "rail" { 4.0 } else { 8.0 };
                     assert_eq!(edges, [inset; 2], "{page} {locale:?}");
                 }
                 assert_eq!(app.open_chat.as_deref(), Some(chat), "{page} {locale:?}");
@@ -29424,7 +29564,7 @@ mod tests {
 
     /// A theme's `focus` colour draws the ring without touching its accent.
     #[test]
-    fn the_composer_ring_uses_the_theme_focus_colour() {
+    fn the_focus_ring_uses_the_theme_focus_colour() {
         let mut app = app();
         let focus = egui::Color32::from_rgb(0x3c, 0x3c, 0x3c);
         let palette: crate::theme::Palette =
@@ -29439,8 +29579,9 @@ mod tests {
         render(&mut app, &ctx);
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
         frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        frame_sized(&mut app, &ctx, 780.0, tab());
         let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
-        let outline = ring(&ctx).expect("the focused composer is outlined");
+        let outline = ring(&ctx).expect("the button after the composer is outlined");
         let strokes: Vec<_> = shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
@@ -29458,7 +29599,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_focus_uses_the_whole_field_and_tab_uses_a_circular_record_ring() {
+    fn the_composer_has_no_focus_ring_and_tab_uses_a_circular_record_ring() {
         let mut app = app();
         app.settings.show_shortcut_hints = true;
         let ctx = egui::Context::default();
@@ -29467,23 +29608,13 @@ mod tests {
         let input = egui::Id::unique("composer-text");
         ctx.memory_mut(|memory| memory.request_focus(input));
         frame_sized(&mut app, &ctx, 780.0, Vec::new());
-        let field = ctx
-            .data(|data| data.get_temp::<crate::theme::FocusOutline>(input.with("focus-outline")))
-            .unwrap();
-        let text = ctx.read_response(input).unwrap();
-        assert!(field.rect.contains_rect(text.rect));
-        assert!(field.rect.width() > text.rect.width());
-        assert_eq!(
-            ring(&ctx),
-            Some(field.rect),
-            "input focus outlines the composer's rounded field"
-        );
-        assert_eq!(
-            ctx.data(
-                |data| data.get_temp::<egui::LayerId>(crate::ui::focus_ring_id().with("layer"))
-            ),
-            Some(text.layer_id)
-        );
+        assert_eq!(ring(&ctx), None, "a focused composer looks as at rest");
+        frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::Text("hi".into())]);
+        frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert_eq!(app.composer, "hi");
+        assert_eq!(ring(&ctx), None, "nor does typing outline it");
+        app.composer.clear();
+        frame_sized(&mut app, &ctx, 780.0, Vec::new());
         frame_sized(&mut app, &ctx, 780.0, tab());
         frame_sized(&mut app, &ctx, 780.0, Vec::new());
         let focused = ctx.memory(|memory| memory.focused()).unwrap();
@@ -29502,7 +29633,7 @@ mod tests {
             if let Some(id) = ctx.memory(|memory| memory.focused()) {
                 let response = ctx.read_response(id).expect("focused target is rendered");
                 assert!(
-                    ring(&ctx).is_some(),
+                    id == input || ring(&ctx).is_some(),
                     "missing outline for {id:?}: {:?}",
                     response.rect
                 );
@@ -30321,7 +30452,7 @@ mod tests {
 
     /// A reply strip sits right on the composer it belongs to.
     #[test]
-    fn the_reply_strip_sits_close_above_the_composer() {
+    fn the_reply_strip_sits_inside_the_composer() {
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
@@ -30345,10 +30476,13 @@ mod tests {
             strip.expect("the strip is drawn"),
             pill.expect("the composer"),
         );
-        let gap = pill.top() - strip.bottom();
         assert!(
-            (gap - crate::ui::conversation::STRIP_GAP).abs() < 0.5,
-            "the strip ends {gap} above the composer"
+            pill.contains_rect(strip),
+            "the message being answered is inside the composer: {strip:?} {pill:?}"
+        );
+        assert!(
+            (4.0..8.0).contains(&(strip.top() - pill.top())),
+            "at its top: {strip:?} {pill:?}"
         );
     }
 
@@ -30897,7 +31031,12 @@ mod tests {
         ctx: &egui::Context,
         shapes: &[egui::epaint::ClippedShape],
     ) {
-        let rect = ring(ctx).expect("a visible focus border at every stop");
+        // The message field shows focus by its caret alone.
+        if ctx.memory(|memory| memory.has_focus(crate::ui::conversation::composer_id())) {
+            assert_eq!(ring(ctx), None, "the message field is never outlined");
+            return;
+        }
+        let rect = ring(ctx).expect("a visible focus border at every other stop");
         let outline = ctx.memory(|memory| memory.focused()).and_then(|id| {
             ctx.data(|data| data.get_temp::<crate::theme::FocusOutline>(id.with("focus-outline")))
         });
@@ -34471,13 +34610,13 @@ mod rail_tests {
                 starred.top() > top[1].bottom() + 100.0,
                 "{macos}: at the foot"
             );
-            assert_eq!(starred.size(), egui::vec2(36.0, 36.0));
+            assert_eq!(starred.size(), egui::vec2(40.0, 40.0));
             assert!(
                 (me.top() - settings.bottom() - 8.0).abs() < 0.5
                     && (rail.bottom() - me.bottom() - 8.0).abs() < 0.5,
                 "{macos}: Settings, our avatar and the edge 8 points apart: {settings:?} {me:?}"
             );
-            assert_eq!(settings.size(), egui::vec2(36.0, 36.0));
+            assert_eq!(settings.size(), egui::vec2(40.0, 40.0));
             assert_eq!(me.size(), egui::vec2(32.0, 32.0));
             // A Mac lays out its own way whichever the preview says.
             if crate::theme::macos_chrome(&ctx) {
@@ -34929,7 +35068,7 @@ mod rail_tests {
         let (all, missed) = (chip(&ctx, CallFilter::All), chip(&ctx, CallFilter::Missed));
         let search = stop_rect(&ctx, Stop::Search).expect("the search field");
         assert!(all.top() >= search.bottom() && all.right() <= missed.left());
-        assert_eq!(all.height(), 28.0, "the chat list's chip");
+        assert_eq!(all.height(), 30.0, "the chat list's chip");
         assert_eq!(stop_rect(&ctx, Stop::All), Some(all));
         assert_eq!(stop_rect(&ctx, Stop::Missed), Some(missed));
         let rows: Vec<(Message, bool)> = calls::rows(&app.call_log)

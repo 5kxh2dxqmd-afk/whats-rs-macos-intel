@@ -2089,6 +2089,19 @@ impl App {
     ) -> Self {
         let mut settings = settings;
         let mut accounts = accounts;
+        // Accounts kept Follow system from when it was the default; they move
+        // to the whats-rs theme once, with the settings file.
+        if std::mem::take(&mut settings.adopts_whats_rs) {
+            for account in &mut accounts {
+                if let Some(theme) = &mut account.settings.theme
+                    && theme.theme == crate::settings::ThemeChoice::System
+                    && theme.custom.is_none()
+                {
+                    theme.theme = crate::settings::ThemeChoice::WhatsRs;
+                    account.mark_settings_dirty();
+                }
+            }
+        }
         // A theme chosen in `settings.json` by something other than whats-rs
         // (Home Manager, a hand edit, an older release) is the active
         // account's now. Accounts from before themes were per account keep
@@ -2117,6 +2130,7 @@ impl App {
             .unwrap_or_else(|| match settings.theme {
                 ThemeChoice::Light => Palette::light(),
                 ThemeChoice::Messages => Palette::messages(),
+                ThemeChoice::WhatsRs => Palette::whats_rs(),
                 _ => Palette::dark(),
             });
         let locale = crate::i18n::resolve(settings.interface_language);
@@ -10016,8 +10030,8 @@ impl App {
             || match self.settings.theme {
                 ThemeChoice::Dark => egui::ThemePreference::Dark,
                 ThemeChoice::Light => egui::ThemePreference::Light,
-                // Messages follows the system's appearance, as Messages does.
-                ThemeChoice::System | ThemeChoice::Messages => egui::ThemePreference::System,
+                // whats-rs and Messages follow the system's appearance.
+                ThemeChoice::WhatsRs | ThemeChoice::System | ThemeChoice::Messages => egui::ThemePreference::System,
             },
             |palette| {
                 if palette.dark {
@@ -10066,6 +10080,12 @@ impl App {
                     Palette::messages()
                 } else {
                     Palette::messages_light()
+                }
+            } else if self.settings.theme == ThemeChoice::WhatsRs {
+                if dark {
+                    Palette::whats_rs()
+                } else {
+                    Palette::whats_rs_light()
                 }
             } else {
                 let palette = if dark {
@@ -25069,7 +25089,12 @@ mod tests {
         use fastframe_shell::{Closed, Resident};
         let ctx = egui::Context::default();
         let mut app = app();
-        assert!(!app.settings.custom_titlebar, "off by default");
+        assert_eq!(
+            app.settings.custom_titlebar,
+            cfg!(windows),
+            "on by default on Windows alone"
+        );
+        app.settings.custom_titlebar = false;
         app.apply(Action::SetCustomTitlebar(true), &ctx);
         assert!(app.settings.custom_titlebar);
         let replaced = cfg!(any(windows, target_os = "linux"));
@@ -28582,7 +28607,7 @@ mod tests {
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        assert_eq!(app.settings.font, FontChoice::System);
+        assert_eq!(app.settings.font, FontChoice::Roboto);
         app.apply(Action::SetFont(FontChoice::Inter), &ctx);
         assert_eq!(app.settings.font, FontChoice::Inter);
         assert!(crate::theme::inter_chosen());
