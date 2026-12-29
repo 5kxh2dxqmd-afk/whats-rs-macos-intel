@@ -752,6 +752,9 @@ fn show_message_toast(title: &str, body: &str, sound: bool, photo: Option<PathBu
     let _ = notifier.Show(&toast);
 }
 
+#[path = "../../../shared/message_sound.rs"]
+pub mod message_sound;
+
 /// `photo` is shown round beside the words, where the system can.
 pub fn notify(title: String, body: String, sound: bool, photo: Option<PathBuf>) {
     let body: String = body.chars().take(200).collect();
@@ -759,12 +762,14 @@ pub fn notify(title: String, body: String, sound: bool, photo: Option<PathBuf>) 
         #[cfg(windows)]
         show_message_toast(&title, &body, sound, photo);
         #[cfg(not(windows))]
-        let _ = (sound, photo);
+        let _ = photo;
         #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("notify-send").args(["--app-name=whats-rs", "--", &title, &body]).status();
+        let _ = std::process::Command::new("notify-send")
+            .arg(if sound { "--hint=string:sound-name:message-new-instant" } else { "--hint=boolean:suppress-sound:true" })
+            .args(["--app-name=whats-rs", "--", &title, &body]).status();
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("osascript")
-            .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--", &title, &body])
+            .args(["-e", "on run argv", "-e", if sound { r#"display notification (item 2 of argv) with title (item 1 of argv) sound name "default""# } else { "display notification (item 2 of argv) with title (item 1 of argv)" }, "-e", "end run", "--", &title, &body])
             .status();
     });
 }

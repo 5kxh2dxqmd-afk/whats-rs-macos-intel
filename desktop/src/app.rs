@@ -3536,6 +3536,25 @@ impl App {
         if self.reading_chat(chat_id, window_focused) {
             return;
         }
+        // Resolve privacy before choosing the delivery channel. A distinctive
+        // chat sound can identify the sender even with no banner on screen.
+        let locked = self.app_lock.is_locked();
+        let hidden = locked || !self.settings.notification_content;
+        let chat_sound = if locked {
+            None
+        } else {
+            chat.notification_sound.clone()
+        };
+        let sound = notification_sound(
+            &self.settings,
+            chat_sound,
+            chat.is_group(),
+            for_us && !hidden,
+        );
+        let banner = self.account().settings.message_banners;
+        if !banner && sound == NotificationSound::None {
+            return;
+        }
         // A chat notifies once for a burst of messages, and a limited chat
         // once for ten minutes; opening it ends the wait. A mention of us or
         // a reply to us always notifies and leaves the wait alone.
@@ -3559,19 +3578,18 @@ impl App {
         {
             return;
         }
+        if !banner {
+            self.notifications.sound_only(sound);
+            return;
+        }
+        if hidden {
+            self.notify_without_content(chat_id, sound, &message.id, waits);
+            return;
+        }
         let Some(chat) = self.chat(chat_id) else {
             return;
         };
-        if self.app_lock.is_locked() || !self.settings.notification_content {
-            // Behind either lock the chat's own sound would tell who wrote.
-            let chat_sound = (!self.app_lock.is_locked() && !chat.locked)
-                .then(|| chat.notification_sound.clone())
-                .flatten();
-            self.notify_without_content(chat_id, chat_sound, chat.is_group(), &message.id, waits);
-            return;
-        }
         let (name, is_group) = (self.chat_title(chat), chat.is_group());
-        let chat_sound = chat.notification_sound.clone();
         let sender = self.display_name_or(&message.sender, message.sender_name.as_deref());
         // With several numbers linked, say which one was written to.
         let account = self
@@ -3594,7 +3612,6 @@ impl App {
             .or_else(|| self.avatar(&sender))
             .or_else(|| self.cached_avatar(&sender));
         let waker = self.waker.clone();
-        let sound = notification_sound(&self.settings, chat_sound, is_group, for_us);
         self.notifications.show(
             self.locale,
             title,
@@ -3612,25 +3629,15 @@ impl App {
         );
     }
 
-    /// Announces a message while the app lock is on, or with notification
-    /// content turned off: "New message" from whats-rs, without the chat, the
-    /// sender, the text or a picture, so the desktop shows nothing the lock
-    /// screen hides. With only the content turned off, a chat's own sound
-    /// still plays, since the person chose it for that chat (#1145); behind
-    /// the app lock, or for a locked chat, `chat_sound` is `None` and the
-    /// message sound plays, still silent for groups when group sounds are
-    /// off. The click target stays inside whats-rs: it opens the message, once
-    /// unlocked behind the lock.
+    /// Keep the click target inside the app, behind the lock.
     fn notify_without_content(
         &mut self,
         chat_id: &str,
-        chat_sound: Option<NotificationSound>,
-        is_group: bool,
+        sound: NotificationSound,
         message: &str,
         waits: bool,
     ) {
         let (title, body) = crate::notify::locked_lines(self.locale);
-        let sound = notification_sound(&self.settings, chat_sound, is_group, false);
         let waker = self.waker.clone();
         self.notifications.show(
             self.locale,
@@ -37394,6 +37401,77 @@ mod app_lock_tests {
         assert!(!app.notifications.shown.is_empty(), "it notified");
         app.background_frame(&ctx);
         assert!(!attention_requested(&ctx));
+    }
+
+    #[test]
+    fn message_banners_and_sound_are_independent() {
+        for banner in [false, true] {
+            for sound in [
+                NotificationSound::None,
+                NotificationSound::Receive,
+                NotificationSound::System,
+            ] {
+                let mut app = unlocked_app();
+                let message = incoming(&mut app);
+                app.account_mut().settings.message_banners = banner;
+                app.settings.message_sound = sound.clone();
+                app.maybe_notify(CHAT, &message);
+                assert_eq!(app.notifications.shown.len(), usize::from(banner));
+                if banner {
+                    assert_eq!(app.notifications.shown[0].sound, sound);
+                }
+                if !banner && sound != NotificationSound::None {
+                    assert_eq!(app.notifications.sounds_only, [sound]);
+                } else {
+                    assert!(app.notifications.sounds_only.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sound_only_respects_locks_and_repeat_limits() {
+        let mut app = unlocked_app();
+        let message = incoming(&mut app);
+        app.account_mut().settings.message_banners = false;
+        app.account_mut().settings.limit_notifications = crate::settings::NotificationLimit::Direct;
+        app.settings.message_sound = NotificationSound::Receive;
+        app.chats[0].notification_sound = Some(NotificationSound::Alert);
+        app.maybe_notify(CHAT, &message);
+        app.notifications.elapse(crate::notify::BURST_WINDOW);
+        app.maybe_notify(CHAT, &message);
+        assert_eq!(app.notifications.sounds_only, [NotificationSound::Alert]);
+        app.notifications.elapse(Duration::from_secs(600));
+        app.lock_app();
+        app.maybe_notify(CHAT, &message);
+        assert_eq!(
+            app.notifications.sounds_only.last(),
+            Some(&NotificationSound::Receive)
+        );
+        assert!(app.notifications.shown.is_empty());
+    }
+
+    #[test]
+    fn sound_only_plays_a_mention_but_skips_muted_group_messages() {
+        let mut app = unlocked_app();
+        app.account_mut().settings.message_banners = false;
+        app.me = Some("1@s.whatsapp.net".into());
+        app.settings.mention_sound = NotificationSound::Alert;
+        let mut message = incoming(&mut app);
+        message.chat = "2@g.us".into();
+        let mut group = Chat::new(message.chat.clone(), "Engineers".into());
+        group.unread = 1;
+        group.muted_until = Some(i64::MAX);
+        app.chats.push(group);
+        app.maybe_notify(&message.chat, &message);
+        assert!(app.notifications.sounds_only.is_empty());
+        message.mentions.push(crate::model::MentionRef {
+            user: "1".into(),
+            id: "1@s.whatsapp.net".into(),
+        });
+        app.maybe_notify(&message.chat, &message);
+        assert_eq!(app.notifications.sounds_only, [NotificationSound::Alert]);
+        assert!(app.notifications.shown.is_empty());
     }
 
     #[test]

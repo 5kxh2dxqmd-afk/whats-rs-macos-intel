@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 use crate::paths::{PREVIEW_APP_ID, PREVIEW_DISPLAY_NAME, PREVIEW_NAME, owns_desktop_identity};
 use crate::settings::NotificationSound;
 
+#[cfg(not(test))]
+#[path = "../../shared/message_sound.rs"]
+mod message_sound;
+
 pub use fastframe_dock::Badge;
 #[cfg(target_os = "windows")]
 pub use fastframe_dock::Taskbar;
@@ -185,6 +189,8 @@ pub struct Notifications {
     /// What unit tests would have shown, recorded instead of shown on the
     /// desktop. Always empty outside tests.
     pub shown: Vec<Shown>,
+    #[cfg(test)]
+    pub sounds_only: Vec<NotificationSound>,
 }
 
 /// A notification a unit test asked for.
@@ -352,6 +358,17 @@ impl Notifications {
 
     pub fn clear_all(&mut self) {
         self.pending.clear();
+    }
+
+    pub fn sound_only(&mut self, sound: NotificationSound) {
+        #[cfg(test)]
+        self.sounds_only.push(sound);
+        #[cfg(not(test))]
+        if sound == NotificationSound::System {
+            message_sound::play();
+        } else {
+            play_sound(sound);
+        }
     }
 
     /// Shows a notification; platform delivery runs outside the interface thread.

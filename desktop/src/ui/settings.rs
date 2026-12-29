@@ -655,12 +655,22 @@ fn sections(app: &App) -> Vec<Section> {
         |settings| &mut settings.notifications,
     );
     if app.account().settings.notifications {
-        let (title, description) = sound_text(locale, false);
-        notifications.toggle(
-            translated(locale, "Show message content in notifications"),
-            translated(locale, "When off, they say only “New message”."),
-            |settings| &mut settings.notification_content,
+        notifications.account_toggle(
+            translated(locale, "Show message banners"),
+            translated(
+                locale,
+                "Sounds can play even with banners off.",
+            ),
+            |settings| &mut settings.message_banners,
         );
+        if app.account().settings.message_banners {
+            notifications.toggle(
+                translated(locale, "Show message content in notifications"),
+                translated(locale, "When off, they say only “New message”."),
+                |settings| &mut settings.notification_content,
+            );
+        }
+        let (title, description) = sound_text(locale, false);
         notifications.row(title, description, |ui, app| sound_control(ui, app, false));
         notifications.row(
             translated(locale, "Limit repeat notifications"),

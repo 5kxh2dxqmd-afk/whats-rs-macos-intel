@@ -88,7 +88,14 @@ pub struct Side {
     creating: bool,
 }
 
-const SWITCHES: [&str; 6] = ["notify_people", "notify_groups", "notify_words", "notify_sound", "auto_photos", "enter_sends"];
+#[derive(Debug, PartialEq, Eq)]
+pub enum MessageAlert {
+    Off,
+    SoundOnly,
+    Banner { sound: bool },
+}
+
+const SWITCHES: [&str; 7] = ["notify_people", "notify_groups", "notify_banners", "notify_words", "notify_sound", "auto_photos", "enter_sends"];
 
 impl Side {
     pub fn load(meta: impl Fn(&str) -> Option<String>) -> Self {
@@ -102,6 +109,19 @@ impl Side {
         }
     }
     pub fn on(&self, key: &str) -> bool { !self.off.contains(key) }
+    pub fn message_alert(&self, chat: &str, watching: bool) -> MessageAlert {
+        let enabled = self.on(if chat.ends_with("@g.us") { "notify_groups" } else { "notify_people" });
+        let sound = self.on("notify_sound");
+        if watching || !enabled {
+            MessageAlert::Off
+        } else if self.on("notify_banners") {
+            MessageAlert::Banner { sound }
+        } else if sound {
+            MessageAlert::SoundOnly
+        } else {
+            MessageAlert::Off
+        }
+    }
     fn typed(&self, f: Field) -> &str { self.typed.get(&f).map_or("", String::as_str) }
     /// Everything about the account that logged out.
     pub fn forget(&mut self) { *self = Self { off: std::mem::take(&mut self.off), ..Self::default() }; }
@@ -741,12 +761,15 @@ fn you(a: &App, page: Page) -> Element<'_> {
         }
         Page::Notifications => {
             let flip = |title, sub, key| switch(p, title, sub, s.on(key), Some(M::Panel(Do::Toggle(key))));
-            sheet(a, "Notifications".into(), column![
+            let mut rows = column![
                 flip("Messages", "", "notify_people"),
                 flip("Groups", "", "notify_groups"),
-                flip("Show previews", "Shows the message in the notification.", "notify_words"),
-                flip("Play sound", "", "notify_sound"),
-            ].spacing(2))
+                flip("Show message banners", "Sounds can play even with banners off.", "notify_banners"),
+            ].spacing(2);
+            if s.on("notify_banners") {
+                rows = rows.push(flip("Show previews", "Shows the message in the notification.", "notify_words"));
+            }
+            sheet(a, "Notifications".into(), rows.push(flip("Play sound", "", "notify_sound")))
         }
         Page::Shortcuts => {
             let mut c = column![].spacing(2);
@@ -971,6 +994,21 @@ pub fn app_menu() -> [Option<(&'static Icon, &'static str, M)>; 9] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_banners_and_sound_are_independent() {
+        use MessageAlert::*;
+        let side = |off: &[&str]| Side::load(|key| off.contains(&key).then(|| "off".into()));
+        let peer = "1@s.whatsapp.net";
+        assert_eq!(side(&[]).message_alert(peer, false), Banner { sound: true });
+        assert_eq!(side(&["notify_sound"]).message_alert(peer, false), Banner { sound: false });
+        assert_eq!(side(&["notify_banners", "notify_sound"]).message_alert(peer, false), Off);
+        let audio = side(&["notify_banners", "notify_groups"]);
+        assert_eq!(audio.message_alert(peer, false), SoundOnly);
+        assert_eq!(audio.message_alert(peer, true), Off);
+        assert_eq!(audio.message_alert("2@g.us", false), Off);
+        assert_eq!(side(&["notify_people"]).message_alert(peer, false), Off);
+    }
 
     #[test]
     fn finds_words_whatever_the_case() {
