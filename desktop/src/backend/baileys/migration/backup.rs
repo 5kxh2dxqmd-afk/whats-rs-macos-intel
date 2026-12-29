@@ -56,7 +56,11 @@ impl Drop for RecoveryKey {
     fn drop(&mut self) {
         match self.cleanup.take() {
             Some(Cleanup::Keyring(entry)) => {
-                let _ = entry.delete_credential();
+                // Deleting also goes through the blocking secret-service
+                // API, which panics on a runtime thread (see encryption.rs).
+                std::thread::spawn(move || {
+                    let _ = entry.delete_credential();
+                });
             }
             #[cfg(test)]
             Some(Cleanup::Hook(hook)) => hook(),
